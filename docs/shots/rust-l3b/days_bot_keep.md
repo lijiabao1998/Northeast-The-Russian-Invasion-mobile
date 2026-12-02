@@ -1,0 +1,10 @@
+| shelter | seed | result | when | mornings | taken / days held / suspicion | slept h | woke by | coal / wood / furniture / food / water left | room min / max °C | body min °C | illness max | searched / waves / checkpoints / filtrations / slip / phone | ms per game hour |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| BasementShelter | 0 | died: They found the gun on you and shot you where you stood. | 1月20日 12:17 | 3 | 0 / 0 / 30 | 16.9 | Enemy@day 6, Enemy@n0 2, Noise(cannon)@n0 1 | 4 / 0 / 8 / 3 / 2 | 13.6 / 15.8 | 36.8 | 4 | 1 / 0 / 0 / 0 / no / as is | 1970 |
+| BasementShelter | 1 | alive | 2月18日 10:00 | 3 | 1 / 29 / 40 | 15.9 | Enemy@day 5, Enemy@n0 2, Noise(cannon)@n0 1 | 4 / 0 / 8 / 3 / 2 | 5.0 / 15.8 | 36.4 | 61 | 1 / 0 / 0 / 0 / no / taken | 136 |
+| BasementShelter | 2 | alive | 2月6日 07:00 | 20 | 1 / 5 / 40 | 88.2 | Enemy@day 1, Enemy@n0 2, Noise(cannon)@n0 1, Noise(shout)@day 1, Rested@day 16 | 0 / 0 / 3 / 0 / 0 | 8.0 / 16.5 | 36.4 | 32 | 2 / 1 / 0 / 0 / no / taken | 139 |
+| BasementShelter | 3 | alive | 2月6日 07:00 | 20 | 1 / 11 / 40 | 51.9 | Enemy@day 6, Enemy@n0 2, Noise(cannon)@n0 1, Rested@day 7 | 0 / 0 / 8 / 0 / 0 | 6.2 / 16.4 | 36.4 | 32 | 1 / 1 / 0 / 0 / no / taken | 311 |
+| PlayerHome | 0 | alive | 5月7日 10:00 | 1 | 1 / 109 / 40 | 5.2 | Enemy@n0 1, Noise(cannon+blast+shots)@n0 1, Rested@n0 1 | 0 / 0 / 85 / 2 / 2 | 7.4 / 11.3 | 36.4 | 90 | 1 / 0 / 0 / 0 / no / taken | 116 |
+| PlayerHome | 1 | alive | 2月17日 10:00 | 11 | 2 / 23 / 50 | 35.2 | Enemy@n0 1, Noise(cannon+blast+shots)@n0 1, Rested@day 6, Rested@n0 1 | 0 / 0 / 63 / 2 / 0 | -19.1 / 9.0 | 35.6 | 85 | 2 / 0 / 0 / 0 / no / taken | 451 |
+| PlayerHome | 2 | alive | 2月11日 10:00 | 3 | 1 / 22 / 40 | 17.9 | Enemy@n0 1, Noise(cannon+blast+shots)@n0 1, Noise(shout)@day 1, Rested@day 2, Rested@n0 1 | 0 / 0 / 78 / 2 / 0 | -11.0 / 9.0 | 36.4 | 57 | 1 / 0 / 0 / 0 / no / taken | 271 |
+| PlayerHome | 3 | alive | 2月17日 10:00 | 14 | 2 / 19 / 50 | 44.2 | Enemy@n0 1, Noise(cannon+blast+shots)@n0 1, Noise(shout)@day 1, Rested@day 7, Rested@n0 1 | 0 / 0 / 51 / 0 / 0 | -18.9 / 9.0 | 35.6 | 90 | 4 / 2 / 0 / 0 / no / taken | 502 |

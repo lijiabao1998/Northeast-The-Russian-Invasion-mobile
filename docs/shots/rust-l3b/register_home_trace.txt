@@ -1,0 +1,9 @@
+PlayerHome 0 1月18日 16:28: suspicion 0, searched 1, checkpoints 0, filtrations 0, taken 0, slip false, place in line false, body 36.5 °C: They searched you and the room, took some food, told you to stay put, and left.
+PlayerHome 0 1月22日 17:00: suspicion 1, searched 2, checkpoints 1, filtrations 0, taken 0, slip false, place in line true, body 35.2 °C: You smash a piece of furniture for firewood. Loud. T again to feed the stove.
+PlayerHome 0 2月1日 12:53: suspicion 31, searched 3, checkpoints 1, filtrations 0, taken 1, slip false, place in line false, body 35.1 °C: Soldiers searching flat by flat again: everyone against the wall, searched one by one.
+PlayerHome 1 1月20日 12:28: suspicion 0, searched 1, checkpoints 0, filtrations 0, taken 0, slip false, place in line false, body 36.6 °C: They searched you and the room, took some food, told you to stay put, and left.
+PlayerHome 1 1月24日 17:00: suspicion 11, searched 2, checkpoints 1, filtrations 0, taken 1, slip false, place in line true, body 35.4 °C: You smash a piece of furniture for firewood. Loud. T again to feed the stove.
+PlayerHome 2 1月20日 16:04: suspicion 0, searched 1, checkpoints 0, filtrations 0, taken 0, slip false, place in line false, body 36.5 °C: They searched you and the room, took some food, told you to stay put, and left.
+PlayerHome 2 1月22日 13:29: suspicion 30, searched 2, checkpoints 1, filtrations 0, taken 0, slip false, place in line true, body 35.7 °C: Hand warmer against your chest.
+PlayerHome 2 1月27日 14:06: suspicion 32, searched 3, checkpoints 1, filtrations 0, taken 0, slip false, place in line true, body 35.4 °C: They searched you and the room, took some food, told you to stay put, and left.
+PlayerHome 3 2月4日 10:00: suspicion 15, searched 1, checkpoints 0, filtrations 0, taken 1, slip false, place in line false, body 36.4 °C: The deadline to register has passed. From now on, checkpoints and patrols take anyone without a slip for screening.

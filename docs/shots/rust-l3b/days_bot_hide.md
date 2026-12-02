@@ -1,0 +1,10 @@
+| shelter | seed | result | when | mornings | taken / days held / suspicion | slept h | woke by | coal / wood / furniture / food / water left | room min / max °C | body min °C | illness max | searched / waves / checkpoints / filtrations / slip / phone | ms per game hour |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| BasementShelter | 0 | alive | 2月27日 10:00 | 3 | 1 / 38 / 15 | 16.9 | Enemy@day 6, Enemy@n0 2, Noise(cannon)@n0 1 | 4 / 0 / 8 / 3 / 2 | 5.0 / 15.8 | 36.4 | 79 | 1 / 0 / 0 / 0 / no / taken | 120 |
+| BasementShelter | 1 | alive | 2月6日 07:00 | 20 | 0 / 0 / 0 | 114.2 | Enemy@day 50, Enemy@n0 2, Noise(cannon)@n0 1, Noise(shout)@day 1 | 0 / 0 / 1 / 0 / 0 | 12.3 / 16.5 | 36.8 | 22 | 2 / 2 / 0 / 0 / no / wiped | 816 |
+| BasementShelter | 2 | alive | 2月6日 07:00 | 20 | 0 / 0 / 0 | 116.6 | Enemy@day 47, Enemy@n0 2, Noise(cannon)@n0 1 | 0 / 0 / 0 / 0 / 0 | 12.1 / 16.5 | 36.8 | 22 | 1 / 6 / 0 / 0 / no / wiped | 577 |
+| BasementShelter | 3 | alive | 2月6日 07:00 | 20 | 0 / 0 / 0 | 114.5 | Enemy@day 48, Enemy@n0 2, Noise(cannon)@n0 1 | 0 / 0 / 1 / 0 / 0 | 12.3 / 16.5 | 36.8 | 22 | 1 / 2 / 0 / 0 / no / wiped | 1121 |
+| PlayerHome | 0 | alive | 2月6日 07:00 | 20 | 0 / 0 / 32 | 50.2 | Enemy@n0 1, Noise(cannon+blast+shots)@n0 1, Rested@day 9, Rested@n0 1 | 0 / 0 / 26 / 0 / 0 | -10.4 / 9.0 | 35.5 | 93 | 3 / 5 / 0 / 0 / no / wiped | 898 |
+| PlayerHome | 1 | alive | 5月17日 10:00 | 10 | 1 / 110 / 40 | 55.2 | Enemy@n0 1, Noise(cannon+blast+shots)@n0 1, Rested@day 10, Rested@n0 1 | 0 / 0 / 58 / 1 / 0 | -12.3 / 16.7 | 35.4 | 90 | 2 / 3 / 0 / 0 / no / taken | 55 |
+| PlayerHome | 2 | alive | 2月6日 10:00 | 17 | 1 / 3 / 42 | 62.9 | Enemy@n0 1, Noise(cannon+blast+shots)@n0 1, Noise(shout)@day 1, Rested@day 11, Rested@n0 1 | 0 / 0 / 35 / 0 / 0 | -18.9 / 9.0 | 35.3 | 85 | 4 / 7 / 0 / 0 / no / taken | 495 |
+| PlayerHome | 3 | alive | 2月6日 07:00 | 20 | 1 / 15 / 15 | 26.4 | Enemy@day 7, Enemy@n0 1, Noise(cannon+blast+shots)@n0 1, Rested@day 2, Rested@n0 1 | 0 / 0 / 72 / 0 / 0 | -21.3 / 9.0 | 36.2 | 52 | 1 / 0 / 0 / 0 / no / taken | 233 |

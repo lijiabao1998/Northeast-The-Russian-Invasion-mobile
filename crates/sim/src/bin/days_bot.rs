@@ -4,11 +4,18 @@
 //! the furniture), take medicine when ill, sleep when tired. It never goes out,
 //! so it shows how long what one shelter holds lasts, and what ends it. Once the
 //! occupation starts it hides the gun and the radio behind the cupboard, or with
-//! `keep` it keeps them on it, to see what the sweep makes of each.
+//! `keep` it keeps them on it, to see what the sweep makes of each. Hiding
+//! also wipes the phone. With `register` it hides and wipes, and once the order
+//! to register is up it goes, in the morning, through the checkpoint by
+//! the district government and into the line at the commandant's office (it is
+//! put there, not walked: the streets between are not played), until it has
+//! the slip.
 //!
-//! cargo run --release -p sim --bin days_bot -- [seeds] [days] [hide|keep]
+//! cargo run --release -p sim --bin days_bot -- [seeds] [days] [hide|keep|register]
 //!
-//! cargo run --release -p sim --bin days_bot -- [seeds] [days]
+//! DAYS_BOT_LOG=1 prints what happens to each run as it happens (to stderr);
+//! DAYS_BOT_SHELTER=basement or home runs one shelter only; DAYS_BOT_SAVE=1 keeps
+//! the last run as the game's autosave.
 
 use sim::forces::Forces;
 use sim::interior::InteriorKind;
@@ -21,7 +28,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let seeds: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5);
     let days: f32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(8.0);
-    let hide = args.get(3).map(|s| s.as_str()) != Some("keep");
+    let plan = args.get(3).map(|s| s.as_str()).unwrap_or("hide");
+    let hide = plan != "keep";
+    let register = plan == "register";
     let (city, _) = sim::load_heihe().expect("Heihe data");
     let forces = Forces::from_json(&std::fs::read_to_string(sim::data_dir().join("russia/forces.json")).unwrap()).unwrap();
     let ground = Ground::new_with_interiors(&city, &WorldSim::new(&city).interiors);
@@ -29,9 +38,15 @@ fn main() {
     // Stove time a pot of melted snow costs (play seconds), as the sim reckons it.
     let melt_s = sim::living::get().num("fuel", "melt_fuel_h") * 3600.0 / sim::forces::TIME_SCALE;
 
-    println!("| shelter | seed | result | when | mornings | taken / days held / suspicion | slept h | woke by | coal / wood / furniture / food / water left | room min / max °C | body min °C | illness max | ms per game hour |");
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("| shelter | seed | result | when | mornings | taken / days held / suspicion | slept h | woke by | coal / wood / furniture / food / water left | room min / max °C | body min °C | illness max | searched / waves / checkpoints / filtrations / slip / phone | ms per game hour |");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    // DAYS_BOT_SHELTER=basement or home runs only that shelter.
+    let only = std::env::var("DAYS_BOT_SHELTER").unwrap_or_default();
     for kind in [InteriorKind::BasementShelter, InteriorKind::PlayerHome] {
+        let name = if kind == InteriorKind::BasementShelter { "basement" } else { "home" };
+        if !only.is_empty() && only != name {
+            continue;
+        }
         for seed in 0..seeds {
             let mut sim = WorldSim::with_seed(&city, seed);
             let idx = sim.interiors.iter().position(|i| i.kind == kind).unwrap();
@@ -54,18 +69,40 @@ fn main() {
             let mut slept = 0.0f32;
             let mut min_temp = f32::MAX;
             let mut seen_detentions = 0;
+            let mut seen_filtrations = 0;
             let mut room_lo = f32::MAX;
             let mut room_hi = f32::MIN;
             let mut ill_max = 0.0f32;
             let mut was_asleep = false;
             let t0 = Instant::now();
             let h0 = sim.hour;
+            // DAYS_BOT_LOG=1 prints each change in suspicion and each search,
+            // checkpoint, filtration and detention, with what was said then.
+            let log = std::env::var("DAYS_BOT_LOG").is_ok_and(|v| v == "1");
+            let counts = |s: &WorldSim| (s.suspicion.round() as i32, s.occ.inspections, s.occ.checkpoint_checks, s.occ.filtrations, s.detentions, s.occ.slip, s.occ.office_queue_h.is_some());
+            let mut seen_counts = counts(&sim);
             while !sim.dead && sim.hour < end_hour {
                 let mut inp = SimInput { clock_running: true, ..Default::default() };
-                // Back from detention they leave you at your own door: go back to the shelter.
-                if sim.detentions != seen_detentions {
+                // Back from detention they leave you at your own door, and from
+                // filtration at the office's: go back to the shelter (the walk
+                // home is not played).
+                if sim.detentions != seen_detentions || sim.occ.filtrations != seen_filtrations {
                     seen_detentions = sim.detentions;
+                    seen_filtrations = sim.occ.filtrations;
                     sim.player_at = stove;
+                    sim.player_floor = 0;
+                }
+                // And the night's messages come off the phone.
+                if hide && sim.assault_over && !sim.sleeping && sim.occ.phone.has && sim.occ.phone.militia > 0.0 {
+                    sim.tick(&city, &ground, &forces, &SimInput { wipe_phone: true, clock_running: true, ..Default::default() }, 0.1);
+                }
+                // To register: through the checkpoint and into the office's line.
+                let t = sim::clock::time_of_day(sim.hour);
+                if register && sim.occ.registration_ordered && !sim.occ.slip && !sim.sleeping && (8.5..12.0).contains(&t) && sim.carried_contraband().is_empty() && sim.body.temp > 36.0 {
+                    go_register(&mut sim, &city, &ground, &forces);
+                    sim.player_at = stove;
+                    sim.tick(&city, &ground, &forces, &SimInput { clock_running: true, ..Default::default() }, 0.1);
+                    continue;
                 }
                 // Once the occupation starts: the gun and the radio go behind the cupboard.
                 if hide && sim.assault_over && !sim.sleeping && !sim.carried_contraband().is_empty() {
@@ -136,6 +173,16 @@ fn main() {
                     *woke.entry(format!("{why}@{night}")).or_default() += 1;
                 }
                 was_asleep = sim.sleeping;
+                if log && counts(&sim) != seen_counts {
+                    let (s, i, c, f, d, slip, queue) = counts(&sim);
+                    eprintln!(
+                        "{kind:?} {seed} {}: suspicion {s}, searched {i}, checkpoints {c}, filtrations {f}, taken {d}, slip {slip}, place in line {queue}, body {:.1} °C: {}",
+                        sim::clock::label(sim.hour),
+                        sim.body.temp,
+                        sim.subtitle_en
+                    );
+                    seen_counts = counts(&sim);
+                }
                 min_temp = min_temp.min(sim.body.temp);
                 if sim.mornings > 0 {
                     room_lo = room_lo.min(sim.interiors[idx].room_temp_c);
@@ -154,7 +201,7 @@ fn main() {
             let result = if sim.dead { format!("died: {}", sim.death_en) } else { "alive".into() };
             let woke_s: Vec<String> = woke.iter().map(|(k, v)| format!("{k} {v}")).collect();
             println!(
-                "| {kind:?} | {seed} | {result} | {} | {} | {} / {:.0} / {:.0} | {slept:.1} | {} | {} / {} / {} / {} / {} | {room_lo:.1} / {room_hi:.1} | {min_temp:.1} | {ill_max:.0} | {ms:.0} |",
+                "| {kind:?} | {seed} | {result} | {} | {} | {} / {:.0} / {:.0} | {slept:.1} | {} | {} / {} / {} / {} / {} | {room_lo:.1} / {room_hi:.1} | {min_temp:.1} | {ill_max:.0} | {} / {} / {} / {} / {} / {} | {ms:.0} |",
                 sim::clock::label(sim.hour),
                 sim.mornings,
                 sim.detentions,
@@ -166,7 +213,35 @@ fn main() {
                 sim.interiors[idx].furniture,
                 sim.inv.food,
                 sim.inv.water,
+                sim.occ.inspections,
+                sim.occ.waves,
+                sim.occ.checkpoint_checks,
+                sim.occ.filtrations,
+                if sim.occ.slip { "yes" } else { "no" },
+                if !sim.occ.phone.has { "taken" } else if sim.occ.phone.wiped_at.is_some() { "wiped" } else { "as is" },
             );
         }
     }
+}
+
+/// Out of the shelter to register: into the line at the checkpoint by the
+/// district government, then the line at the office's door, then home.
+fn go_register(sim: &mut WorldSim, city: &sim::city::City, ground: &Ground, forces: &Forces) {
+    let quiet = SimInput { clock_running: true, ..Default::default() };
+    let held_before = sim.detentions;
+    if let Some(p) = sim.occ.posts.get(1).cloned() {
+        let along = sim::geom::P2::new(p.yaw.cos(), p.yaw.sin());
+        if let Some(at) = ground.snap_walkable(p.at.add(along.mul(6.0)), 0.35, 2.5) {
+            sim.player_at = at;
+            sim.tick(city, ground, forces, &quiet, 0.05);
+            sim.tick(city, ground, forces, &quiet, 0.05);
+        }
+    }
+    if sim.dead || sim.detentions != held_before || sim.occ.slip {
+        return;
+    }
+    let Some((_, door)) = sim.office_door() else { return };
+    sim.player_at = door;
+    sim.tick(city, ground, forces, &quiet, 0.05);
+    sim.tick(city, ground, forces, &SimInput { interact_just_pressed: true, clock_running: true, ..Default::default() }, 0.05);
 }

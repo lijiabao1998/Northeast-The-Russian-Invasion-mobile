@@ -46,8 +46,16 @@ pub enum Stop {
     Visit,
     /// You were taken, and are back.
     Taken,
-    /// The commandant's order sheet is up.
+    /// A new order from the commandant is up.
     Order,
+    /// The deadline to register has passed, and you have no slip.
+    Deadline,
+    /// The building's group says a search party is close.
+    GroupWarning,
+    /// Boots on the stairs: a search wave has reached your building.
+    WaveComing,
+    /// They searched you and moved on.
+    Searched,
     /// No water left, and no fire to melt snow on.
     NoWater,
     /// No food left.
@@ -72,6 +80,10 @@ impl Stop {
             Stop::Visit => ("有人来过你家门口。", "Someone came to your door."),
             Stop::Taken => ("你被带走过，现在回来了。", "You were taken, and you are back."),
             Stop::Order => ("贴出了新的布告。", "A new order has been posted."),
+            Stop::Deadline => ("登记的期限过了，你还没有登记纸条。", "The deadline to register has passed, and you have no slip."),
+            Stop::GroupWarning => ("楼里的群说：搜查的人快到了。", "The building's group says a search party is close."),
+            Stop::WaveComing => ("楼道里有靴子声：挨家搜查的人到你这栋楼了。", "Boots on the stairs: the search party has reached your building."),
+            Stop::Searched => ("他们搜过你，走了。", "They searched you and moved on."),
             Stop::NoWater => ("没有水了，炉子也没火化雪。", "No water left, and no fire to melt snow."),
             Stop::NoFood => ("吃的没了。", "The food is gone."),
             Stop::NoFuel => ("没有能烧的了，屋里在结冰。", "Nothing left to burn, and the room is freezing."),
@@ -154,6 +166,7 @@ impl WorldSim {
         self.squads.clear();
         self.grenades.clear();
         let start = (self.detentions, self.order_posted, self.body.illness > 60.0, self.body.hp < 50.0 || self.body.bleeding);
+        let occ_before = (self.occ.registration_ordered, self.occ.deadline_passed, self.occ.group_warnings, self.occ.boots, self.occ.inspections);
         let warned_before = self.sweep_warned_here();
         let visit_before = self.visit_at;
         let mut passed = 0.0;
@@ -184,12 +197,28 @@ impl WorldSim {
                 stop = Stop::Taken;
                 break;
             }
-            if self.order_posted && !start.1 {
+            if self.occ.inspections != occ_before.4 {
+                stop = Stop::Searched;
+                break;
+            }
+            if (self.order_posted && !start.1) || (self.occ.registration_ordered && !occ_before.0) {
                 stop = Stop::Order;
+                break;
+            }
+            if self.occ.deadline_passed && !occ_before.1 && !self.occ.slip {
+                stop = Stop::Deadline;
                 break;
             }
             if self.sweep_warned_here() && !warned_before {
                 stop = Stop::SweepComing;
+                break;
+            }
+            if self.occ.group_warnings != occ_before.2 {
+                stop = Stop::GroupWarning;
+                break;
+            }
+            if self.occ.boots != occ_before.3 {
+                stop = Stop::WaveComing;
                 break;
             }
             if visit_before.is_some() && self.visit_at.is_none() {
