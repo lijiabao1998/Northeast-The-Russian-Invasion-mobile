@@ -210,6 +210,12 @@ impl Ground {
         p.y > sample(&self.bank, p.x, 40.0) + 2.0
     }
 
+    /// The playable land's bounding box: west-south corner and east-north corner.
+    pub fn extent(&self) -> (P2, P2) {
+        let north = self.bank.iter().map(|p| p.y).fold(self.south, f32::max);
+        (P2::new(self.x_range.0, self.south), P2::new(self.x_range.1, north))
+    }
+
     /// True when point `p` lies inside the playable Chinese landmass bounds (south of the frozen river bank).
     pub fn in_playable_land(&self, p: P2) -> bool {
         p.x >= self.x_range.0 + 0.5

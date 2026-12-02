@@ -218,6 +218,11 @@ pub struct Body {
     pub chilled_h: f32,
     /// In a room at 10 °C or more: it warms you slowly, as a heated doorway does.
     pub warm_room: bool,
+    /// Dressed for the street: from the first morning of the occupation you go
+    /// out in what Heihe wears in winter, not what you had on that evening. Set
+    /// by the world each step.
+    #[serde(default)]
+    pub dressed: bool,
 }
 
 impl Default for Body {
@@ -240,6 +245,7 @@ impl Default for Body {
             illness: 0.0,
             chilled_h: 0.0,
             warm_room: false,
+            dressed: false,
         }
     }
 }
@@ -263,7 +269,9 @@ impl Body {
 
         // Heat goes with how far below comfort the air around you is: 1 at -18 °C,
         // the first evening's street; more in the small hours, less by a thaw.
-        let cold = ((living.num("body", "cold_comfort_c") - self.env_c) / living.num("body", "cold_span_c")).max(0.0);
+        // Dressed for the street, outdoors costs a fraction of that night's rule.
+        let dressed = if self.dressed { living.num("body", "dressed_out") } else { 1.0 };
+        let cold = dressed * ((living.num("body", "cold_comfort_c") - self.env_c) / living.num("body", "cold_span_c")).max(0.0);
         let mut exposed = if near_fire_barrel {
             0.0
         } else if self.indoors {
@@ -271,7 +279,15 @@ impl Body {
             // room down to a few degrees: people lived for weeks in 3 °C flats. Below
             // that it loses heat as on the street, more slowly.
             let room_cold = ((living.num("body", "indoor_comfort_c") - self.env_c) / living.num("body", "cold_span_c")).max(0.0);
-            if self.heated && sheltered { 0.0 } else { 0.7 * room_cold }
+            // Dressed for the street, a room colder than about -5 °C costs no
+            // more than the street would at the same temperature.
+            if self.heated && sheltered {
+                0.0
+            } else if self.dressed {
+                (0.7 * room_cold).min(cold)
+            } else {
+                0.7 * room_cold
+            }
         } else if sheltered {
             if self.heated { 0.0 } else { 0.22 * cold }
         } else if on_ice {
@@ -1239,6 +1255,11 @@ pub struct WorldSim {
     /// L3's second part: the phone, body marks, registration, checkpoints, waves.
     #[serde(default)]
     pub occ: crate::occupation::Occupied,
+    /// L4's first part: money, and the market and the hub.
+    #[serde(default)]
+    pub purse: crate::money::Purse,
+    #[serde(default)]
+    pub market: crate::money::Market,
     pub dead: bool,
     #[serde(with = "crate::save::static_str")]
     pub death_zh: crate::save::StaticText,
@@ -1424,7 +1445,7 @@ impl WorldSim {
         let mut visited = BTreeSet::new();
         visited.insert(((city.spawn.x / 20.0).floor() as i32, (city.spawn.y / 20.0).floor() as i32));
 
-        Self {
+        let mut sim = Self {
             hour: START_HOUR,
             hours_alive: 0.0,
             alert_stage: 0,
@@ -1543,10 +1564,14 @@ impl WorldSim {
             lancet_cd: 75.0,
             next_militia_idx: 0,
             gunfire_reveal_timer: 0.0,
-        }
+            purse: Default::default(),
+            market: Default::default(),
+        };
+        sim.deal_purse();
+        sim
     }
 
-    fn next_rand(&mut self, salt: u32) -> f32 {
+    pub(crate) fn next_rand(&mut self, salt: u32) -> f32 {
         rand01(&mut self.rng, salt)
     }
 
@@ -1558,13 +1583,13 @@ impl WorldSim {
         sim
     }
 
-    fn say(&mut self, zh: &str, en: &str) {
+    pub(crate) fn say(&mut self, zh: &str, en: &str) {
         self.subtitle_zh = zh.into();
         self.subtitle_en = en.into();
         self.subtitle_ttl = 7.5;
     }
 
-    fn push_sms(&mut self, sender: &str, zh: &str, en: &str) {
+    pub(crate) fn push_sms(&mut self, sender: &str, zh: &str, en: &str) {
         // What stays on the phone: the militia's own messages (where the guns are,
         // where to meet) are what a search reads as contact with fighters.
         let militia = match sender {
@@ -1733,6 +1758,7 @@ impl WorldSim {
             }
         }
         self.step_occupation(out);
+        self.step_money();
     }
 
     /// After the first dawn: the front has moved south. The PLA's armour, the
@@ -1869,7 +1895,7 @@ impl WorldSim {
         i.radio_strikes += c.radio_strikes;
     }
 
-    fn home_index(&self) -> Option<usize> {
+    pub fn home_index(&self) -> Option<usize> {
         self.interiors.iter().position(|i| i.kind == InteriorKind::PlayerHome)
     }
 
@@ -1994,6 +2020,7 @@ impl WorldSim {
         let near_fire = self.near_fire();
         self.body.warm_room = self.active_interior.is_some_and(|i| self.interiors[i].room_temp_c >= 10.0);
         self.body.indoors = indoors;
+        self.body.dressed = self.assault_over;
         self.body.env_c = match self.active_interior {
             Some(i) => self.interiors[i].room_temp_c,
             None => self.outdoor_c(),
@@ -2068,6 +2095,10 @@ impl WorldSim {
         take(&mut st.warmer);
         let part = if share >= 0.5 { "少了一半" } else { "少了一些" };
         let mut zh = format!("{when_zh}：门被打开，东西被翻得到处都是，柜子里的吃的{part}。");
+        let gone = self.loot_home_belongings(crate::money::get().num("looting", "home_belongings_share"));
+        if gone > 0 {
+            zh.push_str(&format!("值钱的东西少了 {gone} 件。"));
+        }
         let mut en = "They came while you were out: the door open, everything turned over, some of the food gone.".to_string();
         if found {
             self.interiors[i].hidden = Default::default();
@@ -2193,6 +2224,9 @@ impl WorldSim {
         for n in [&mut inv.food, &mut inv.water, &mut inv.bandage, &mut inv.warmer] {
             *n -= ((*n as f32 * share).floor() as u32).min(most);
         }
+        // And some of the cash: what they take depends on who is searching.
+        let cash_share = crate::money::get().num("looting", &format!("cash_{key}"));
+        let took = if self.next_rand(0x1C45) < crate::money::get().num("looting", &format!("cash_p_{key}")) { self.take_cash(cash_share) } else { 0.0 };
         let read = if found.is_empty() { "" } else { "他们记下了你的名字。" };
         let (zh, en) = match by {
             Inspect::Patrol => ("他们搜了身，翻走一些吃的，挥手让你走。", "They searched you, took some of your food, and waved you on."),
@@ -2201,7 +2235,8 @@ impl WorldSim {
             _ => ("他们搜了身和屋子，拿走一些吃的，让你待着别动，走了。", "They searched you and the room, took some food, told you to stay put, and left."),
         };
         if !zh.is_empty() {
-            self.say(&format!("{zh}{read}"), en);
+            let money = if took >= 1.0 { format!("兜里的钱被拿走了 ¥{took:.0}。") } else { String::new() };
+            self.say(&format!("{zh}{money}{read}"), en);
         }
         true
     }
@@ -2541,11 +2576,14 @@ impl WorldSim {
     /// weather, the calendar and the cold as in real time: out in the street, or
     /// (`in_hall`) in a building's unheated entrance hall. Stops early if you die
     /// or are too cold to stay. Returns the hours stood.
-    fn wait_in_line(&mut self, city: &City, hours: f32, in_hall: bool) -> f32 {
+    pub(crate) fn wait_in_line(&mut self, city: &City, hours: f32, in_hall: bool) -> f32 {
         let mut out = TickOutput::default();
         let mut stood = 0.0;
         self.sleeping = false;
         self.body.asleep = false;
+        // A line in a building's hall is inside it; being taken and let go puts
+        // you somewhere else, which ends the wait.
+        let where0 = self.active_interior;
         while stood + 1e-4 < hours {
             let h = crate::routine::STEP_H.min(hours - stood);
             let dt = h * 3600.0 / TIME_SCALE;
@@ -2562,7 +2600,7 @@ impl WorldSim {
                 self.last_rain_hour = self.hour;
             }
             self.step_calendar(&mut out);
-            if self.dead || self.active_interior.is_some() {
+            if self.dead || self.active_interior != where0 {
                 break;
             }
             self.step_rooms(dt, &mut out);
@@ -2624,6 +2662,7 @@ impl WorldSim {
         let o = crate::occupation::get();
         self.detentions += 1;
         self.take_contraband();
+        self.lose_purse_on_detention();
         self.sleeping = false;
         self.body.asleep = false;
         let p = &mut self.occ.phone;
@@ -3263,7 +3302,7 @@ impl WorldSim {
             return out;
         }
         // 2c. Checkpoints and the office where you register (they may take hours).
-        let street_took_e = self.step_occupied_streets(city, ground, forces, input);
+        let street_took_e = self.step_occupied_streets(city, ground, forces, input) || self.step_money_places(city, ground, input);
         if self.dead {
             return out;
         }
@@ -3300,6 +3339,7 @@ impl WorldSim {
         self.tracks.retain(|t| t.age < 180.0);
 
         self.body.indoors = indoors;
+        self.body.dressed = self.assault_over;
         self.body.env_c = match self.active_interior {
             Some(i) => self.interiors[i].room_temp_c,
             None => self.outdoor_c(),
@@ -4265,10 +4305,21 @@ impl WorldSim {
                 self.prompt = "按 E：打开家用应急储物柜".into();
                 return true;
             }
-            // Behind the cupboard: put the gun and the radio away before a search, or
-            // take them out again.
+            // Things worth selling, to take to the market.
             let at_locker = self.interiors[i_idx].locker_at.is_some_and(|p| p.dist(pat) <= 2.2);
             let carrying = !self.carried_contraband().is_empty();
+            let home = self.interiors[i_idx].kind == InteriorKind::PlayerHome;
+            if at_locker && home && !carrying && !self.purse.at_home.is_empty() && self.assault_over {
+                if input.interact_just_pressed {
+                    let n = self.take_belongings();
+                    self.say(&format!("从柜子里拿出 {n} 件值钱的东西揣在身上，可以拿去市场卖。"), "You take the things worth selling from the cupboard.");
+                    return true;
+                }
+                self.prompt = format!("按 E：带上家里值钱的东西（{} 件），拿去市场换钱", self.purse.at_home.len());
+                return true;
+            }
+            // Behind the cupboard: put the gun and the radio away before a search, or
+            // take them out again.
             let hidden = !self.interiors[i_idx].hidden.is_empty();
             if at_locker && (carrying || hidden) {
                 if input.interact_just_pressed {
@@ -5947,6 +5998,10 @@ impl WorldSim {
         let mul = exposure(self.player_gait, self.body.sheltered);
         // Out in the curfew there is no challenge.
         let curfew_out = self.curfew_now() && self.active_interior.is_none();
+        // Under the occupation a patrol leaves someone it sees inside a building
+        // (through a window) to the sweeps and the visits: halting and searching
+        // whoever it glimpses indoors on every round is not what patrols did.
+        let leave_indoors = self.assault_over && self.active_interior.is_some() && !self.inv.has_rifle;
         // By day the men at a checkpoint work the line and leave walkers to the
         // patrols; in the curfew they shoot like any patrol.
         let post_by_day = !self.curfew_now();
@@ -5976,6 +6031,7 @@ impl WorldSim {
         let challenge_s = forces.num_or("infantry_group", "challenge_s", 1.6);
         let lose_s = forces.num_or("infantry_group", "lose_sight_s", 4.0);
         let search_s = forces.num_or("infantry_group", "search_s", 45.0);
+        let detain_s = forces.num_or("infantry_group", "detain_s", 45.0);
         let calm_s = forces.num_or("infantry_group", "calm_after_search_s", 60.0);
         let fog_pen_plain = forces.num_or("infantry_group", "fog_sight_penalty_plain", 0.45);
         let fog_pen_optics = forces.num_or("infantry_group", "fog_sight_penalty_optics", 0.35);
@@ -6205,6 +6261,9 @@ impl WorldSim {
                         g.state = SquadState::Engage;
                         g.hostile = true;
                         g.lost_for = 0.0;
+                    } else if g.meter >= 1.0 && leave_indoors {
+                        g.meter = 0.0;
+                        g.ignore_for = calm_s;
                     } else if g.meter >= 1.0 {
                         g.state = SquadState::Challenge;
                         g.timer = challenge_s;
@@ -6222,6 +6281,10 @@ impl WorldSim {
                         g.state = SquadState::Engage;
                         g.hostile = true;
                         g.lost_for = 0.0;
+                    } else if g.meter >= 1.0 && leave_indoors {
+                        g.meter = 0.0;
+                        g.ignore_for = calm_s;
+                        g.state = SquadState::Patrol;
                     } else if g.meter >= 1.0 {
                         g.state = SquadState::Challenge;
                         g.timer = challenge_s;
@@ -6254,6 +6317,7 @@ impl WorldSim {
                         let has_los = g.men.iter().any(|s| s.hp > 0.0 && los_floors(s.at, s.floor, self.player_at, player_floor, false));
                         if (seen_player || has_los) && stood {
                             g.state = SquadState::Detain;
+                            g.timer = detain_s;
                         } else if seen_player {
                             g.state = SquadState::Engage;
                             g.hostile = true;
@@ -6273,7 +6337,10 @@ impl WorldSim {
                         g.lost_for = 0.0;
                     } else {
                         Self::move_squad(&mut g.men, ground, interiors, &bar_snap, &mut bar_dmg, self.player_at, player_floor, walk_spd, dt, 2.4);
-                        if nearest_d < 3.0 {
+                        // If they cannot get to you (a door, a stair), they come in
+                        // all the same: the search happens where you stand.
+                        g.timer -= dt;
+                        if nearest_d < 3.0 || g.timer <= 0.0 {
                             robbed = true;
                             g.ignore_for = calm_s;
                             g.meter = 0.0;
@@ -6428,10 +6495,15 @@ impl WorldSim {
                     Self::move_squad(&mut g.men, ground, interiors, &bar_snap, &mut bar_dmg, g.last_seen, tf, walk_spd * 1.4, dt, 1.5);
                     g.timer -= dt;
                     if g.meter >= 1.0 {
-                        if g.hostile || curfew_out || self.inv.has_rifle || self.player_gait != Gait::Still {
+                        if g.hostile || curfew_out || self.inv.has_rifle || (self.player_gait != Gait::Still && !leave_indoors) {
                             g.state = SquadState::Engage;
                             g.hostile = true;
                             g.lost_for = 0.0;
+                        } else if leave_indoors {
+                            g.meter = 0.0;
+                            g.ignore_for = calm_s;
+                            g.hostile = false;
+                            g.state = SquadState::Patrol;
                         } else {
                             g.state = SquadState::Challenge;
                             g.timer = challenge_s;
@@ -8582,6 +8654,170 @@ mod tests {
     }
 
     #[test]
+    fn soldiers_who_cannot_reach_you_indoors_come_in_rather_than_wait_at_the_door() {
+        // A patrol halted you through a window and you stood still. If the door or
+        // the stair keeps them from you, they do not stand outside for days (and
+        // shoot when you step out): within a minute the search happens.
+        let (city, _) = crate::load_heihe().unwrap();
+        let mut sim = WorldSim::new(&city);
+        let ground = Ground::new_with_interiors(&city, &sim.interiors);
+        let forces = load_forces();
+        let home = sim.interiors.iter().position(|i| i.kind == InteriorKind::PlayerHome).unwrap();
+        let (inside, outside) = (sim.interiors[home].front_door.inside, sim.interiors[home].front_door.outside);
+        let away = outside.add(outside.sub(inside).norm().mul(5.0));
+        // By the stove, as the days are spent.
+        let stove = sim.interiors[home].stove_at.unwrap();
+        sim.hour = hm(10, 0);
+        sim.spawn_wait = 1.0e6;
+        sim.squads.clear();
+        sim.active_interior = Some(home);
+        sim.player_at = stove;
+        sim.player_floor = 0;
+        sim.inv.has_rifle = false;
+        sim.inv.food = 3;
+        sim.interiors[home].front_door.open = false;
+        sim.interiors[home].front_door.barricade_hp = 1.0e6;
+        sim.squads.push(Squad {
+            id: 72,
+            state: SquadState::Detain,
+            route_idx: 0,
+            wp_idx: 0,
+            wp_dir: 1,
+            men: vec![Soldier {
+                id: 720,
+                at: away,
+                floor: 0,
+                facing: inside.sub(away).y.atan2(inside.sub(away).x),
+                hp: 40.0,
+                optics: false,
+                shot_cd: 0.0,
+                speed: 0.0,
+                phase: 0.0,
+                in_cover: false,
+                vault_t: 0.0,
+                grenade_cd: 0.0,
+            }],
+            meter: 1.0,
+            last_seen: stove,
+            lost_for: 0.0,
+            timer: forces.num_or("infantry_group", "detain_s", 45.0),
+            ignore_for: 0.0,
+            held_at: stove,
+            shouted: true,
+            hostile: false,
+            stuck_t: 0.0,
+            last_lead_at: away,
+        });
+        let mut done_after = None;
+        for k in 0..300 {
+            sim.spawn_wait = 1.0e6;
+            sim.tick(&city, &ground, &forces, &SimInput::default(), 0.2);
+            assert!(sim.squads.iter().all(|g| g.state != SquadState::Engage && !g.hostile), "they shot at someone standing still");
+            if sim.squads.iter().all(|g| g.id != 72 || g.state == SquadState::Patrol) {
+                done_after = Some(k as f32 * 0.2);
+                break;
+            }
+        }
+        let t = done_after.expect("still at the door after a minute");
+        assert!(t <= forces.num_or("infantry_group", "detain_s", 45.0) + 1.0, "{t}");
+        assert_eq!(sim.body.hp, 100.0);
+        assert!(!sim.dead);
+    }
+
+    #[test]
+    fn under_the_occupation_a_patrol_leaves_someone_it_glimpses_indoors_to_the_sweeps() {
+        // A patrol on its round sees you through the window. On the invasion
+        // night that brings them in; under the occupation they walk on:
+        // searching people at home is the sweeps' and the visits' work (L3).
+        let (city, _) = crate::load_heihe().unwrap();
+        let mut sim = WorldSim::new(&city);
+        let ground = Ground::new_with_interiors(&city, &sim.interiors);
+        let forces = load_forces();
+        let home = sim.interiors.iter().position(|i| i.kind == InteriorKind::PlayerHome).unwrap();
+        // The curtains open, a spot in the home and a spot in the street with a
+        // clear view between.
+        sim.interiors[home].curtains_closed = false;
+        let door = sim.interiors[home].front_door.inside;
+        let grid = |r: f32, step: f32| {
+            let n = (r / step) as i32;
+            (-n..=n).flat_map(move |i| (-n..=n).map(move |j| door.add(P2::new(i as f32 * step, j as f32 * step))))
+        };
+        let (stove, away) = grid(14.0, 0.5)
+            .filter(|&p| sim.interiors[home].contains(p))
+            .find_map(|p| {
+                grid(16.0, 1.0)
+                    .filter(|&q| {
+                        sim.interiors.iter().all(|it| !it.contains(q))
+                            && ground.free(q, 0.4)
+                            && ground.in_playable_land(q)
+                            && (4.0..9.0).contains(&q.dist(p))
+                            && ground.clear_line_with_interiors(&sim.interiors, q, p, false)
+                    })
+                    .next()
+                    .map(|q| (p, q))
+            })
+            .expect("no window onto the street from the home");
+        let inside = stove;
+        sim.assault_over = true;
+        // The sweep of the first days has been through every building.
+        sim.swept = vec![true; sim.interiors.len()];
+        sim.sweep_warned = vec![true; sim.interiors.len()];
+        sim.hour = hm(10, 0) + 24.0 * 10.0;
+        sim.spawn_wait = 1.0e6;
+        sim.squads.clear();
+        sim.active_interior = Some(home);
+        sim.player_at = stove;
+        sim.player_floor = 0;
+        sim.inv.has_rifle = false;
+        sim.inv.food = 6;
+        sim.squads.push(Squad {
+            id: 73,
+            state: SquadState::Check,
+            route_idx: 0,
+            wp_idx: 0,
+            wp_dir: 1,
+            men: vec![Soldier {
+                id: 730,
+                at: away,
+                floor: 0,
+                facing: inside.sub(away).y.atan2(inside.sub(away).x),
+                hp: 40.0,
+                optics: false,
+                shot_cd: 0.0,
+                speed: 0.0,
+                phase: 0.0,
+                in_cover: false,
+                vault_t: 0.0,
+                grenade_cd: 0.0,
+            }],
+            meter: 1.0,
+            last_seen: stove,
+            lost_for: 0.0,
+            timer: 14.0,
+            ignore_for: 0.0,
+            held_at: stove,
+            shouted: false,
+            hostile: false,
+            stuck_t: 0.0,
+            last_lead_at: away,
+        });
+        let searched = sim.occ.inspections;
+        let mut let_be = false;
+        for _ in 0..300 {
+            sim.spawn_wait = 1.0e6;
+            sim.tick(&city, &ground, &forces, &SimInput::default(), 0.2);
+            for g in &sim.squads {
+                assert!(!matches!(g.state, SquadState::Challenge | SquadState::Detain | SquadState::Engage), "{:?}", g.state);
+                let_be |= g.ignore_for > 0.0;
+            }
+        }
+        assert!(let_be, "the patrol never had you in sight");
+        assert_eq!(sim.occ.inspections, searched, "searched through the window");
+        assert_eq!(sim.inv.food, 6);
+        assert_eq!(sim.body.hp, 100.0);
+    }
+
+    #[test]
     fn complying_with_challenge_at_long_range_45m_detains_without_shooting() {
         let (city, _) = crate::load_heihe().unwrap();
         let mut sim = WorldSim::new(&city);
@@ -10361,6 +10597,12 @@ mod tests {
         sim.tick(&city, &ground, &forces, &e, 0.05);
         assert!(sim.carried_contraband().is_empty(), "hidden");
         assert!(sim.interiors[home].hidden.armed() && sim.interiors[home].hidden.radio);
+        // The things worth selling come out of the cupboard first (L4), then
+        // what is hidden behind it.
+        assert!(!sim.purse.at_home.is_empty());
+        sim.tick(&city, &ground, &forces, &e, 0.05);
+        assert!(sim.purse.at_home.is_empty() && !sim.purse.carried.is_empty(), "the valuables");
+        assert!(sim.carried_contraband().is_empty(), "still hidden");
         sim.tick(&city, &ground, &forces, &e, 0.05);
         assert!(sim.inv.has_rifle && sim.inv.has_radio && sim.inv.ammo == 30, "and taken out again");
         assert!(sim.interiors[home].hidden.is_empty());

@@ -47,6 +47,7 @@
     "challenge_s": 1.6,
     "lose_sight_s": 4.0,
     "search_s": 45.0,
+    "detain_s": 45.0,
     "calm_after_search_s": 60.0,
     "conduct": {
       "outside_after_crossing": "challenged, then shot at if you run",

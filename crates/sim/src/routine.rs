@@ -60,6 +60,8 @@ pub enum Stop {
     NoWater,
     /// No food left.
     NoFood,
+    /// The food at home will last only a few more days.
+    LowFood,
     /// Nothing left to burn and the room is freezing.
     NoFuel,
     /// Ill enough to need care.
@@ -86,6 +88,7 @@ impl Stop {
             Stop::Searched => ("他们搜过你，走了。", "They searched you and moved on."),
             Stop::NoWater => ("没有水了，炉子也没火化雪。", "No water left, and no fire to melt snow."),
             Stop::NoFood => ("吃的没了。", "The food is gone."),
+            Stop::LowFood => ("家里的吃的只够几天了。", "The food at home will last only a few more days."),
             Stop::NoFuel => ("没有能烧的了，屋里在结冰。", "Nothing left to burn, and the room is freezing."),
             Stop::Ill => ("你病得不轻。", "You are badly ill."),
             Stop::Hurt => ("你受了伤。", "You are hurt."),
@@ -169,6 +172,8 @@ impl WorldSim {
         let occ_before = (self.occ.registration_ordered, self.occ.deadline_passed, self.occ.group_warnings, self.occ.boots, self.occ.inspections);
         let warned_before = self.sweep_warned_here();
         let visit_before = self.visit_at;
+        let low_food = crate::money::get().num("routine", "low_food_days");
+        let food_ok_before = self.food_days() >= low_food;
         let mut passed = 0.0;
         let mut stop = Stop::Done;
         while passed + STEP_H * 0.5 < hours {
@@ -243,6 +248,10 @@ impl WorldSim {
             }
             if self.body.hunger < r.eat_below - 10.0 && self.inv.food == 0 {
                 stop = Stop::NoFood;
+                break;
+            }
+            if food_ok_before && self.food_days() < low_food {
+                stop = Stop::LowFood;
                 break;
             }
             if fuel_left == 0 && room_c < 2.0 && !fire {
@@ -323,6 +332,35 @@ mod tests {
         assert!(stops.contains(&Stop::SweepComing), "the sweep reaches the basement: {stops:?}");
         assert!(total > 24.0 * 5.0 || sim.dead, "{stops:?} {total}");
         assert!(t0.elapsed().as_secs_f32() < 30.0, "a month at a glance is quick: {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn days_stop_when_the_food_runs_low() {
+        let (city, ground, forces) = world();
+        let mut sim = sheltered(&city, &ground, &forces, 9);
+        sim.order_posted = true;
+        for i in 0..sim.interiors.len() {
+            sim.mark_swept(i);
+        }
+        sim.inv.food = 12;
+        sim.inv.water = 30;
+        sim.body.hunger = 71.0;
+        let r = Routine::default();
+        let low = crate::money::get().num("routine", "low_food_days");
+        let mut stops = Vec::new();
+        let mut total = 0.0;
+        while total < 24.0 * 12.0 && !sim.dead {
+            let p = sim.pass_time(&city, &ground, &forces, &r, 24.0 * 12.0 - total);
+            total += p.hours;
+            stops.push(p.stop);
+            if p.stop == Stop::LowFood || p.hours == 0.0 {
+                break;
+            }
+        }
+        assert_eq!(stops.last(), Some(&Stop::LowFood), "{stops:?}");
+        let left = sim.food_days();
+        assert!(left < low && left > low - 1.0, "stopped with {left:.2} days of food left");
+        assert!(sim.inv.food > 0);
     }
 
     /// Days passed at a glance must agree with the same days played step by
