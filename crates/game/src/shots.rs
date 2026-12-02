@@ -883,7 +883,7 @@ struct InteriorPlan {
     frames: u32,
 }
 
-const INTERIOR_NAMES: [&str; 14] = [
+const INTERIOR_NAMES: [&str; 15] = [
     "01_shop_interior_lit",
     "02_blackout_ambush_indoor",
     "03_player_home_stove",
@@ -898,6 +898,7 @@ const INTERIOR_NAMES: [&str; 14] = [
     "12_july_rain_river",
     "13_october_street",
     "14_november_freeze_up",
+    "15_checkpoint_line",
 ];
 
 fn retarget_interior(mut commands: Commands, seed: Option<Res<InteriorPlanSeed>>) {
@@ -1177,6 +1178,45 @@ fn configure_interior_scene(
             clock.fog = 0.0;
             clock.flashlight_on = sim.flashlight_on;
             (pat, 1.55, Vec::new())
+        }
+        14 => {
+            // 15: 10:30 on 20 January, twelve metres short of the checkpoint by the
+            // district government: concrete blocks across the road, sandbags at the
+            // kerb, three men holding it.
+            let still = sim::survival::SimInput { clock_running: true, ..Default::default() };
+            sim.hour = sim::survival::DAWN_HOUR + 0.001;
+            sim.tick(&heihe.city, &heihe.ground, forces, &still, 0.05);
+            let home = sim.interiors.iter().position(|it| it.kind == InteriorKind::PlayerHome).unwrap_or(0);
+            sim.player_at = sim.interiors[home].front_door.outside;
+            sim.hour = 24.0 * 3.0 + hm(10, 30);
+            sim.tick(&heihe.city, &heihe.ground, forces, &still, 0.05);
+            let post = sim.occ.posts.get(1).cloned();
+            let mut pat = sim.player_at;
+            if let Some(p) = &post {
+                let along = P2::new(p.yaw.cos(), p.yaw.sin());
+                let want = p.at.add(along.mul(12.0));
+                pat = heihe.ground.snap_walkable(want, 0.35, 3.0).unwrap_or(want);
+                let d = p.at.sub(pat);
+                sim.player_facing = d.y.atan2(d.x);
+            }
+            sim.player_at = pat;
+            sim.blackout = true;
+            sim.weather_override = Some(Weather::Clear);
+            sim.weather = Weather::Clear;
+            sim.fog_density = 0.0;
+            sim.player_anim = AnimState::Idle;
+            let posts = &sim.occ.posts;
+            sim.squads.retain(|g| posts.iter().any(|p| p.squad == Some(g.id)));
+            sim.sms = None;
+            sim.subtitle_ttl = 0.0;
+            sim.prompt.clear();
+
+            clock.hour = sim.hour;
+            clock.speed = 1.0;
+            clock.blackout = true;
+            clock.fog = 0.0;
+            clock.flashlight_on = sim.flashlight_on;
+            (pat, 1.7, Vec::new())
         }
         6 => {
             // 07: the evening of 18 January: the order sheet is up and the curfew on.

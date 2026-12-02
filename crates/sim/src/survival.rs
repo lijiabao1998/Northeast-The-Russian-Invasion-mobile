@@ -729,6 +729,23 @@ pub enum Inspect {
     Sweep,
     Patrol,
     Visit,
+    Checkpoint,
+    Wave,
+    Filtration,
+}
+
+impl Inspect {
+    /// The key for this kind of search in data/occupation.json.
+    pub fn key(self) -> &'static str {
+        match self {
+            Inspect::Sweep => "sweep",
+            Inspect::Patrol => "patrol",
+            Inspect::Visit => "visit",
+            Inspect::Checkpoint => "checkpoint",
+            Inspect::Wave => "wave",
+            Inspect::Filtration => "filtration",
+        }
+    }
 }
 
 /// Why you woke up.
@@ -1164,6 +1181,10 @@ pub struct SimInput {
     pub clock_running: bool,
     /// Lie down to sleep, or get up.
     pub toggle_sleep: bool,
+    /// Delete the chats on the phone.
+    pub wipe_phone: bool,
+    /// At home: leave the phone there, or take it again.
+    pub toggle_phone: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -1215,6 +1236,9 @@ pub struct WorldSim {
     pub visit_at: Option<f32>,
     /// What you find when you next come home, if they came while you were out.
     home_note: Option<(String, String)>,
+    /// L3's second part: the phone, body marks, registration, checkpoints, waves.
+    #[serde(default)]
+    pub occ: crate::occupation::Occupied,
     pub dead: bool,
     #[serde(with = "crate::save::static_str")]
     pub death_zh: crate::save::StaticText,
@@ -1431,6 +1455,7 @@ impl WorldSim {
             sweep_warned: Vec::new(),
             visit_at: None,
             home_note: None,
+            occ: crate::occupation::Occupied::default(),
             dead: false,
             death_zh: "",
             death_en: "",
@@ -1540,6 +1565,16 @@ impl WorldSim {
     }
 
     fn push_sms(&mut self, sender: &str, zh: &str, en: &str) {
+        // What stays on the phone: the militia's own messages (where the guns are,
+        // where to meet) are what a search reads as contact with fighters.
+        let militia = match sender {
+            "老周 · 中央街" | "深夜接应" => 1.0,
+            "楼道求救 & 社区补给" | "海兰街发现物资" => 0.5,
+            _ => 0.0,
+        };
+        if self.occ.phone.has {
+            self.occ.phone.militia += militia;
+        }
         self.sms = Some(Sms { sender: sender.into(), zh: zh.into(), en: en.into() });
         self.sms_ttl = 14.0;
         self.pending_sms_chime = true;
@@ -1678,8 +1713,8 @@ impl WorldSim {
             if m_now == 1 {
                 self.dawn_survived = true;
                 self.say("天亮了。你还活着。前线往南去了，解放军撤出了黑河。", "Dawn. You are still alive. The front has moved south; the PLA has left Heihe.");
-                self.objective_zh = "熬过了第一夜。城里只剩占领军的巡逻：白天他们看得远，少上街。\n他们会挨家挨户搜：别把枪和电台带在身上，藏进家里柜子的夹层（E）。困了在屋里按 J 睡。".into();
-                self.objective_en = "You lived through the first night. Only the occupiers' patrols are left: by day they see far, keep off the streets.\nThey will search every flat: don't carry the gun or the radio, hide them behind the cupboard at home (E). Sleep indoors with J.".into();
+                self.objective_zh = "熬过了第一夜。城里只剩占领军的巡逻：白天他们看得远，少上街。\n他们会挨家挨户搜：别把枪和电台带在身上，藏进家里柜子的夹层（E）。手机里昨夜的短信也会被翻（Backspace 删掉）。困了在屋里按 J 睡。".into();
+                self.objective_en = "You lived through the first night. Only the occupiers' patrols are left: by day they see far, keep off the streets.\nThey will search every flat: don't carry the gun or the radio, hide them behind the cupboard at home (E). They read phones too: wipe last night's messages (Backspace). Sleep indoors with J.".into();
                 self.end_assault();
             } else if m_now == mornings {
                 let (m, d) = clock::date_of(self.hour);
@@ -1687,6 +1722,15 @@ impl WorldSim {
             }
             self.others_take_from_shops();
             self.plan_visit();
+            // Another day of the building's group in the phone.
+            if self.assault_over && self.occ.phone.has && self.occ.phone.in_group {
+                self.occ.phone.group_days += 1.0;
+            }
+            // Waves are planned only on the morning that is now, not on mornings
+            // skipped over while held (those are handled by age_world).
+            if m_now == mornings {
+                self.plan_waves();
+            }
         }
         self.step_occupation(out);
     }
@@ -1719,8 +1763,47 @@ impl WorldSim {
     }
 
     fn add_suspicion(&mut self, what: &str, share: f32) {
-        let w = crate::occupation::get().num("suspicion", what);
+        let o = crate::occupation::get();
+        let w = o.num("suspicion", what);
         self.suspicion = (self.suspicion + w * share).min(100.0);
+        // Something done against them under the occupation brings a search wave,
+        // with dogs, through the neighbourhood where it happened (occupation.md 3.9).
+        if self.assault_over && matches!(what, "radio_call" | "fpv_launch" | "fired_at_troops" | "rally") {
+            let d = o.district_of(self.player_at.x);
+            let by = self.hour + o.num("waves", "reprisal_days") * 24.0;
+            self.occ.reprisal = Some((d, by));
+        }
+    }
+
+    /// Something a search turned up adds to what they know about you.
+    fn add_suspicion_raw(&mut self, amount: f32) {
+        self.suspicion = (self.suspicion + amount).clamp(0.0, 100.0);
+    }
+
+    /// The phone is where a search can read it: on you, or at home with you.
+    pub fn phone_at_hand(&self) -> bool {
+        let p = &self.occ.phone;
+        p.has && (p.carried || (self.active_interior.is_some() && self.active_interior == self.home_index()))
+    }
+
+    /// The building's group can reach you: you are in it and the phone is at hand.
+    pub fn group_reaches_you(&self) -> bool {
+        self.occ.phone.in_group && self.phone_at_hand()
+    }
+
+    /// A gun handled or fired leaves oil on the fingers; a rifle fired leaves a
+    /// bruise on the shoulder (occupation.md 1.3).
+    pub(crate) fn mark_hands(&mut self, fired: bool) {
+        let b = crate::occupation::get();
+        self.occ.gun_oil_until = self.occ.gun_oil_until.max(self.hour + b.num("body_check", "gun_oil_h"));
+        if fired {
+            self.occ.bruise_until = self.occ.bruise_until.max(self.hour + b.num("body_check", "bruise_days") * 24.0);
+        }
+    }
+
+    /// The marks a body check would read off you now.
+    pub fn marked(&self) -> bool {
+        self.occ.gun_oil_until > self.hour || self.occ.bruise_until > self.hour
     }
 
     /// What you carry that a search is looking for.
@@ -1820,6 +1903,7 @@ impl WorldSim {
             let at = self.sweep_hour(i);
             if !self.sweep_warned[i] && self.active_interior == Some(i) && self.hour >= at - warn_h {
                 self.sweep_warned[i] = true;
+                self.occ.boots += 1;
                 out.shout_stoy = true;
                 self.say("楼道里有靴子声和喊声：他们在挨家挨户地搜！", "Boots and shouting on the stairs: they are searching every flat.");
             }
@@ -1836,6 +1920,38 @@ impl WorldSim {
                 self.visit_at = None;
                 self.visit_home(out);
             }
+        }
+        if self.dead {
+            return;
+        }
+
+        // Order No. 2: register at the commandant's office (filtration), by a
+        // deadline; after it, no slip means being taken to be processed.
+        if self.order_posted && !self.occ.registration_ordered && self.hour >= o.num("filtration", "order_hour") {
+            self.occ.registration_ordered = true;
+            let (dm, dd) = clock::date_of(o.num("filtration", "deadline_hour"));
+            self.push_sms(
+                "黑河市临时军事管理处",
+                &format!("第2号布告：全体居民须于{dm}月{dd}日18:00前到爱辉区人民政府（军管处）登记，携带身份证和手机。男性须接受体检。逾期未登记者，一经查获即带走审查。"),
+                "Order No. 2: every resident must register at the district government building (the commandant's office) by 18:00 on 31 January, with ID and phone. Men will be examined. Anyone found unregistered after that will be taken for screening.",
+            );
+            self.objective_zh = format!(
+                "第2号布告：{dm}月{dd}日前去爱辉区人民政府（军管处）登记：排队、按手印、拍照、查手机，男人还要验身。\n登记了才有纸条，过检查站要看。去之前把枪藏好，手机里的东西删掉（Backspace）。"
+            );
+            self.objective_en = "Order No. 2: register at the district government building by 31 January: a queue, fingerprints, photographs, the phone read, men examined.\nThe slip you get is what checkpoints ask for. Hide the gun first, and wipe the phone (Backspace).".into();
+        }
+        if self.occ.registration_ordered && !self.occ.deadline_passed && self.hour >= o.num("filtration", "deadline_hour") {
+            self.occ.deadline_passed = true;
+            if !self.occ.slip {
+                self.say(
+                    "登记的期限过了。从现在起，检查站和巡逻碰上没有登记纸条的人，就带走审查。",
+                    "The deadline to register has passed. From now on, checkpoints and patrols take anyone without a slip for screening.",
+                );
+            }
+        }
+        self.step_waves(out);
+        if self.dead {
+            return;
         }
         if self.active_interior.is_some() && self.active_interior == self.home_index() {
             if let Some((zh, en)) = self.home_note.take() {
@@ -1867,8 +1983,14 @@ impl WorldSim {
     /// The body for `dt` play seconds, staying still where you are, as in real
     /// time. True if it dies.
     pub(crate) fn step_body_resting(&mut self, city: &City, dt: f32) -> bool {
+        self.step_body_still(city, dt, false)
+    }
+
+    /// As `step_body_resting`; `in_hall` is out of the wind under a roof without
+    /// heat (a line in a building's entrance hall).
+    fn step_body_still(&mut self, city: &City, dt: f32, in_hall: bool) -> bool {
         let indoors = self.active_interior.is_some();
-        let sheltered = city.near_heat(self.player_at) || indoors;
+        let sheltered = city.near_heat(self.player_at) || indoors || in_hall;
         let near_fire = self.near_fire();
         self.body.warm_room = self.active_interior.is_some_and(|i| self.interiors[i].room_temp_c >= 10.0);
         self.body.indoors = indoors;
@@ -1909,7 +2031,7 @@ impl WorldSim {
             }
             self.inspect_player(Inspect::Sweep, forced, found);
         } else {
-            self.searched_while_away(i, found, "清查的时候他们来过");
+            self.searched_while_away(i, found, "清查的时候他们来过", Inspect::Sweep);
         }
     }
 
@@ -1928,7 +2050,7 @@ impl WorldSim {
 
     /// They came to building `i` while you were out: if it is your home, what
     /// they found and took is waiting for you.
-    fn searched_while_away(&mut self, i: usize, found: bool, when_zh: &str) {
+    fn searched_while_away(&mut self, i: usize, found: bool, when_zh: &str, by: Inspect) {
         if self.interiors[i].kind != InteriorKind::PlayerHome {
             if found {
                 self.interiors[i].hidden = Default::default();
@@ -1936,29 +2058,63 @@ impl WorldSim {
             return;
         }
         let o = crate::occupation::get();
-        let share = o.num("inspection", "loot_share");
+        let share = if by == Inspect::Wave { o.num("waves", "loot_share") } else { o.num("inspection", "loot_share") };
+        let most = o.num("inspection", "loot_max") as u32;
         let st = &mut self.interiors[i].stash;
-        let take = |n: &mut u32| *n -= (*n as f32 * share).floor() as u32;
+        let take = |n: &mut u32| *n -= ((*n as f32 * share).floor() as u32).min(most);
         take(&mut st.food);
         take(&mut st.water);
         take(&mut st.bandage);
         take(&mut st.warmer);
-        let mut zh = format!("{when_zh}：门被打开，东西被翻得到处都是，柜子里的吃的少了一半。");
-        let mut en = "They came while you were out: the door open, everything turned over, half the food gone.".to_string();
+        let part = if share >= 0.5 { "少了一半" } else { "少了一些" };
+        let mut zh = format!("{when_zh}：门被打开，东西被翻得到处都是，柜子里的吃的{part}。");
+        let mut en = "They came while you were out: the door open, everything turned over, some of the food gone.".to_string();
         if found {
             self.interiors[i].hidden = Default::default();
             self.add_suspicion("contraband_found", 1.0);
             zh.push_str("柜子后面藏的东西不见了。他们知道这是谁家。");
             en.push_str(" What was behind the cupboard is gone. They know whose flat this is.");
         }
+        // The phone you left at home is read where it lies.
+        let p = &self.occ.phone;
+        if p.has && !p.carried && self.next_rand(0x1B03) < o.num("phone", &format!("check_p_{}", by.key())) {
+            let found = self.occ.phone.findings(o);
+            let s: f32 = found.iter().map(|f| f.suspicion).sum();
+            if s > 0.0 {
+                self.add_suspicion_raw(s);
+                zh.push_str("你留在家里的手机被人翻过，聊天记录他们都看了。");
+                en.push_str(" The phone you left at home has been gone through; they have read the chats.");
+            }
+        }
         self.home_note = Some((zh, en));
     }
 
-    /// Being searched, by a sweep, a patrol or a visit. What you carry (or what was
-    /// found hidden where you are) decides most of it; being a man, being known,
-    /// and a door they had to break raise the odds.
-    fn inspect_player(&mut self, by: Inspect, forced: bool, cache_found: bool) {
+    /// A clean person's chance of being taken in this kind of search: no weapon,
+    /// nothing on the phone, no marks. Women's is the men's over the ratio in the
+    /// UN's detainees, except the sweep's, which L3's first part set.
+    fn clean_taken_p(&self, by: Inspect) -> f32 {
         let o = crate::occupation::get();
+        let man = match by {
+            Inspect::Sweep | Inspect::Visit => {
+                return if self.profile.male { o.num("inspection", "man_taken_p") } else { o.num("inspection", "woman_taken_p") };
+            }
+            Inspect::Patrol => o.num("clean", "patrol_man_p"),
+            Inspect::Checkpoint => o.num("clean", "checkpoint_man_p"),
+            Inspect::Wave => o.num("clean", "wave_man_p"),
+            Inspect::Filtration => o.num("clean", "filtration_man_p"),
+        };
+        if self.profile.male { man } else { man / o.num("clean", "men_per_woman") }
+    }
+
+    /// Being searched: by the sweep, a patrol, a visit, a checkpoint, a search wave
+    /// or at filtration. Weapons and the radio (on you, or found hidden where you
+    /// are) decide most of it. Then what else they look at, each with its own odds:
+    /// the phone, a man's hands and shoulder, and after the deadline the slip.
+    /// Being a man, being known and a door they had to break raise the odds for
+    /// someone with nothing on them. True if you were let go.
+    fn inspect_player(&mut self, by: Inspect, forced: bool, cache_found: bool) -> bool {
+        let o = crate::occupation::get();
+        self.occ.inspections += 1;
         let carried = self.carried_contraband();
         let forced_mul = if forced { o.num("inspection", "forced_door_mul") } else { 1.0 };
         if !carried.is_empty() || cache_found {
@@ -1966,7 +2122,7 @@ impl WorldSim {
             self.take_contraband();
             if carried.armed() && self.next_rand(0x1A01) < (o.num("inspection", "armed_shot_p") * forced_mul).min(1.0) {
                 self.kill_player("他们从你身上搜出了枪，当场就开了枪。", "They found the gun on you and shot you where you stood.");
-                return;
+                return false;
             }
             if self.next_rand(0x1A02) < (o.num("inspection", "contraband_detain_p") * forced_mul).min(1.0) {
                 let (zh, en) = if carried.is_empty() {
@@ -1975,49 +2131,508 @@ impl WorldSim {
                     ("他们从你身上搜出了武器和电台。", "They found the weapons and the radio on you.")
                 };
                 self.detain(zh, en);
-                return;
+                return false;
             }
             self.say("东西全被收走了。他们骂了一顿，踢了你两脚，走了。", "They took it all, cursed you, kicked you twice and left.");
-            return;
+            return true;
         }
+
+        // What else they look at.
+        let key = by.key();
+        let mut found: Vec<crate::occupation::Finding> = Vec::new();
+        if self.phone_at_hand() && self.next_rand(0x1B01) < o.num("phone", &format!("check_p_{key}")) {
+            found.extend(self.occ.phone.findings(o));
+        }
+        if self.profile.male && self.marked() && self.next_rand(0x1B02) < o.num("body_check", &format!("p_{key}")) {
+            let bruise = self.occ.bruise_until > self.hour;
+            found.push(crate::occupation::Finding {
+                taken_p: o.num("body_check", "marks_taken_p"),
+                suspicion: o.num("body_check", "marks_suspicion"),
+                zh: if bruise { "他们扒开你的衣服：肩膀上有枪托顶出来的淤青。" } else { "他们闻了闻你的手指：有枪油味。" },
+                en: if bruise { "They pull your coat open: a rifle-butt bruise on your shoulder." } else { "They smell your fingers: gun oil." },
+            });
+        }
+        for f in &found {
+            self.add_suspicion_raw(f.suspicion);
+        }
+
         let listed = self.suspicion >= o.num("suspicion", "listed_at");
-        let base = if self.profile.male { o.num("inspection", "man_taken_p") } else { o.num("inspection", "woman_taken_p") };
         let known = 1.0 + self.suspicion / o.num("inspection", "suspicion_doubles_at");
-        let p = match by {
+        let base = match by {
             Inspect::Visit if listed => o.num("visits", "listed_detain_p"),
-            _ => base * forced_mul * known,
+            _ => self.clean_taken_p(by) * forced_mul * known,
         };
-        if self.next_rand(0x1A03) < p.min(1.0) {
-            let (zh, en) = match by {
-                Inspect::Visit => ("他们手里有名单，上面有你的名字。", "They have a list, and your name is on it."),
-                _ => ("他们挑了几个男人带走，你是其中一个。", "They pick out a few men to take away. You are one."),
+        let mut free = 1.0 - base.min(1.0);
+        for f in &found {
+            free *= 1.0 - f.taken_p.clamp(0.0, 1.0);
+        }
+        if self.next_rand(0x1A03) < 1.0 - free {
+            let (zh, en) = match (found.first(), by) {
+                (Some(f), _) => (f.zh, f.en),
+                (None, Inspect::Visit) if listed => ("他们手里有名单，上面有你的名字。", "They have a list, and your name is on it."),
+                (None, Inspect::Checkpoint) => ("检查站的人把你从队伍里拉了出来。", "At the checkpoint they pull you out of the line."),
+                (None, Inspect::Filtration) => ("过滤没通过。他们把你带进了后面的屋子。", "You do not pass filtration. They take you into a back room."),
+                (None, Inspect::Patrol) => ("他们把你押上了一辆车。", "They put you in a truck."),
+                (None, _) => ("他们挑了几个男人带走，你是其中一个。", "They pick out a few men to take away. You are one."),
             };
             self.detain(zh, en);
-            return;
+            return false;
         }
-        let share = o.num("inspection", "loot_share");
+        // After the deadline, without the slip: taken to be processed.
+        if by != Inspect::Filtration && self.occ.deadline_passed && !self.occ.slip {
+            self.held_for_filtration();
+            return !self.dead && self.occ.slip;
+        }
+        let share = match by {
+            Inspect::Checkpoint | Inspect::Filtration => 0.0,
+            Inspect::Wave => o.num("waves", "loot_share"),
+            _ => o.num("inspection", "loot_share"),
+        };
+        let most = o.num("inspection", "loot_max") as u32;
         let inv = &mut self.inv;
         for n in [&mut inv.food, &mut inv.water, &mut inv.bandage, &mut inv.warmer] {
-            *n -= (*n as f32 * share).floor() as u32;
+            *n -= ((*n as f32 * share).floor() as u32).min(most);
         }
-        let zh = match by {
-            Inspect::Patrol => "他们搜了身，翻走一些吃的，挥手让你走。",
-            _ => "他们搜了身和屋子，拿走一些吃的，让你待着别动，走了。",
+        let read = if found.is_empty() { "" } else { "他们记下了你的名字。" };
+        let (zh, en) = match by {
+            Inspect::Patrol => ("他们搜了身，翻走一些吃的，挥手让你走。", "They searched you, took some of your food, and waved you on."),
+            Inspect::Checkpoint => ("他们看了证件，翻了翻你的口袋，挥手让你过去。", "They look at your papers, go through your pockets, and wave you through."),
+            Inspect::Filtration => ("", ""),
+            _ => ("他们搜了身和屋子，拿走一些吃的，让你待着别动，走了。", "They searched you and the room, took some food, told you to stay put, and left."),
         };
-        self.say(zh, "They searched you, took some of your food, and let you be.");
+        if !zh.is_empty() {
+            self.say(&format!("{zh}{read}"), en);
+        }
+        true
+    }
+
+    /// Held somewhere for `hours`: on a few hundred calories a day, no care, the
+    /// world going on without you. Shared by detention and by being held for
+    /// filtration.
+    fn hold_for(&mut self, hours: f32) {
+        let o = crate::occupation::get();
+        let l = crate::living::get();
+        self.sleeping = false;
+        self.body.asleep = false;
+        self.hour += hours;
+        self.hours_alive += hours;
+        self.days_detained += hours / 24.0;
+        let deficit = (l.kcal_per_day(10.0) - o.num("detention", "kcal_per_day")) * hours / 24.0;
+        let b = &mut self.body;
+        b.hunger = (b.hunger - deficit * 100.0 / l.num("body", "food_reserve_kcal")).max(5.0);
+        b.thirst = b.thirst.clamp(40.0, 70.0);
+        b.illness = (b.illness + o.num("detention", "illness_per_day") * hours / 24.0).min(90.0);
+        b.temp = 36.4;
+        b.bleeding = false;
+        b.fatigue = 70.0;
+        self.age_world(hours);
+    }
+
+    /// Stopped without the slip after the deadline: marched to the commandant's
+    /// office and held in its corridor until they process you, then filtration.
+    fn held_for_filtration(&mut self) {
+        let o = crate::occupation::get();
+        let days = o.between("filtration", "held_days", self.next_rand(0x0F01));
+        let mut end = self.hour + days * 24.0;
+        end += (o.num("detention", "release_hour") - clock::time_of_day(end)).rem_euclid(24.0);
+        let hours = end - self.hour;
+        self.take_contraband();
+        self.hold_for(hours);
+        let d = (hours / 24.0).round().max(1.0);
+        self.say(
+            &format!("你没有登记纸条。他们把你押到军管处，在走廊的地上关了 {d:.0} 天，等着过滤。"),
+            &format!("You have no slip. They march you to the commandant's office and hold you on the corridor floor for {d:.0} days, waiting for filtration."),
+        );
+        if let Some((_, door)) = self.office_door() {
+            self.player_at = door;
+            self.player_floor = 0;
+        }
+        self.filtration_check();
+    }
+
+    /// Filtration: fingerprints and photographs, the phone read for twenty
+    /// minutes, a man stripped to the waist (occupation.md 1.3, 2.1). Passing it
+    /// gives you the slip. True if you passed.
+    fn filtration_check(&mut self) -> bool {
+        let o = crate::occupation::get();
+        self.occ.filtrations += 1;
+        let read_h = o.num("phone", "check_min") / 60.0;
+        self.hour += read_h;
+        self.hours_alive += read_h;
+        let passed = self.inspect_player(Inspect::Filtration, false, false);
+        if passed && !self.dead {
+            self.occ.slip = true;
+            self.occ.office_queue_h = None;
+            self.say(
+                "按了手印，拍了正面和侧面的照片，手机插在电脑上读了二十分钟。他们给了你一张盖了章的纸条：以后过检查站要出示。",
+                "Fingerprints, photographs from the front and the side, the phone read on a computer for twenty minutes. They give you a stamped slip: show it at every checkpoint.",
+            );
+            self.subtitle_ttl = 10.0;
+        }
+        passed
+    }
+
+    /// The commandant's office, where you register: the interior and its door.
+    pub fn office_door(&self) -> Option<(usize, P2)> {
+        let name = crate::occupation::get().text("filtration", "office");
+        self.interiors.iter().position(|i| i.name == name).map(|i| (i, self.interiors[i].front_door.outside))
+    }
+
+    /// The checkpoints go up: each on its crossing, turned along the street the
+    /// line runs down, with staggered concrete blocks in the road and sandbags at
+    /// the kerb for the men.
+    fn setup_posts(&mut self, city: &City, ground: &Ground) {
+        let o = crate::occupation::get();
+        self.occ.posts.clear();
+        for (k, (x, y)) in o.pairs("checkpoints", "posts").into_iter().enumerate() {
+            let want = P2::new(x, y);
+            let at = ground.snap_walkable(want, 0.4, 6.0).unwrap_or(want);
+            let mut best = (f32::MAX, 0.0f32);
+            for r in city.roads.iter().filter(|r| !r.pedestrian() && !r.name.is_empty()) {
+                for w in r.line.windows(2) {
+                    let d = nearest_on_segment(at, w[0], w[1]).dist(at);
+                    if d < best.0 {
+                        let v = w[1].sub(w[0]);
+                        best = (d, v.y.atan2(v.x));
+                    }
+                }
+            }
+            let yaw = best.1;
+            let along = P2::new(yaw.cos(), yaw.sin());
+            let across = along.right();
+            let props = [
+                // A chicane: two blocks across each lane, staggered, so a car has
+                // to weave through at walking pace.
+                (along.mul(6.0).add(across.mul(-1.6)), BarricadeKind::Concrete),
+                (along.mul(6.0).add(across.mul(-3.4)), BarricadeKind::Concrete),
+                (along.mul(-6.0).add(across.mul(1.6)), BarricadeKind::Concrete),
+                (along.mul(-6.0).add(across.mul(3.4)), BarricadeKind::Concrete),
+                // A low wall of sandbags at the kerb, the men's cover.
+                (across.mul(4.6).add(along.mul(-1.8)), BarricadeKind::Sandbag),
+                (across.mul(4.6).add(along.mul(-0.6)), BarricadeKind::Sandbag),
+                (across.mul(4.6).add(along.mul(0.6)), BarricadeKind::Sandbag),
+                (across.mul(4.6).add(along.mul(1.8)), BarricadeKind::Sandbag),
+            ];
+            for (off, kind) in props {
+                if let Some(p) = ground.snap_walkable(at.add(off), 0.4, 1.5) {
+                    self.barricades.push(Barricade { at: p, kind, yaw, shoved: false, hp: kind.max_hp() });
+                }
+            }
+            self.occ.posts.push(crate::occupation::Post {
+                at,
+                yaw,
+                name: o.text_at("checkpoints", "names", k).to_string(),
+                squad: None,
+                down_until: 0.0,
+                passed: false,
+                near: false,
+            });
+        }
+    }
+
+    /// Where man `i` of a post stands: across the road, one each side and one in
+    /// the middle.
+    pub fn post_spot(post: &crate::occupation::Post, i: usize) -> P2 {
+        let along = P2::new(post.yaw.cos(), post.yaw.sin());
+        post.at.add(along.right().mul((i as f32 - 1.0) * 2.2))
+    }
+
+    /// The post's squad, if it has men standing.
+    fn post_squad(&self, k: usize) -> Option<&Squad> {
+        let id = self.occ.posts.get(k)?.squad?;
+        self.squads.iter().find(|g| g.id == id && g.men.iter().any(|m| m.hp > 0.0))
+    }
+
+    /// Men at the posts. A post shot up stays empty until the next morning; one
+    /// whose men were moved on (days passed, you were held) is manned again.
+    fn man_posts(&mut self, forces: &Forces) {
+        let soldier_hp = forces.num_or("infantry_group", "soldier_hp", 40.0);
+        let opt_p = forces.num("infantry_group", "night_optics_p");
+        for k in 0..self.occ.posts.len() {
+            if let Some(id) = self.occ.posts[k].squad {
+                match self.squads.iter().find(|g| g.id == id) {
+                    Some(g) if g.men.iter().any(|m| m.hp > 0.0) => continue,
+                    Some(_) => {
+                        let morning = clock::time_of_day(DAWN_HOUR);
+                        self.occ.posts[k].down_until = self.hour + (morning - clock::time_of_day(self.hour)).rem_euclid(24.0);
+                        self.occ.posts[k].squad = None;
+                        continue;
+                    }
+                    None => self.occ.posts[k].squad = None,
+                }
+            }
+            if self.hour < self.occ.posts[k].down_until {
+                continue;
+            }
+            let post = self.occ.posts[k].clone();
+            let mut men = Vec::new();
+            for i in 0..3 {
+                self.next_id += 1;
+                men.push(Soldier {
+                    id: self.next_id,
+                    at: Self::post_spot(&post, i),
+                    floor: 0,
+                    facing: post.yaw + if i % 2 == 0 { 0.0 } else { std::f32::consts::PI },
+                    hp: soldier_hp,
+                    optics: self.next_rand(0x9050 + i as u32) < opt_p,
+                    shot_cd: 0.4,
+                    speed: 0.0,
+                    phase: i as f32 * 0.9,
+                    in_cover: false,
+                    vault_t: 0.0,
+                    grenade_cd: 2.0 + i as f32 * 1.5,
+                });
+            }
+            self.next_id += 1;
+            let id = self.next_id;
+            self.squads.push(Squad {
+                id,
+                state: SquadState::Patrol,
+                route_idx: usize::MAX,
+                wp_idx: 0,
+                wp_dir: 1,
+                men,
+                meter: 0.0,
+                last_seen: post.at,
+                lost_for: 0.0,
+                timer: 0.0,
+                ignore_for: 0.0,
+                held_at: post.at,
+                shouted: false,
+                hostile: false,
+                stuck_t: 0.0,
+                last_lead_at: post.at,
+            });
+            self.occ.posts[k].squad = Some(id);
+        }
+    }
+
+    /// The occupied streets: the checkpoints and the office where you register.
+    /// True if it took the E key, or the time, this tick.
+    fn step_occupied_streets(&mut self, city: &City, ground: &Ground, forces: &Forces, input: &SimInput) -> bool {
+        if !self.assault_over || self.dead {
+            return false;
+        }
+        let o = crate::occupation::get();
+        if !self.occ.checkpoints_up && self.hour >= o.num("checkpoints", "from_hour") {
+            self.occ.checkpoints_up = true;
+            self.setup_posts(city, ground);
+            let names: Vec<String> = self.occ.posts.iter().map(|p| p.name.clone()).collect();
+            let zh = format!("城里设了检查站：{}。过的时候要排队，看证件，搜身，翻手机。", names.join("、"));
+            let en = "Checkpoints are up in town. A line, papers, a search, the phone read.";
+            if self.group_reaches_you() {
+                self.push_sms("楼里的群", &zh, en);
+            } else {
+                self.say(&zh, en);
+            }
+        }
+        if !self.occ.checkpoints_up {
+            return false;
+        }
+        self.man_posts(forces);
+        if self.active_interior.is_some() {
+            for p in &mut self.occ.posts {
+                p.near = false;
+            }
+            return false;
+        }
+
+        // By day, into a checkpoint's line; past one in sight of it, noted.
+        let curfew = self.curfew_now();
+        let zone = o.num("checkpoints", "zone_m");
+        let watch = o.num("checkpoints", "watch_m");
+        for k in 0..self.occ.posts.len() {
+            let d = self.occ.posts[k].at.dist(self.player_at);
+            if self.occ.posts[k].passed {
+                if d > watch {
+                    self.occ.posts[k].passed = false;
+                }
+                continue;
+            }
+            let manned = self.post_squad(k).map(|g| (g.hostile, g.meter));
+            let Some((hostile, meter)) = manned else {
+                self.occ.posts[k].near = false;
+                continue;
+            };
+            if curfew || hostile {
+                self.occ.posts[k].near = false;
+                continue;
+            }
+            if d <= zone {
+                self.occ.posts[k].passed = true;
+                self.occ.posts[k].near = false;
+                self.pass_checkpoint(k, city);
+                return true;
+            }
+            if d <= watch {
+                if meter >= 0.3 {
+                    self.occ.posts[k].near = true;
+                }
+            } else if self.occ.posts[k].near {
+                self.occ.posts[k].near = false;
+                self.add_suspicion_raw(o.num("checkpoints", "avoided_suspicion"));
+                self.say("检查站的兵一直盯着你，看你从旁边绕了过去。", "The men at the checkpoint watched you go round it.");
+            }
+        }
+
+        // The commandant's office: the line to register.
+        if let Some((_, door)) = self.office_door() {
+            if self.occ.registration_ordered && !self.occ.slip && door.dist(self.player_at) <= 3.0 {
+                let t = clock::time_of_day(self.hour);
+                let (from, to) = (o.num("filtration", "open_from"), o.num("filtration", "open_to"));
+                if t < from || t >= to {
+                    self.prompt = format!("军管处 {from:02.0}:00 到 {to:02.0}:00 办理登记，现在门关着");
+                    return true;
+                }
+                if input.interact_just_pressed {
+                    self.queue_at_office(city);
+                } else {
+                    self.prompt = match self.occ.office_queue_h {
+                        Some(h) => format!("按 E：回到军管处门口的队伍里（前面还要排 {h:.1} 小时）"),
+                        None => "按 E：在军管处门口排队登记".into(),
+                    };
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Through checkpoint `k`: the line, then papers, pockets, the phone and,
+    /// for a man, the hands. A pass leaves the men there calm for a while.
+    fn pass_checkpoint(&mut self, k: usize, city: &City) {
+        let o = crate::occupation::get();
+        let roll = self.next_rand(0xC0C0 + k as u32);
+        let worst = o.num("checkpoints", "worst") as usize == k;
+        let q = if worst { o.between("checkpoints", "worst_queue_h", roll) } else { o.between("checkpoints", "queue_min", roll) / 60.0 };
+        let name = self.occ.posts[k].name.clone();
+        let stood = self.wait_in_line(city, q, false);
+        if self.dead {
+            return;
+        }
+        let took = if stood >= 1.0 { format!("{stood:.1} 小时") } else { format!("{:.0} 分钟", stood * 60.0) };
+        if stood + 1e-3 < q {
+            self.say(
+                &format!("你在{name}检查站排了 {took}，冷得站不住了，离开了队伍。"),
+                "You stood in the checkpoint's line until the cold drove you out of it.",
+            );
+            return;
+        }
+        self.occ.checkpoint_checks += 1;
+        let passed = self.inspect_player(Inspect::Checkpoint, false, false);
+        if passed && !self.dead {
+            self.subtitle_zh = format!("在{name}检查站排了 {took}。{}", self.subtitle_zh);
+            self.calm_post(k);
+        }
+    }
+
+    /// The men at post `k` have just looked you over.
+    fn calm_post(&mut self, k: usize) {
+        let Some(id) = self.occ.posts.get(k).and_then(|p| p.squad) else { return };
+        if let Some(g) = self.squads.iter_mut().find(|g| g.id == id) {
+            g.ignore_for = 60.0;
+            g.meter = 0.0;
+            g.hostile = false;
+            g.state = SquadState::Patrol;
+        }
+    }
+
+    /// Stand in a line for up to `hours`, a quarter of an hour at a time, with the
+    /// weather, the calendar and the cold as in real time: out in the street, or
+    /// (`in_hall`) in a building's unheated entrance hall. Stops early if you die
+    /// or are too cold to stay. Returns the hours stood.
+    fn wait_in_line(&mut self, city: &City, hours: f32, in_hall: bool) -> f32 {
+        let mut out = TickOutput::default();
+        let mut stood = 0.0;
+        self.sleeping = false;
+        self.body.asleep = false;
+        while stood + 1e-4 < hours {
+            let h = crate::routine::STEP_H.min(hours - stood);
+            let dt = h * 3600.0 / TIME_SCALE;
+            self.hour += h;
+            self.hours_alive += h;
+            self.sim_time += dt;
+            stood += h;
+            let (w, fog) = weather_at(self.seed, self.hour);
+            if self.weather_override.is_none() {
+                self.weather = w;
+                self.fog_density = fog;
+            }
+            if w == Weather::Rain {
+                self.last_rain_hour = self.hour;
+            }
+            self.step_calendar(&mut out);
+            if self.dead || self.active_interior.is_some() {
+                break;
+            }
+            self.step_rooms(dt, &mut out);
+            if self.step_body_still(city, dt, in_hall) {
+                break;
+            }
+            self.step_fires(dt);
+            if self.body.temp < crate::occupation::get().num("filtration", "leave_line_c") {
+                break;
+            }
+        }
+        stood
+    }
+
+    /// The line at the commandant's office. The first days after the order it is
+    /// long; it closes at five, and you keep your place for the next morning.
+    fn queue_at_office(&mut self, city: &City) {
+        let o = crate::occupation::get();
+        let left = match self.occ.office_queue_h {
+            Some(h) => h,
+            None => {
+                let busy = self.hour < o.num("filtration", "order_hour") + o.num("filtration", "busy_days") * 24.0;
+                let key = if busy { "busy_queue_h" } else { "queue_h" };
+                o.between("filtration", key, self.next_rand(0x0F10))
+            }
+        };
+        let close = clock::day_index(self.hour) as f32 * 24.0 + o.num("filtration", "open_to");
+        let want = left.min((close - self.hour).max(0.0));
+        // The line runs in through the door and down the unheated hall.
+        let stood = self.wait_in_line(city, want, o.num("filtration", "line_in_hall") > 0.0);
+        if self.dead {
+            return;
+        }
+        let left = (left - stood).max(0.0);
+        if left <= 1e-3 {
+            self.occ.office_queue_h = None;
+            self.filtration_check();
+            return;
+        }
+        self.occ.office_queue_h = Some(left);
+        if stood + 1e-3 < want {
+            self.say(
+                &format!("在军管处门口排了 {stood:.1} 小时，冷得站不住了，你离开了队伍。排到的号还算数：前面还要排 {left:.1} 小时。"),
+                &format!("After {stood:.1} hours in the line the cold drives you out. You keep your number: {left:.1} hours still ahead."),
+            );
+        } else {
+            self.say(
+                &format!("军管处五点关门，还没排到你。明天八点接着排，前面还要排 {left:.1} 小时。"),
+                &format!("The office closes at five before your turn. Come back at eight: {left:.1} hours still ahead."),
+            );
+        }
     }
 
     /// Taken away. Most come back, after days to months, thinner, sick, sometimes
     /// beaten, sometimes having signed; some are moved away for good, a few die.
     /// The world goes on meanwhile: the rooms cool, the shops empty, the sweep
-    /// passes through your home without you.
+    /// passes through your home without you. They keep your phone.
     fn detain(&mut self, why_zh: &str, why_en: &str) {
         let o = crate::occupation::get();
-        let l = crate::living::get();
         self.detentions += 1;
         self.take_contraband();
         self.sleeping = false;
         self.body.asleep = false;
+        let p = &mut self.occ.phone;
+        p.has = false;
+        p.carried = false;
+        p.in_group = false;
+        p.militia = 0.0;
+        p.group_days = 0.0;
+        self.occ.office_queue_h = None;
         if self.next_rand(0x0D01) < o.num("detention", "death_p") {
             self.kill_player("你被带走了，再也没能从关押的地方出来。", "They took you, and you never came out of the place they held you.");
             return;
@@ -2030,18 +2645,7 @@ impl WorldSim {
         let mut end = start + days * 24.0;
         end += (o.num("detention", "release_hour") - clock::time_of_day(end)).rem_euclid(24.0);
         let hours = end - start;
-        self.hour = end;
-        self.hours_alive += hours;
-        self.days_detained += hours / 24.0;
-
-        let deficit = (l.kcal_per_day(10.0) - o.num("detention", "kcal_per_day")) * hours / 24.0;
-        let b = &mut self.body;
-        b.hunger = (b.hunger - deficit * 100.0 / l.num("body", "food_reserve_kcal")).max(5.0);
-        b.thirst = b.thirst.clamp(40.0, 70.0);
-        b.illness = (b.illness + o.num("detention", "illness_per_day") * hours / 24.0).min(90.0);
-        b.temp = 36.4;
-        b.bleeding = false;
-        b.fatigue = 70.0;
+        self.hold_for(hours);
         let beaten = self.next_rand(0x0D04) < o.num("detention", "ill_treated_p");
         if beaten {
             self.body.hp = (self.body.hp - o.num("detention", "ill_treated_hp")).max(20.0);
@@ -2053,7 +2657,6 @@ impl WorldSim {
         } else {
             self.suspicion = (self.suspicion + 10.0).min(100.0);
         }
-        self.age_world(hours);
         if let Some(home) = self.home_index() {
             self.player_at = self.interiors[home].front_door.inside;
             self.player_floor = 0;
@@ -2069,8 +2672,8 @@ impl WorldSim {
             zh.push_str("你在一张\"合作\"的纸上签了字，才被放出来。");
             en.push_str(" You signed a paper promising to cooperate before they let you go.");
         }
-        zh.push_str("今天早上，他们把你扔在家门口。");
-        en.push_str(" This morning they left you at your door.");
+        zh.push_str("今天早上，他们把你扔在家门口。手机没还给你。");
+        en.push_str(" This morning they left you at your door. They kept your phone.");
         self.say(&zh, &en);
         self.subtitle_ttl = 12.0;
     }
@@ -2108,11 +2711,167 @@ impl WorldSim {
                 self.swept[i] = true;
                 let found = !self.interiors[i].hidden.is_empty() && self.next_rand(0x5E02) < crate::occupation::get().num("inspection", "cache_found_p");
                 Self::force_door(&mut self.interiors[i]);
-                self.searched_while_away(i, found, "你不在的时候，清查的人来过");
+                self.searched_while_away(i, found, "你不在的时候，清查的人来过", Inspect::Sweep);
+            }
+        }
+        // A search wave that came through while you were gone.
+        self.size_waves();
+        for i in 0..n {
+            if self.occ.wave_at[i].is_some_and(|at| at <= self.hour) {
+                self.occ.wave_at[i] = None;
+                let found = !self.interiors[i].hidden.is_empty() && self.next_rand(0x3A20) < self.wave_cache_p(i);
+                Self::force_door(&mut self.interiors[i]);
+                self.searched_while_away(i, found, "你不在的时候，挨家搜查的人来过", Inspect::Wave);
             }
         }
         if self.visit_at.is_some_and(|v| v <= self.hour) {
             self.visit_at = None;
+        }
+    }
+
+    fn size_waves(&mut self) {
+        let n = self.interiors.len();
+        let w = &mut self.occ;
+        if w.wave_at.len() != n {
+            w.wave_at.resize(n, None);
+            w.wave_warned.resize(n, false);
+            w.wave_group_warned.resize(n, false);
+            w.wave_dogs.resize(n, false);
+        }
+    }
+
+    /// Which neighbourhood interior `i` is in, for the search waves.
+    fn district_of_interior(&self, i: usize) -> usize {
+        crate::occupation::get().district_of(self.interiors[i].front_door.outside.x)
+    }
+
+    fn wave_cache_p(&self, i: usize) -> f32 {
+        let o = crate::occupation::get();
+        if self.occ.wave_dogs.get(i).copied().unwrap_or(false) {
+            o.num("waves", "reprisal_cache_found_p")
+        } else {
+            o.num("waves", "cache_found_p")
+        }
+    }
+
+    /// Each morning from the fourth: a search wave may start through each
+    /// neighbourhood that has none going, about one a fortnight, and surely within
+    /// a few days of something you did against them there (with dogs).
+    fn plan_waves(&mut self) {
+        let o = crate::occupation::get();
+        if !self.assault_over || (self.mornings as f32) < o.num("waves", "from_day") {
+            return;
+        }
+        self.size_waves();
+        let n_d = o.pairs("waves", "districts").len();
+        let day = clock::day_index(self.hour) as f32;
+        let owed_now = self.occ.reprisal;
+        for d in 0..n_d {
+            let busy = (0..self.interiors.len()).any(|i| self.occ.wave_at[i].is_some() && self.district_of_interior(i) == d);
+            if busy {
+                continue;
+            }
+            let owed = owed_now.is_some_and(|(rd, by)| rd == d && self.hour <= by + 24.0);
+            let roll = self.next_rand(0x3A00 + d as u32);
+            if !owed && roll >= 1.0 / o.num("waves", "mean_days") {
+                continue;
+            }
+            if owed {
+                self.occ.reprisal = None;
+            }
+            self.schedule_wave(d, day, owed);
+        }
+        if self.occ.reprisal.is_some_and(|(_, by)| self.hour > by + 24.0) {
+            self.occ.reprisal = None;
+        }
+    }
+
+    /// A wave through neighbourhood `d` on day `day`: it starts in the morning and
+    /// works along the street, building by building, until the afternoon.
+    pub(crate) fn schedule_wave(&mut self, d: usize, day: f32, dogs: bool) {
+        let o = crate::occupation::get();
+        self.size_waves();
+        let from = o.num("waves", "hour_from");
+        let to = o.num("waves", "hour_to");
+        let start = from + self.next_rand(0x3A10) * (to - from) * 0.4;
+        let mut members: Vec<usize> = (0..self.interiors.len()).filter(|&i| self.district_of_interior(i) == d).collect();
+        let east_first = self.next_rand(0x3A11) < 0.5;
+        members.sort_by(|&a, &b| {
+            let (xa, xb) = (self.interiors[a].front_door.outside.x, self.interiors[b].front_door.outside.x);
+            if east_first { xb.total_cmp(&xa) } else { xa.total_cmp(&xb) }
+        });
+        let span = (to - start).max(0.5);
+        let m = members.len().max(1) as f32;
+        for (k, &i) in members.iter().enumerate() {
+            let at = day * 24.0 + start + span * (k as f32 + 0.5) / m;
+            self.occ.wave_at[i] = Some(at);
+            self.occ.wave_warned[i] = false;
+            self.occ.wave_group_warned[i] = false;
+            self.occ.wave_dogs[i] = dogs;
+        }
+        self.occ.waves += 1;
+    }
+
+    /// The waves going on now: the group's warning for your home and where you
+    /// are, boots on the stairs, and each building's turn.
+    fn step_waves(&mut self, out: &mut TickOutput) {
+        let o = crate::occupation::get();
+        self.size_waves();
+        let n = self.interiors.len();
+        let here = self.active_interior;
+        let home = self.home_index();
+        let warn_h = o.num("sweep", "warning_min") / 60.0;
+        for i in 0..n {
+            let Some(at) = self.occ.wave_at[i] else { continue };
+            let mine = Some(i) == here || Some(i) == home;
+            if mine && !self.occ.wave_group_warned[i] && self.group_reaches_you() {
+                let lead = o.between("phone", "warn_min", hash01(self.seed as i64 ^ i as i64, self.occ.waves as u32)) / 60.0;
+                if self.hour >= at - lead {
+                    self.occ.wave_group_warned[i] = true;
+                    self.occ.group_warnings += 1;
+                    let d = self.district_of_interior(i);
+                    let place = o.text_at("waves", "district_names", d);
+                    let dogs = if self.occ.wave_dogs[i] { "还牵着狗。" } else { "" };
+                    let msg = format!("当兵的在{place}挨家搜，{dogs}快到咱们这栋了！该藏的藏起来。");
+                    self.push_sms("楼里的群", &msg, "The building's group: soldiers are searching flat by flat nearby, and they are close. Hide what you need to hide.");
+                    self.say(&format!("群里有人说：{msg}"), "The group says a search party is close.");
+                }
+            }
+            if Some(i) == here && !self.occ.wave_warned[i] && self.hour >= at - warn_h {
+                self.occ.wave_warned[i] = true;
+                self.occ.boots += 1;
+                out.shout_stoy = true;
+                self.say("楼道里又有靴子声和喊声：他们挨家挨户地搜，到这栋了。", "Boots and shouting on the stairs again: they are searching flat by flat, and they are here.");
+            }
+            if self.hour >= at {
+                self.occ.wave_at[i] = None;
+                self.wave_building(i, out);
+                if self.dead {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The wave reaches building `i`.
+    fn wave_building(&mut self, i: usize, out: &mut TickOutput) {
+        let forced = Self::force_door(&mut self.interiors[i]);
+        if forced {
+            out.door_breach_thud = true;
+        }
+        let found = !self.interiors[i].hidden.is_empty() && self.next_rand(0x3A21) < self.wave_cache_p(i);
+        if self.active_interior == Some(i) {
+            if self.occ.wave_dogs[i] {
+                self.say("他们牵着狗进来了，一间一间地闻。所有人靠墙站好。", "They come in with dogs, room by room. Everyone against the wall.");
+            } else {
+                self.say("当兵的又来挨家搜了：所有人靠墙站好，挨个搜身。", "Soldiers searching flat by flat again: everyone against the wall, searched one by one.");
+            }
+            if found {
+                self.interiors[i].hidden = Default::default();
+            }
+            self.inspect_player(Inspect::Wave, forced, found);
+        } else {
+            self.searched_while_away(i, found, "挨家搜查的人来过", Inspect::Wave);
         }
     }
 
@@ -2151,7 +2910,7 @@ impl WorldSim {
             }
             self.inspect_player(Inspect::Visit, forced, found);
         } else {
-            self.searched_while_away(home, found, "他们一早来家里找过你");
+            self.searched_while_away(home, found, "他们一早来家里找过你", Inspect::Visit);
         }
     }
 
@@ -2503,6 +3262,11 @@ impl WorldSim {
         if self.dead {
             return out;
         }
+        // 2c. Checkpoints and the office where you register (they may take hours).
+        let street_took_e = self.step_occupied_streets(city, ground, forces, input);
+        if self.dead {
+            return out;
+        }
 
         // 3. Body temp, hunger, thirst, blood & quick-use keys.
         let indoors = self.active_interior.is_some();
@@ -2560,7 +3324,9 @@ impl WorldSim {
         self.handle_items(input);
 
         // 4. Scavenging shops & progressive supply caches, indoor loot, NPC dialogue & resistance rally.
-        self.step_interactions(input, dt, &mut out);
+        if !street_took_e {
+            self.step_interactions(input, dt, &mut out);
+        }
 
         // 5. Pedestrians, combat, autonomous militia & active grenades.
         self.step_pedestrians(city, ground, dt);
@@ -3144,6 +3910,37 @@ impl WorldSim {
         if let Some(kind) = input.select_barricade {
             self.selected_barricade = kind;
         }
+        if input.wipe_phone {
+            if !self.occ.phone.has {
+                self.say("你没有手机了：他们收走了。", "You have no phone: they kept it.");
+            } else if !self.phone_at_hand() {
+                self.say("手机留在家里了。", "The phone is at home.");
+            } else {
+                self.occ.phone.wipe(self.hour);
+                self.say(
+                    "你把短信和聊天记录全删了，群还留着。删得太干净，翻手机的人也会起疑。",
+                    "You delete the messages and the chats, and stay in the building's group. A phone wiped too clean makes them wonder too.",
+                );
+            }
+        }
+        if input.toggle_phone {
+            let at_home = self.active_interior.is_some() && self.active_interior == self.home_index();
+            let p = &mut self.occ.phone;
+            if !p.has {
+                self.say("你没有手机了：他们收走了。", "You have no phone: they kept it.");
+            } else if !at_home {
+                self.say("只能在家里把手机放下或带上。", "Only at home can you leave the phone or take it.");
+            } else if p.carried {
+                p.carried = false;
+                self.say(
+                    "手机放在家里了。路上被搜也翻不到它，可出门在外就收不到楼里群的消息。",
+                    "You leave the phone at home. A search in the street won't find it, but out there the building's group can't reach you.",
+                );
+            } else {
+                p.carried = true;
+                self.say("你把手机揣进了兜里。", "You put the phone in your pocket.");
+            }
+        }
         if input.rally_resistance && !self.resistance_active {
             let at_cell = self.caches.iter().any(|c| c.kind == CacheKind::ResistanceCell && c.at.dist(self.player_at) <= 15.0);
             let at_safe_base = self.active_interior.is_some_and(|i| {
@@ -3169,6 +3966,10 @@ impl WorldSim {
         }
         self.resistance_active = true;
         self.add_suspicion("rally", 1.0);
+        // The militia you raise talk on your phone from now on.
+        if self.occ.phone.has {
+            self.occ.phone.militia += 2.0;
+        }
         self.inv.unlock_primary(PrimaryWeapon::Ak74m);
         self.inv.active_primary = PrimaryWeapon::Ak74m;
         self.inv.ammo += 20;
@@ -3473,10 +4274,16 @@ impl WorldSim {
                 if input.interact_just_pressed {
                     if carrying {
                         let c = self.take_contraband();
+                        if c.armed() {
+                            self.mark_hands(false);
+                        }
                         self.interiors[i_idx].hidden.add(c);
                         self.say("把枪、弹药和电台塞进了柜子后面的夹层。", "You push the gun, the rounds and the radio into the space behind the cupboard.");
                     } else {
                         let c = std::mem::take(&mut self.interiors[i_idx].hidden);
+                        if c.armed() {
+                            self.mark_hands(false);
+                        }
                         self.give_contraband(c);
                         self.say("从柜子夹层里取出了藏着的东西。", "You take the hidden things out from behind the cupboard.");
                     }
@@ -3962,6 +4769,7 @@ impl WorldSim {
                     if w.uses_ammo() {
                         self.inv.ammo -= 1;
                     }
+                    self.mark_hands(w.uses_ammo());
                     self.player_shoot_cd = w.cooldown();
                     let dir = target.sub(self.player_at).norm();
                     let yaw = if dir.len() > 0.05 { dir.y.atan2(dir.x) } else { self.player_facing };
@@ -4210,6 +5018,7 @@ impl WorldSim {
             }
             if self.inv.at_ammo(chosen_at) > 0 && self.player_shoot_cd <= 0.0 {
                 self.inv.consume_at(chosen_at);
+                self.mark_hands(true);
                 self.player_shoot_cd = 0.72;
                 let dir = target.sub(self.player_at).norm();
                 if dir.len() > 0.05 {
@@ -5120,10 +5929,15 @@ impl WorldSim {
     }
 
     fn step_squads(&mut self, city: &City, ground: &Ground, forces: &Forces, light: Light, dt: f32, out: &mut TickOutput) {
+        // The men at the checkpoints hold their posts and are not patrols.
+        let posts: Vec<(u32, crate::occupation::Post)> =
+            self.occ.posts.iter().filter_map(|p| p.squad.map(|id| (id, p.clone()))).collect();
+        let post_of = |id: u32| posts.iter().find(|(pid, _)| *pid == id).map(|(_, p)| p);
         if self.hour >= CROSSING_HOUR {
             self.spawn_wait -= dt;
-            let alive_soldiers: usize = self.squads.iter().map(|g| g.men.iter().filter(|m| m.hp > 0.0).count()).sum();
-            let near_groups = self.squads.iter().filter(|g| g.men.iter().any(|m| m.hp > 0.0) && g.men[0].at.dist(self.player_at) < 300.0).count();
+            let patrols = || self.squads.iter().filter(|g| post_of(g.id).is_none());
+            let alive_soldiers: usize = patrols().map(|g| g.men.iter().filter(|m| m.hp > 0.0).count()).sum();
+            let near_groups = patrols().filter(|g| g.men.iter().any(|m| m.hp > 0.0) && g.men[0].at.dist(self.player_at) < 300.0).count();
             if self.spawn_wait <= 0.0 && near_groups < 3 && alive_soldiers < 14 {
                 self.spawn_wait = 16.0;
                 self.try_spawn_squad(city, forces);
@@ -5133,6 +5947,9 @@ impl WorldSim {
         let mul = exposure(self.player_gait, self.body.sheltered);
         // Out in the curfew there is no challenge.
         let curfew_out = self.curfew_now() && self.active_interior.is_none();
+        // By day the men at a checkpoint work the line and leave walkers to the
+        // patrols; in the curfew they shoot like any patrol.
+        let post_by_day = !self.curfew_now();
         let indoor_stealth = if let Some(i_idx) = self.active_interior {
             let intr = &self.interiors[i_idx];
             let room_lit = !self.blackout && self.hour < BLACKOUT_HOUR;
@@ -5230,6 +6047,7 @@ impl WorldSim {
                     s.grenade_cd = (s.grenade_cd - dt).max(0.0);
                 }
             }
+            let post = post_of(g.id);
             let mut seen_player = false;
             let mut nearest_d = f32::MAX;
             for s in &g.men {
@@ -5257,7 +6075,7 @@ impl WorldSim {
             }
 
             // Patrol spots fresh player snow tracks within 9 m inside their cone.
-            if !seen_player && g.state == SquadState::Patrol && g.ignore_for <= 0.0 && self.fog_density < 0.85 {
+            if !seen_player && post.is_none() && g.state == SquadState::Patrol && g.ignore_for <= 0.0 && self.fog_density < 0.85 {
                 'track_scan: for s in &g.men {
                     if s.hp <= 0.0 || s.floor > 0 {
                         continue;
@@ -5302,8 +6120,15 @@ impl WorldSim {
                 g.lost_for += dt;
                 g.meter = (g.meter - dt * 0.3).max(0.0);
             }
+            let calm_post = post.is_some() && post_by_day && !g.hostile;
+            if calm_post {
+                g.meter = g.meter.min(0.45);
+                if g.state == SquadState::Check {
+                    g.state = SquadState::Patrol;
+                }
+            }
 
-            if g.ignore_for <= 0.0 && g.state == SquadState::Patrol && nearest_d <= hearing_r {
+            if g.ignore_for <= 0.0 && !calm_post && g.state == SquadState::Patrol && nearest_d <= hearing_r {
                 g.last_seen = self.player_at;
                 g.meter = g.meter.max(0.4);
                 g.state = SquadState::Check;
@@ -5339,7 +6164,18 @@ impl WorldSim {
 
             match g.state {
                 SquadState::Patrol => {
-                    if let Some(road) = self.patrol_roads.get(g.route_idx) {
+                    if let Some(p) = post {
+                        // Hold the post, looking both ways down the street.
+                        for (i, s) in g.men.iter_mut().enumerate() {
+                            if s.hp <= 0.0 {
+                                continue;
+                            }
+                            Self::move_squad_one(s, ground, interiors, &bar_snap, &mut bar_dmg, Self::post_spot(p, i), 0, walk_spd, dt, 0.6);
+                            if s.speed <= 0.0 {
+                                s.facing = p.yaw + if i % 2 == 0 { 0.0 } else { std::f32::consts::PI };
+                            }
+                        }
+                    } else if let Some(road) = self.patrol_roads.get(g.route_idx) {
                         let wp = road[g.wp_idx.min(road.len() - 1)];
                         let lead = g.men.iter().find(|m| m.hp > 0.0).map(|m| m.at).unwrap_or(wp);
                         if lead.dist(wp) < 2.5 {
@@ -9561,6 +10397,340 @@ mod tests {
         assert!(taken as f32 > planned as f32 * 0.5, "listed and at home: taken {taken} of {planned}");
     }
 
+    /// At home, inside, after two ticks to settle in.
+    fn at_home(city: &City, ground: &Ground, forces: &Forces, sim: &mut WorldSim) -> usize {
+        let home = sim.home_index().unwrap();
+        sim.player_at = sim.interiors[home].stove_at.unwrap();
+        for _ in 0..2 {
+            sim.squads.clear();
+            sim.spawn_wait = 1.0e6;
+            sim.tick(city, ground, forces, &SimInput::default(), 0.05);
+        }
+        assert_eq!(sim.active_interior, Some(home));
+        home
+    }
+
+    #[test]
+    fn the_phone_gives_you_away_unless_wiped() {
+        let (city, _) = crate::load_heihe().unwrap();
+        let mut base = occupied(&city, 0);
+        let home = base.home_index().unwrap();
+        base.player_at = base.interiors[home].front_door.inside;
+        base.active_interior = Some(home);
+        // Lao Zhou's messages from the first night.
+        base.push_sms("老周 · 中央街", "测试。", "Test.");
+        assert!(base.occ.phone.militia > 0.0, "the night's messages are on the phone");
+        let n = 300;
+        let taken = |by: Inspect, f: &dyn Fn(&mut WorldSim)| -> f32 {
+            let mut k = 0;
+            for s in 0..n {
+                let mut sim = reseed(&base, s);
+                f(&mut sim);
+                sim.inspect_player(by, false, false);
+                k += (sim.detentions > 0 || sim.dead) as u32;
+            }
+            k as f32 / n as f32
+        };
+        let full = taken(Inspect::Wave, &|_| {});
+        let wiped = taken(Inspect::Wave, &|sim| sim.occ.phone.wipe(sim.hour));
+        let out_with = taken(Inspect::Patrol, &|sim| sim.active_interior = None);
+        let out_without = taken(Inspect::Patrol, &|sim| {
+            sim.active_interior = None;
+            sim.occ.phone.carried = false;
+        });
+        eprintln!("taken in a search: militia chats on the phone {full:.3}, wiped {wiped:.3}; street patrol with the phone {out_with:.3}, phone left at home {out_without:.3}");
+        assert!(full > 0.2 && full < 0.45, "the militia's messages: {full}");
+        assert!(wiped < 0.06, "wiped: {wiped}");
+        assert!(out_with > 0.1 && out_without < 0.03, "{out_with} vs {out_without}");
+
+        // A wiped phone looks wiped for a week of the group filling it again.
+        let mut sim = reseed(&base, 1);
+        sim.occ.phone.wipe(sim.hour);
+        let o = crate::occupation::get();
+        assert!(sim.occ.phone.looks_wiped(o) && sim.occ.phone.in_group);
+        sim.occ.phone.group_days = o.num("phone", "empty_days");
+        assert!(!sim.occ.phone.looks_wiped(o));
+        // Taken away, the phone stays with them.
+        sim.detain("测试。", "Test.");
+        assert!(!sim.occ.phone.has && !sim.group_reaches_you());
+    }
+
+    #[test]
+    fn a_checkpoint_is_a_line_and_a_search() {
+        let (city, _) = crate::load_heihe().unwrap();
+        let forces = load_forces();
+        let ground = Ground::new_with_interiors(&city, &WorldSim::new(&city).interiors);
+        let mut base = occupied(&city, 0);
+        base.mornings = 3;
+        base.hour = 24.0 * 3.0 + hm(10, 0);
+        for i in 0..base.interiors.len() {
+            base.mark_swept(i);
+        }
+        let bars0 = base.barricades.len();
+        at_home(&city, &ground, &forces, &mut base);
+        assert!(base.occ.checkpoints_up && base.occ.posts.len() == 3);
+        assert!(base.barricades.len() >= bars0 + 8, "concrete and sandbags at each post");
+        for k in 0..3 {
+            let g = base.post_squad(k).expect("manned");
+            assert_eq!(g.men.len(), 3);
+            assert!(base.occ.posts[k].at.dist(P2::new(-46.0, -71.0)) < 400.0);
+        }
+        let into_line = |sim: &mut WorldSim, k: usize| {
+            let p = sim.occ.posts[k].clone();
+            let along = P2::new(p.yaw.cos(), p.yaw.sin());
+            sim.player_at = ground.snap_walkable(p.at.add(along.mul(6.0)), 0.35, 2.5).unwrap();
+            sim.active_interior = None;
+            sim.cutaway_interior = None;
+            sim.spawn_wait = 1.0e6;
+            sim.tick(&city, &ground, &forces, &SimInput::default(), 0.05);
+        };
+        let n = 60;
+        let (mut through, mut armed_bad) = (0, 0);
+        let (mut short_q, mut long_q) = (0.0f32, 0.0f32);
+        for s in 0..n {
+            let mut sim = reseed(&base, s);
+            sim.occ.phone.militia = 0.0;
+            let h0 = sim.hour;
+            into_line(&mut sim, 1);
+            if sim.detentions == 0 && !sim.dead {
+                through += 1;
+                assert_eq!(sim.occ.checkpoint_checks, 1);
+                short_q = short_q.max(sim.hour - h0);
+                // Standing there after, nothing more happens.
+                let h1 = sim.hour;
+                sim.tick(&city, &ground, &forces, &SimInput::default(), 0.05);
+                assert_eq!(sim.occ.checkpoint_checks, 1);
+                assert!(sim.hour - h1 < 0.01);
+            }
+            let mut sim = reseed(&base, s);
+            sim.occ.phone.militia = 0.0;
+            let h0 = sim.hour;
+            into_line(&mut sim, 0);
+            long_q = long_q.max(sim.hour - h0);
+
+            let mut sim = reseed(&base, s);
+            sim.inv.unlock_primary(PrimaryWeapon::Ak74m);
+            sim.inv.has_rifle = false;
+            into_line(&mut sim, 2);
+            armed_bad += (sim.dead || sim.detentions > 0) as u32;
+        }
+        eprintln!("checkpoint: clean through {through}/{n}, longest line {short_q:.2} h, riverfront line up to {long_q:.2} h, with a gun shot or taken {armed_bad}/{n}");
+        assert!(through as f32 > n as f32 * 0.9, "{through}");
+        assert!(short_q > 0.05 && short_q <= 0.8, "{short_q}");
+        assert!(long_q >= 1.0, "the riverfront checkpoint's line takes hours: {long_q}");
+        assert!(armed_bad as f32 > n as f32 * 0.6, "{armed_bad}");
+
+        // In the curfew there is no line: only the guns.
+        let mut sim = reseed(&base, 1);
+        sim.hour = 24.0 * 3.0 + hm(21, 0);
+        into_line(&mut sim, 1);
+        assert_eq!(sim.occ.checkpoint_checks, 0);
+    }
+
+    #[test]
+    fn registering_at_the_office_gives_the_slip() {
+        let (city, _) = crate::load_heihe().unwrap();
+        let forces = load_forces();
+        let ground = Ground::new_with_interiors(&city, &WorldSim::new(&city).interiors);
+        let o = crate::occupation::get();
+        let mut base = occupied(&city, 0);
+        base.mornings = 4;
+        base.hour = o.num("filtration", "order_hour") + 0.001;
+        for i in 0..base.interiors.len() {
+            base.mark_swept(i);
+        }
+        at_home(&city, &ground, &forces, &mut base);
+        assert!(base.occ.registration_ordered, "order No. 2");
+        assert!(base.objective_zh.contains("登记"));
+        // A quiet morning a week on, at the office door.
+        base.mornings = 8;
+        base.hour = 24.0 * 8.0 + hm(8, 30);
+        base.occ.phone.militia = 0.0;
+        let (_, door) = base.office_door().expect("the office");
+        let n = 30;
+        let (mut slips, mut waited) = (0, 0.0f32);
+        for s in 0..n {
+            let mut sim = reseed(&base, s);
+            sim.player_at = door;
+            sim.active_interior = None;
+            sim.cutaway_interior = None;
+            sim.spawn_wait = 1.0e6;
+            sim.tick(&city, &ground, &forces, &SimInput::default(), 0.05);
+            assert!(sim.prompt.contains("登记"), "{}", sim.prompt);
+            let h0 = sim.hour;
+            for _ in 0..3 {
+                sim.spawn_wait = 1.0e6;
+                sim.squads.retain(|g| g.route_idx == usize::MAX);
+                sim.tick(&city, &ground, &forces, &SimInput { interact_just_pressed: true, ..Default::default() }, 0.05);
+                if sim.occ.slip || sim.dead || sim.detentions > 0 {
+                    break;
+                }
+            }
+            waited = waited.max(sim.hour - h0);
+            if !sim.occ.slip {
+                eprintln!("no slip, seed {s}: {:.1} h, body {:.2} °C, line left {:?}: {}", sim.hour - h0, sim.body.temp, sim.occ.office_queue_h, sim.subtitle_zh);
+            }
+            slips += sim.occ.slip as u32;
+            if sim.occ.slip {
+                assert_eq!(sim.occ.filtrations, 1);
+            }
+        }
+        eprintln!("registration: {slips}/{n} came away with the slip; the longest wait {waited:.1} h");
+        assert!(slips as f32 >= n as f32 * 0.8, "{slips}");
+        assert!(waited >= 1.0, "{waited}");
+    }
+
+    #[test]
+    fn after_the_deadline_no_slip_means_being_taken_to_filtration() {
+        let (city, _) = crate::load_heihe().unwrap();
+        let mut base = occupied(&city, 0);
+        base.mornings = 16;
+        base.hour = 24.0 * 16.0 + hm(11, 0);
+        base.occ.registration_ordered = true;
+        base.occ.deadline_passed = true;
+        base.occ.phone.militia = 0.0;
+        let n = 40;
+        let mut slips = 0;
+        for s in 0..n {
+            let mut sim = reseed(&base, s);
+            let h0 = sim.hour;
+            sim.inspect_player(Inspect::Patrol, false, false);
+            if sim.dead || sim.detentions > 0 {
+                continue;
+            }
+            assert!(sim.hour - h0 >= 20.0, "held for days: {}", sim.hour - h0);
+            assert!(sim.occ.slip && sim.occ.filtrations == 1);
+            slips += 1;
+        }
+        eprintln!("stopped without the slip after the deadline: {slips}/{n} held, filtered and let go with the slip");
+        assert!(slips as f32 >= n as f32 * 0.8, "{slips}");
+        // With the slip a patrol lets you go on.
+        let mut sim = reseed(&base, 3);
+        sim.occ.slip = true;
+        let h0 = sim.hour;
+        sim.inspect_player(Inspect::Patrol, false, false);
+        assert!(sim.hour - h0 < 0.01 && sim.occ.filtrations == 0);
+    }
+
+    #[test]
+    fn search_waves_come_with_the_groups_warning() {
+        let (city, _) = crate::load_heihe().unwrap();
+        let forces = load_forces();
+        let ground = Ground::new_with_interiors(&city, &WorldSim::new(&city).interiors);
+        let mut base = occupied(&city, 0);
+        base.mornings = 4;
+        base.hour = 24.0 * 4.0 + hm(7, 30);
+        base.occ.phone.militia = 0.0;
+        base.occ.registration_ordered = true;
+        base.occ.slip = true;
+        for i in 0..base.interiors.len() {
+            base.mark_swept(i);
+        }
+        let home = at_home(&city, &ground, &forces, &mut base);
+        base.inv.food = 10;
+        base.inv.water = 10;
+        base.inv.coal = 10;
+        let d = base.district_of_interior(home);
+        let r = crate::routine::Routine::default();
+        let mut stops_with = Vec::new();
+        let mut stops_without = Vec::new();
+        for (with, stops) in [(true, &mut stops_with), (false, &mut stops_without)] {
+            let mut sim = reseed(&base, 2);
+            if !with {
+                sim.occ.phone.has = false;
+            }
+            let day = clock::day_index(sim.hour) as f32;
+            sim.schedule_wave(d, day, false);
+            let at = sim.occ.wave_at[home].expect("home is in the wave");
+            assert!(at > sim.hour);
+            while sim.occ.wave_at[home].is_some() && !sim.dead && sim.detentions == 0 {
+                let p = sim.pass_time(&city, &ground, &forces, &r, 24.0);
+                stops.push((p.stop, at - sim.hour));
+                if p.hours == 0.0 {
+                    break;
+                }
+            }
+        }
+        eprintln!("a search wave: with the group {stops_with:?}; without a phone {stops_without:?}");
+        use crate::routine::Stop;
+        assert_eq!(stops_with[0].0, Stop::GroupWarning);
+        assert!(stops_with[0].1 > 0.2 && stops_with[0].1 < 1.1, "warned half an hour to an hour ahead");
+        assert!(stops_with.iter().any(|s| s.0 == Stop::WaveComing));
+        assert_eq!(stops_without[0].0, Stop::WaveComing, "without the phone, only the boots");
+        assert!(stops_without[0].1 < 0.3);
+    }
+
+    #[test]
+    fn something_done_against_them_brings_a_wave_with_dogs() {
+        let (city, _) = crate::load_heihe().unwrap();
+        let mut base = occupied(&city, 0);
+        base.mornings = 6;
+        base.hour = 24.0 * 6.0 + hm(7, 1);
+        base.player_at = P2::new(-200.0, -200.0);
+        let o = crate::occupation::get();
+        let d = o.district_of(base.player_at.x);
+        let mut sim = reseed(&base, 1);
+        sim.add_suspicion("fired_at_troops", 1.0);
+        assert!(sim.occ.reprisal.is_some_and(|(rd, _)| rd == d));
+        sim.plan_waves();
+        let members: Vec<usize> = (0..sim.interiors.len()).filter(|&i| sim.district_of_interior(i) == d).collect();
+        assert!(!members.is_empty());
+        assert!(members.iter().all(|&i| sim.occ.wave_at[i].is_some() && sim.occ.wave_dogs[i]), "a wave with dogs through that neighbourhood");
+        assert!(sim.occ.reprisal.is_none());
+        // Otherwise about one a fortnight per neighbourhood.
+        let n = 400;
+        let mut planned = 0;
+        for s in 0..n {
+            let mut sim = reseed(&base, s);
+            sim.plan_waves();
+            planned += sim.occ.waves;
+        }
+        let per = planned as f32 / (n as f32 * o.pairs("waves", "districts").len() as f32);
+        eprintln!("search waves: {per:.3} per neighbourhood per morning, one every {:.1} days", 1.0 / per);
+        assert!(per > 0.04 && per < 0.11, "waves per neighbourhood per morning: {per}");
+    }
+
+    #[test]
+    fn a_gun_leaves_marks_on_a_man() {
+        let (city, _) = crate::load_heihe().unwrap();
+        let mut base = occupied(&city, 0);
+        base.occ.phone.militia = 0.0;
+        base.mark_hands(true);
+        assert!(base.marked());
+        let mut later = base.clone();
+        later.hour += 30.0;
+        assert!(later.marked(), "the bruise outlasts the oil");
+        later.hour += 24.0 * 7.0;
+        assert!(!later.marked());
+        let n = 200;
+        let taken = |male: bool| -> f32 {
+            let mut k = 0;
+            for s in 0..n {
+                let mut sim = reseed(&base, s);
+                sim.profile.male = male;
+                sim.occ.slip = true;
+                sim.inspect_player(Inspect::Filtration, false, false);
+                k += (sim.detentions > 0 || sim.dead) as u32;
+            }
+            k as f32 / n as f32
+        };
+        let (man, woman) = (taken(true), taken(false));
+        eprintln!("filtration with a fresh bruise: man {man:.2}, woman {woman:.2}");
+        assert!(man > 0.35 && man < 0.7, "{man}");
+        assert!(woman < 0.05, "{woman}");
+    }
+
+    #[test]
+    fn a_save_from_before_the_checkpoints_still_loads() {
+        let (city, _) = crate::load_heihe().unwrap();
+        let sim = occupied(&city, 0);
+        let mut v = serde_json::to_value(&sim).unwrap();
+        v.as_object_mut().unwrap().remove("occ");
+        let old: WorldSim = serde_json::from_value(v).unwrap();
+        assert!(old.occ.phone.has && old.occ.phone.carried && old.occ.phone.in_group);
+        assert!(!old.occ.slip && !old.occ.checkpoints_up && old.occ.posts.is_empty());
+    }
+
     /// A point on the bank, facing the river, at the spawn's x.
     fn at_the_bank(city: &City) -> P2 {
         let x = city.spawn.x;
@@ -9671,6 +10841,9 @@ mod tests {
         sim.inv.water = 1500;
         sim.inv.coal = 600;
         sim.inv.medicine = 50;
+        // This run is about the seasons: registered, and no phone for a search to read.
+        sim.occ.slip = true;
+        sim.occ.phone.has = false;
         let r = crate::routine::Routine::default();
         let t0 = std::time::Instant::now();
         let end = sim.hour + 24.0 * 365.0;

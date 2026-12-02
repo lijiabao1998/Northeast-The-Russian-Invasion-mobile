@@ -26,7 +26,20 @@ pub fn get() -> &'static Occupation {
 impl Occupation {
     pub fn from_json(source: &str) -> Result<Occupation, String> {
         let root: Value = serde_json::from_str(source).map_err(|e| format!("occupation.json: {e}"))?;
-        for part in ["sweep", "order", "inspection", "detention", "suspicion", "visits"] {
+        for part in [
+            "sweep",
+            "order",
+            "inspection",
+            "detention",
+            "suspicion",
+            "visits",
+            "clean",
+            "phone",
+            "body_check",
+            "checkpoints",
+            "filtration",
+            "waves",
+        ] {
             if root.get(part).is_none() {
                 return Err(format!("occupation.json has no {part}"));
             }
@@ -39,6 +52,48 @@ impl Occupation {
             .pointer(&format!("/{part}/{key}"))
             .and_then(|v| v.as_f64())
             .unwrap_or_else(|| panic!("occupation.json has no {part}/{key}")) as f32
+    }
+
+    pub fn text(&self, part: &str, key: &str) -> &str {
+        self.root
+            .pointer(&format!("/{part}/{key}"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("occupation.json has no text {part}/{key}"))
+    }
+
+    /// Item `i` of a list of texts.
+    pub fn text_at(&self, part: &str, key: &str, i: usize) -> &str {
+        self.root
+            .pointer(&format!("/{part}/{key}/{i}"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("occupation.json has no text {part}/{key}/{i}"))
+    }
+
+    /// A list of number pairs, such as the checkpoints' positions.
+    pub fn pairs(&self, part: &str, key: &str) -> Vec<(f32, f32)> {
+        self.root
+            .pointer(&format!("/{part}/{key}"))
+            .and_then(|v| v.as_array())
+            .unwrap_or_else(|| panic!("occupation.json has no list {part}/{key}"))
+            .iter()
+            .map(|p| {
+                let a = p.as_array().expect("pair");
+                (a[0].as_f64().unwrap_or(0.0) as f32, a[1].as_f64().unwrap_or(0.0) as f32)
+            })
+            .collect()
+    }
+
+    /// A number drawn evenly between `<key>_from` and `<key>_to`.
+    pub fn between(&self, part: &str, key: &str, roll: f32) -> f32 {
+        let lo = self.num(part, &format!("{key}_from"));
+        let hi = self.num(part, &format!("{key}_to"));
+        lo + (hi - lo) * roll.clamp(0.0, 1.0)
+    }
+
+    /// Which neighbourhood (for the search waves) a point east-west `x` is in.
+    pub fn district_of(&self, x: f32) -> usize {
+        let d = self.pairs("waves", "districts");
+        d.iter().position(|&(lo, hi)| x >= lo && x < hi).unwrap_or(d.len().saturating_sub(1))
     }
 
     /// When the sweep reaches building `building` (hours since 17 January 00:00):
@@ -88,6 +143,146 @@ impl Default for Profile {
     fn default() -> Self {
         // The game's figure: a man in his thirties. Choosing who you are comes later.
         Self { male: true, age: 34 }
+    }
+}
+
+/// The phone in your pocket, as a search reads it (docs/research/occupation.md
+/// 1.2, 1.3): who you have been talking to, and the building's group chat, where
+/// neighbours curse the occupiers and say where the soldiers are. The same group
+/// is what warns you when a search party is on your street.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Phone {
+    /// You own a phone (detention takes it).
+    pub has: bool,
+    /// It is on you; otherwise it is at home.
+    pub carried: bool,
+    /// In the building's group chat.
+    pub in_group: bool,
+    /// Messages from the militia, and the chat of the militia you raised.
+    pub militia: f32,
+    /// Days of the group's chat on it since it was last wiped.
+    pub group_days: f32,
+    /// When it was last wiped (hour), if it has been.
+    pub wiped_at: Option<f32>,
+}
+
+impl Default for Phone {
+    fn default() -> Self {
+        Self { has: true, carried: true, in_group: true, militia: 0.0, group_days: 1.0, wiped_at: None }
+    }
+}
+
+/// L3's second part, kept together so that a save from before it reads as the
+/// defaults: the phone, the marks a body check reads, the order to register and
+/// the slip, the checkpoints, and the search waves.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Occupied {
+    pub phone: Phone,
+    /// Gun oil on your fingers until this hour (handling or firing a gun).
+    pub gun_oil_until: f32,
+    /// A rifle's bruise on your shoulder until this hour (firing one).
+    pub bruise_until: f32,
+    /// The order to register at the commandant's office is up.
+    pub registration_ordered: bool,
+    pub deadline_passed: bool,
+    /// You have been through filtration and carry the slip.
+    pub slip: bool,
+    /// Hours of the line at the office still ahead of you, once you have joined it.
+    pub office_queue_h: Option<f32>,
+    pub checkpoints_up: bool,
+    pub posts: Vec<Post>,
+    /// Per interior: when the search wave reaches it, and the warnings you have had.
+    pub wave_at: Vec<Option<f32>>,
+    pub wave_warned: Vec<bool>,
+    pub wave_group_warned: Vec<bool>,
+    /// Per interior: this turn of the wave brings dogs (a reprisal).
+    pub wave_dogs: Vec<bool>,
+    /// A reprisal wave owed to a neighbourhood, by this hour.
+    pub reprisal: Option<(usize, f32)>,
+    /// Warnings from the group, and boots on the stairs (counted, so days that
+    /// pass at a glance can stop for them).
+    pub group_warnings: u32,
+    pub boots: u32,
+    /// What has happened, for the record and the bots.
+    /// Searches you have been through, of any kind.
+    pub inspections: u32,
+    pub waves: u32,
+    pub checkpoint_checks: u32,
+    pub filtrations: u32,
+}
+
+/// A checkpoint: where it stands, which way the road runs, who mans it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Post {
+    pub at: crate::geom::P2,
+    pub yaw: f32,
+    pub name: String,
+    /// The squad standing at it, by id.
+    pub squad: Option<u32>,
+    /// Shot up: nobody mans it until this hour.
+    pub down_until: f32,
+    /// You have just been through it (cleared when you are well away).
+    pub passed: bool,
+    /// You are close enough for them to call you over and they have seen you;
+    /// walking on past without joining the line is noted.
+    #[serde(default)]
+    pub near: bool,
+}
+
+/// Something a search turned up that is not a weapon: what it does to the odds,
+/// what it adds to their file, and what it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Finding {
+    pub taken_p: f32,
+    pub suspicion: f32,
+    pub zh: &'static str,
+    pub en: &'static str,
+}
+
+impl Phone {
+    /// Freshly wiped and not yet filled again: having nothing is a flag too.
+    pub fn looks_wiped(&self, o: &Occupation) -> bool {
+        self.wiped_at.is_some() && self.militia <= 0.0 && self.group_days < o.num("phone", "empty_days")
+    }
+
+    /// Delete the chats: the militia's messages and the group's history go; you
+    /// stay in the group, so it fills again.
+    pub fn wipe(&mut self, hour: f32) {
+        self.militia = 0.0;
+        self.group_days = 0.0;
+        self.wiped_at = Some(hour);
+    }
+
+    /// What reading this phone turns up.
+    pub fn findings(&self, o: &Occupation) -> Vec<Finding> {
+        let mut f = Vec::new();
+        if self.militia > 0.0 {
+            f.push(Finding {
+                taken_p: o.num("phone", "militia_taken_p"),
+                suspicion: o.num("phone", "militia_suspicion"),
+                zh: "手机里有民兵的消息。",
+                en: "The phone has the militia's messages on it.",
+            });
+        }
+        let full = (self.group_days / o.num("phone", "group_full_days")).clamp(0.0, 1.0);
+        if full > 0.0 {
+            f.push(Finding {
+                taken_p: o.num("phone", "group_taken_p") * full,
+                suspicion: o.num("phone", "group_suspicion") * full,
+                zh: "楼里的群聊里全是骂他们的话。",
+                en: "The building's group chat is full of curses on them.",
+            });
+        }
+        if self.looks_wiped(o) {
+            f.push(Finding {
+                taken_p: o.num("phone", "empty_taken_p"),
+                suspicion: 0.0,
+                zh: "手机干净得像是刚删过。",
+                en: "The phone is so clean it looks freshly wiped.",
+            });
+        }
+        f
     }
 }
 

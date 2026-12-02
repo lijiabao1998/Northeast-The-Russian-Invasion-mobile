@@ -1438,6 +1438,9 @@ pub fn step_play(
         floor_delta,
         clock_running: true,
         toggle_sleep: false,
+        // Backspace: wipe the phone. 0: at home, leave it there or take it.
+        wipe_phone: !map_open && keys.just_pressed(KeyCode::Backspace),
+        toggle_phone: !map_open && keys.just_pressed(KeyCode::Digit0),
     };
     // J: tired, lie down; not tired, let the days pass by the routine; again, stop.
     let mut input = input;
@@ -2715,6 +2718,37 @@ pub fn sync_hud(
                     Weather::Rain => "下雨",
                 };
                 let curfew = if s.curfew_now() { "  ·  宵禁中" } else { "" };
+                // Under the occupation: where the phone is, the slip, a checkpoint ahead.
+                let occ_tag = if s.assault_over {
+                    let p = &s.occ.phone;
+                    let phone = if !p.has {
+                        "手机被收走了"
+                    } else if !p.carried {
+                        "手机留在家里"
+                    } else if p.militia > 0.0 {
+                        "手机在身上（有民兵的消息，Backspace 删）"
+                    } else {
+                        "手机在身上"
+                    };
+                    let slip = if s.occ.slip {
+                        " · 有登记纸条"
+                    } else if s.occ.registration_ordered {
+                        " · 还没登记"
+                    } else {
+                        ""
+                    };
+                    let post = s
+                        .occ
+                        .posts
+                        .iter()
+                        .filter(|p| p.at.dist(s.player_at) < 45.0)
+                        .map(|p| format!(" · 前面是{}检查站", p.name))
+                        .next()
+                        .unwrap_or_default();
+                    format!("\n{phone}{slip}{post}")
+                } else {
+                    String::new()
+                };
                 let fl_tag = if s.flashlight_on {
                     if s.fog_density >= 0.25 { " · [手电·雾中增亮]" } else { " · [手电]" }
                 } else {
@@ -2738,7 +2772,7 @@ pub fn sync_hud(
                     };
                     let cur_tag = if intr.curtains_closed { " · [窗帘合]" } else { "" };
                     text.0 = format!(
-                        "体温 {:.1}°C  ·  {wx_tag}{curfew}\n{}{floor_tag}  {:+.1}°C ({env_tag}{cur_tag}{fl_tag})",
+                        "体温 {:.1}°C  ·  {wx_tag}{curfew}\n{}{floor_tag}  {:+.1}°C ({env_tag}{cur_tag}{fl_tag}){occ_tag}",
                         s.body.temp, intr.name, intr.room_temp_c
                     );
                 } else {
@@ -2753,7 +2787,7 @@ pub fn sync_hud(
                     } else {
                         "街头"
                     };
-                    text.0 = format!("体温 {:.1}°C  ·  {wx_tag}{curfew}\n室外 {:+.0}°C ({state_tag}{fl_tag})", s.body.temp, s.outdoor_c());
+                    text.0 = format!("体温 {:.1}°C  ·  {wx_tag}{curfew}\n室外 {:+.0}°C ({state_tag}{fl_tag}){occ_tag}", s.body.temp, s.outdoor_c());
                 }
                 color.0 = if s.body.temp < 34.4 {
                     Color::srgb(0.55, 0.80, 1.0)
@@ -2858,7 +2892,7 @@ pub fn sync_hud(
                 };
                 let ill = if s.body.illness >= 5.0 { format!("   病 {:.0}", s.body.illness) } else { String::new() };
                 text.0 = format!(
-                    "伤势 {:.0}{bleed}   饱 {:.0}   水 {:.0}   困 {:.0}{ill}{coat}{gun}{at_tag}{gre_tag}{smk_tag}{fpv_tag}{rad}\nQ绷带{}/药{} Z吃{} X水{} C暖{} V火瓶{}   N换枪 U换炮 F发射 Y雷 O烟 I放FPV R电台   1-8/B工事 T顶门/炉 K窗帘 L手电   J睡觉/过日子   P/空格暂停   Space/Ctrl上下楼   M地图 Esc菜单",
+                    "伤势 {:.0}{bleed}   饱 {:.0}   水 {:.0}   困 {:.0}{ill}{coat}{gun}{at_tag}{gre_tag}{smk_tag}{fpv_tag}{rad}\nQ绷带{}/药{} Z吃{} X水{} C暖{} V火瓶{}   N换枪 U换炮 F发射 Y雷 O烟 I放FPV R电台   1-8/B工事 T顶门/炉 K窗帘 L手电   J睡觉/过日子 退格删手机 0手机放家   P/空格暂停   Space/Ctrl上下楼   M地图 Esc菜单",
                     s.body.hp, s.body.hunger, s.body.thirst, s.body.fatigue, s.inv.bandage, s.inv.medicine, s.inv.food, s.inv.water, s.inv.warmer, s.inv.molotov
                 );
             }

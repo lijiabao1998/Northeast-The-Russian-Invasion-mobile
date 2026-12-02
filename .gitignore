@@ -20,6 +20,7 @@ __pycache__/
 /target/
 /out/
 /target-sim/
+/target-sim2/
 /out-build.log
 /data/raw/
 /saves/
