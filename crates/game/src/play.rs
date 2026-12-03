@@ -101,6 +101,8 @@ pub struct FigureAtlas {
     pub wheel_mesh: Handle<Mesh>,
     pub snow_mesh: Handle<Mesh>,
     pub ring_mesh: Handle<Mesh>,
+    /// A seller's folding table at the morning market.
+    pub stall_mesh: Handle<Mesh>,
     pub circle_ring_mesh: Handle<Mesh>,
     pub fibre_mesh: Handle<Mesh>,
     pub grenade_mesh: Handle<Mesh>,
@@ -176,6 +178,7 @@ pub struct ActorPools {
     tracks: HashMap<u32, Entity>,
     room_npcs: HashMap<u32, Entity>,
     room_loots: HashMap<u32, Entity>,
+    market_tables: HashMap<u32, Entity>,
     live_doors: HashMap<u32, Entity>,
     barricades: Vec<(Entity, BarricadeKind)>,
     drone: Option<Entity>,
@@ -264,6 +267,23 @@ pub fn install(app: &mut App, interactive: bool, combat_shots: bool) {
 
 #[derive(Resource)]
 pub struct PlayStateSeed(pub sim::forces::Forces);
+
+/// A seller's table at the morning market: a board on trestles with a tarp over
+/// the goods, about 1.4 by 0.7 m and waist high. Its long side runs along x.
+fn build_stall_soup() -> Soup {
+    let mut s = Soup::default();
+    let board = Rgb { r: 0.42, g: 0.33, b: 0.24 };
+    let leg = Rgb { r: 0.20, g: 0.19, b: 0.18 };
+    let tarp = Rgb { r: 0.16, g: 0.30, b: 0.52 };
+    let goods = Rgb { r: 0.62, g: 0.55, b: 0.40 };
+    for x in [-0.6f32, 0.6] {
+        s.boxed(P2::new(x, 0.0), 0.0, [0.06, 0.72, 0.6], 0.0, leg);
+    }
+    s.boxed(P2::default(), 0.72, [1.4, 0.05, 0.7], 0.0, board);
+    s.boxed(P2::new(-0.3, 0.0), 0.77, [0.6, 0.18, 0.5], 0.0, goods);
+    s.boxed(P2::new(0.35, 0.05), 0.77, [0.5, 0.12, 0.45], 0.0, tarp);
+    s
+}
 
 fn build_prop_soup(size: [f32; 3], col: Rgb) -> Soup {
     let mut s = Soup::default();
@@ -806,6 +826,7 @@ pub fn setup_play(
         wheel_mesh: meshes.add(to_mesh(&build_prop_soup([0.36, 0.82, 0.82], Rgb { r: 0.10, g: 0.11, b: 0.12 }))),
         snow_mesh: meshes.add(to_mesh(&build_prop_soup([0.09, 0.09, 0.09], Rgb { r: 1.0, g: 1.0, b: 1.0 }))),
         ring_mesh: meshes.add(to_mesh(&build_ring_soup())),
+        stall_mesh: meshes.add(to_mesh(&build_stall_soup())),
         circle_ring_mesh: meshes.add(to_mesh(&build_circle_ring_soup(1.0, 0.09))),
         fibre_mesh: meshes.add(to_mesh(&build_prop_soup([0.04, 0.04, 1.0], Rgb { r: 0.88, g: 0.96, b: 1.0 }))),
         grenade_mesh: meshes.add(to_mesh(&build_prop_soup([0.16, 0.22, 0.16], Rgb { r: 0.22, g: 0.30, b: 0.16 }))),
@@ -2009,6 +2030,24 @@ pub fn sync_actors(
             }
         }
     }
+    // The morning market's sellers out on the street, each behind a table,
+    // while it trades.
+    let mut seen_tables = HashSet::new();
+    if play.sim.market_trading() {
+        for (k, (_, at)) in play.sim.market.stalls.iter().enumerate() {
+            let id = sim::money::NPC_BASE + k as u32;
+            let facing = play.sim.market.facing.get(k).copied().unwrap_or(0.0);
+            let variant = 10 + (id % 5) as u8;
+            if let Some(h) = atlas.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim: AnimState::Idle, frame: 0 }) {
+                let tf = Transform::from_xyz(at.x, 0.0, -at.y).with_rotation(Quat::from_rotation_y(facing + std::f32::consts::FRAC_PI_2));
+                upsert_pooled(&mut commands, &mut pools.room_npcs, &mut pool_q, id, h.clone(), &mats.matte, tf, &mut seen);
+            }
+            let front = at.add(P2::new(facing.cos(), facing.sin()).mul(0.85));
+            let tf = Transform::from_xyz(front.x, 0.0, -front.y).with_rotation(Quat::from_rotation_y(facing + std::f32::consts::FRAC_PI_2));
+            upsert_pooled(&mut commands, &mut pools.market_tables, &mut pool_q, id, atlas.stall_mesh.clone(), &mats.matte, tf, &mut seen_tables);
+        }
+    }
+    prune_pool(&mut commands, &mut pools.market_tables, &seen_tables);
     prune_pool(&mut commands, &mut pools.room_npcs, &seen);
     prune_pool(&mut commands, &mut pools.room_loots, &seen_loots);
     upsert_slot(&mut commands, &mut pools.stair_ring, &mut pool_q, atlas.ring_mesh.clone(), &atlas.ring_mat, stair_tf);
@@ -2891,8 +2930,9 @@ pub fn sync_hud(
                     String::new()
                 };
                 let ill = if s.body.illness >= 5.0 { format!("   病 {:.0}", s.body.illness) } else { String::new() };
+                let cash = if s.purse.dealt { format!("   现金 ¥{:.0}", s.purse.cash) } else { String::new() };
                 text.0 = format!(
-                    "伤势 {:.0}{bleed}   饱 {:.0}   水 {:.0}   困 {:.0}{ill}{coat}{gun}{at_tag}{gre_tag}{smk_tag}{fpv_tag}{rad}\nQ绷带{}/药{} Z吃{} X水{} C暖{} V火瓶{}   N换枪 U换炮 F发射 Y雷 O烟 I放FPV R电台   1-8/B工事 T顶门/炉 K窗帘 L手电   J睡觉/过日子 退格删手机 0手机放家   P/空格暂停   Space/Ctrl上下楼   M地图 Esc菜单",
+                    "伤势 {:.0}{bleed}   饱 {:.0}   水 {:.0}   困 {:.0}{ill}{cash}{coat}{gun}{at_tag}{gre_tag}{smk_tag}{fpv_tag}{rad}\nQ绷带{}/药{} Z吃{} X水{} C暖{} V火瓶{}   N换枪 U换炮 F发射 Y雷 O烟 I放FPV R电台   1-8/B工事 T顶门/炉 K窗帘 L手电   J睡觉/过日子 退格删手机 0手机放家   P/空格暂停   Space/Ctrl上下楼   M地图 Esc菜单",
                     s.body.hp, s.body.hunger, s.body.thirst, s.body.fatigue, s.inv.bandage, s.inv.medicine, s.inv.food, s.inv.water, s.inv.warmer, s.inv.molotov
                 );
             }
@@ -2908,7 +2948,7 @@ pub fn sync_hud(
                 if active && s.passing && !s.dead {
                     let room = s.active_interior.map(|i| &s.interiors[i]);
                     text.0 = format!(
-                        "日子一天天过去……\n2031年{}  ·  第{}天{}\n\n吃的 {} 份 · 水 {} 瓶 · 药 {}\n煤 {} · 柴 {} · 屋里还有家具 {} 件 · 屋里 {:+.0}°C\n饱 {:.0} · 水 {:.0} · 病 {:.0}\n\n有事会停下   按 J 停",
+                        "日子一天天过去……\n2031年{}  ·  第{}天{}\n\n吃的 {} 份 · 水 {} 瓶 · 药 {}\n煤 {} · 柴 {} · 屋里还有家具 {} 件 · 屋里 {:+.0}°C\n饱 {:.0} · 水 {:.0} · 病 {:.0}\n现金 ¥{:.0} · 卡里 ¥{:.0}\n\n有事会停下   按 J 停",
                         sim::clock::label(s.hour),
                         sim::clock::day_index(s.hour) + 1,
                         if s.sleeping { "  ·  夜里睡着" } else { "" },
@@ -2921,7 +2961,9 @@ pub fn sync_hud(
                         room.map(|r| r.room_temp_c).unwrap_or(s.outdoor_c()),
                         s.body.hunger,
                         s.body.thirst,
-                        s.body.illness
+                        s.body.illness,
+                        s.purse.cash,
+                        s.purse.bank
                     );
                     *vis = Visibility::Inherited;
                 } else if active && s.sleeping && !s.dead {
