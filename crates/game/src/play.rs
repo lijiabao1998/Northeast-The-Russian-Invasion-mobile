@@ -2024,6 +2024,23 @@ pub fn sync_actors(
                     }
                 }
             }
+            // The neighbours, each in their flat on their floor of the home building.
+            if Some(idx) == play.sim.home_index() {
+                for (id, floor, at) in play.sim.neighbours_shown() {
+                    if floor != active_intr_floor {
+                        continue;
+                    }
+                    let variant = 10 + (id % 5) as u8;
+                    if let Some(h) = atlas.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim: AnimState::Idle, frame: 0 }) {
+                        // Turned towards the stairs, where you come up.
+                        let st = intr.stairwell_world();
+                        let facing = (st.y - at.y).atan2(st.x - at.x);
+                        let tf = Transform::from_xyz(at.x, floor as f32 * FLOOR_H + 0.07, -at.y)
+                            .with_rotation(Quat::from_rotation_y(facing + std::f32::consts::FRAC_PI_2));
+                        upsert_pooled(&mut commands, &mut pools.room_npcs, &mut pool_q, id, h.clone(), &mats.matte, tf, &mut seen);
+                    }
+                }
+            }
             if intr.num_floors > 1 {
                 let st = intr.stairwell_world();
                 stair_tf = Some(Transform::from_xyz(st.x, active_intr_floor as f32 * FLOOR_H + 0.08, -st.y).with_scale(Vec3::splat(0.55)));

@@ -15,6 +15,7 @@ pub mod living;
 pub mod look;
 pub mod money;
 pub mod occupation;
+pub mod people;
 pub mod route;
 pub mod routine;
 pub mod save;

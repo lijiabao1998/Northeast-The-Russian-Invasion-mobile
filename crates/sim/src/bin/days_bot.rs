@@ -27,6 +27,11 @@
 //! DAYS_BOT_LOG=2 every message on each walk as well;
 //! DAYS_BOT_SHELTER=basement or home runs one shelter only; DAYS_BOT_SAVE=1 keeps
 //! the last run as the game's autosave.
+//!
+//! DAYS_BOT_HELP=1: when it lives at home and a neighbour upstairs has come to
+//! ask for food or coal, it goes up by day and gives them a ration or coal, so
+//! long as it keeps three rations and six units of coal for itself (it is put
+//! at their door, not walked up the stairs). Without it, it never answers.
 
 use sim::forces::Forces;
 use sim::geom::P2;
@@ -57,8 +62,10 @@ fn main() {
     let melt_s = sim::living::get().num("fuel", "melt_fuel_h") * 3600.0 / sim::forces::TIME_SCALE;
     let routes = if market { Some(Routes::new(&ground, 2.0)) } else { None };
 
-    println!("| shelter | seed | result | when | mornings | taken / days held / suspicion | slept h | woke by | coal / wood / furniture / food / water left | room min / max °C | body min °C | illness max | searched / waves / checkpoints / filtrations / slip / phone | trips (back / taken / late) | cash / bank left | spent / fees / sold / lost | food bought / aid / water trips | ms per game hour |");
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("| shelter | seed | result | when | mornings | taken / days held / suspicion | slept h | woke by | coal / wood / furniture / food / water left | room min / max °C | body min °C | illness max | searched / waves / checkpoints / filtrations / slip / phone | trips (back / taken / late) | cash / bank left | spent / fees / sold / lost | food bought / aid / water trips | neighbours at home / dead / taken | knocks / warnings / reports (suspicion) | given / received | ms per game hour |");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    // DAYS_BOT_HELP=1 gives neighbours in need what it can spare.
+    let help = std::env::var("DAYS_BOT_HELP").is_ok_and(|v| v == "1");
     // DAYS_BOT_SHELTER=basement or home runs only that shelter.
     let only = std::env::var("DAYS_BOT_SHELTER").unwrap_or_default();
     for kind in [InteriorKind::BasementShelter, InteriorKind::PlayerHome] {
@@ -105,6 +112,9 @@ fn main() {
             let mut trips = Trips::default();
             let mut last_trip_day = u32::MAX;
             let mut last_log_day = u32::MAX;
+            let mut last_help_hour = i64::MIN;
+            let building = |s: &WorldSim| (s.people.knocks, s.people.warnings, s.people.reports, s.people.deaths, s.people.taken, s.people.news);
+            let mut seen_building = building(&sim);
             while !sim.dead && sim.hour < end_hour {
                 let mut inp = SimInput { clock_running: true, ..Default::default() };
                 // Back from detention they leave you at your own door, and from
@@ -127,6 +137,26 @@ fn main() {
                     sim.player_at = stove;
                     sim.tick(&city, &ground, &forces, &SimInput { clock_running: true, ..Default::default() }, 0.1);
                     continue;
+                }
+                // Up the stairs to a neighbour in need, once an hour by day.
+                if help && kind == InteriorKind::PlayerHome && sim.assault_over && !sim.sleeping && (9.0..18.0).contains(&t) && sim.hour.floor() as i64 != last_help_hour {
+                    last_help_hour = sim.hour.floor() as i64;
+                    let pa = sim::people::get();
+                    let coal_give = pa.num("asks", "coal_per_give") as u32;
+                    for i in 0..sim.people.flats.len() {
+                        let n = &sim.people.flats[i];
+                        if !n.at_home() || n.asking.is_none() {
+                            continue;
+                        }
+                        let spare = match n.asking {
+                            Some(sim::people::Need::Food) => sim.inv.food > 3,
+                            _ => sim.inv.coal >= coal_give + 6,
+                        };
+                        if spare && sim.help_neighbour(i) && log {
+                            let n = &sim.people.flats[i];
+                            eprintln!("{kind:?} {seed} {}: gave to {} (food {:.1} d, heat {:.1} d, trust {:.2}); food left {}, coal {}", sim::clock::label(sim.hour), n.name_en, n.food_days, n.heat_days, n.trust, sim.inv.food, sim.inv.coal);
+                        }
+                    }
                 }
                 // Out to the market for what it needs, once a morning at most.
                 if let Some(routes) = &routes {
@@ -281,6 +311,11 @@ fn main() {
                     );
                     seen_counts = counts(&sim);
                 }
+                if log && building(&sim) != seen_building {
+                    let (k, w, r, d, tk, _) = building(&sim);
+                    eprintln!("{kind:?} {seed} {}: building: knocks {k}, warnings {w}, reports {r}, dead {d}, taken {tk}: {}", sim::clock::label(sim.hour), sim.subtitle_en);
+                    seen_building = building(&sim);
+                }
                 min_temp = min_temp.min(sim.body.temp);
                 if sim.mornings > 0 {
                     room_lo = room_lo.min(sim.interiors[idx].room_temp_c);
@@ -303,8 +338,13 @@ fn main() {
                 "{} ({} / {} / {}) | {:.0} / {:.0} | {:.0} / {:.0} / {:.0} / {:.0} | {} / {} / {}",
                 trips.went, trips.back, trips.taken, trips.late, p.cash, p.bank, p.spent, p.fees, p.sold, p.lost, p.bought_food, p.aid_parcels, p.water_trips
             );
+            let pp = &sim.people;
+            let people = format!(
+                "{} / {} / {} | {} / {} / {} ({:.0}) | {} / {}",
+                pp.living(), pp.deaths, pp.taken, pp.knocks, pp.warnings, pp.reports, pp.reported_suspicion, pp.given, pp.received
+            );
             println!(
-                "| {kind:?} | {seed} | {result} | {} | {} | {} / {:.0} / {:.0} | {slept:.1} | {} | {} / {} / {} / {} / {} | {room_lo:.1} / {room_hi:.1} | {min_temp:.1} | {ill_max:.0} | {} / {} / {} / {} / {} / {} | {money} | {ms:.0} |",
+                "| {kind:?} | {seed} | {result} | {} | {} | {} / {:.0} / {:.0} | {slept:.1} | {} | {} / {} / {} / {} / {} | {room_lo:.1} / {room_hi:.1} | {min_temp:.1} | {ill_max:.0} | {} / {} / {} / {} / {} / {} | {money} | {people} | {ms:.0} |",
                 sim::clock::label(sim.hour),
                 sim.mornings,
                 sim.detentions,
