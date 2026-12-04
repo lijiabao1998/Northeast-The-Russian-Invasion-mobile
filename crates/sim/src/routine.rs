@@ -56,6 +56,10 @@ pub enum Stop {
     WaveComing,
     /// They searched you and moved on.
     Searched,
+    /// A neighbour at the door: to ask for help, to warn you, to share.
+    Knock,
+    /// Something happened in the stairwell: a neighbour taken, back, found dead.
+    Neighbour,
     /// No water left, and no fire to melt snow on.
     NoWater,
     /// No food left.
@@ -86,6 +90,8 @@ impl Stop {
             Stop::GroupWarning => ("楼里的群说：搜查的人快到了。", "The building's group says a search party is close."),
             Stop::WaveComing => ("楼道里有靴子声：挨家搜查的人到你这栋楼了。", "Boots on the stairs: the search party has reached your building."),
             Stop::Searched => ("他们搜过你，走了。", "They searched you and moved on."),
+            Stop::Knock => ("有邻居来敲门。", "A neighbour is at the door."),
+            Stop::Neighbour => ("楼里出了事。", "Something has happened in the stairwell."),
             Stop::NoWater => ("没有水了，炉子也没火化雪。", "No water left, and no fire to melt snow."),
             Stop::NoFood => ("吃的没了。", "The food is gone."),
             Stop::LowFood => ("家里的吃的只够几天了。", "The food at home will last only a few more days."),
@@ -170,6 +176,7 @@ impl WorldSim {
         self.grenades.clear();
         let start = (self.detentions, self.order_posted, self.body.illness > 60.0, self.body.hp < 50.0 || self.body.bleeding);
         let occ_before = (self.occ.registration_ordered, self.occ.deadline_passed, self.occ.group_warnings, self.occ.boots, self.occ.inspections);
+        let people_before = (self.people.knocks, self.people.news);
         let warned_before = self.sweep_warned_here();
         let visit_before = self.visit_at;
         let low_food = crate::money::get().num("routine", "low_food_days");
@@ -228,6 +235,14 @@ impl WorldSim {
             }
             if visit_before.is_some() && self.visit_at.is_none() {
                 stop = Stop::Visit;
+                break;
+            }
+            if self.people.knocks != people_before.0 {
+                stop = Stop::Knock;
+                break;
+            }
+            if self.people.news != people_before.1 {
+                stop = Stop::Neighbour;
                 break;
             }
 

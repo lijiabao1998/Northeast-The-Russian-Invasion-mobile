@@ -1260,6 +1260,9 @@ pub struct WorldSim {
     pub purse: crate::money::Purse,
     #[serde(default)]
     pub market: crate::money::Market,
+    /// The neighbours in the home building (L4's second part).
+    #[serde(default)]
+    pub people: crate::people::People,
     pub dead: bool,
     #[serde(with = "crate::save::static_str")]
     pub death_zh: crate::save::StaticText,
@@ -1566,6 +1569,7 @@ impl WorldSim {
             gunfire_reveal_timer: 0.0,
             purse: Default::default(),
             market: Default::default(),
+            people: Default::default(),
         };
         sim.deal_purse();
         sim
@@ -1747,6 +1751,7 @@ impl WorldSim {
             }
             self.others_take_from_shops();
             self.plan_visit();
+            self.people_morning(m_now);
             // Another day of the building's group in the phone.
             if self.assault_over && self.occ.phone.has && self.occ.phone.in_group {
                 self.occ.phone.group_days += 1.0;
@@ -1759,6 +1764,7 @@ impl WorldSim {
         }
         self.step_occupation(out);
         self.step_money();
+        self.step_people(out);
     }
 
     /// After the first dawn: the front has moved south. The PLA's armour, the
@@ -1802,8 +1808,13 @@ impl WorldSim {
     }
 
     /// Something a search turned up adds to what they know about you.
-    fn add_suspicion_raw(&mut self, amount: f32) {
+    pub(crate) fn add_suspicion_raw(&mut self, amount: f32) {
         self.suspicion = (self.suspicion + amount).clamp(0.0, 100.0);
+    }
+
+    /// Shots have been fired near enough to give someone away.
+    pub(crate) fn gunfire_heard(&self) -> bool {
+        self.gunfire_reveal_timer > 0.0
     }
 
     /// The phone is where a search can read it: on you, or at home with you.
@@ -2041,6 +2052,9 @@ impl WorldSim {
     /// Soldiers go through building `i`: a barricaded door is forced, the hiding
     /// places are looked at, and whoever is inside is searched.
     fn sweep_building(&mut self, i: usize, out: &mut TickOutput) {
+        if Some(i) == self.home_index() {
+            self.people_searched(false);
+        }
         let o = crate::occupation::get();
         let forced = Self::force_door(&mut self.interiors[i]);
         if forced {
@@ -2077,7 +2091,7 @@ impl WorldSim {
 
     /// They came to building `i` while you were out: if it is your home, what
     /// they found and took is waiting for you.
-    fn searched_while_away(&mut self, i: usize, found: bool, when_zh: &str, by: Inspect) {
+    pub(crate) fn searched_while_away(&mut self, i: usize, found: bool, when_zh: &str, by: Inspect) {
         if self.interiors[i].kind != InteriorKind::PlayerHome {
             if found {
                 self.interiors[i].hidden = Default::default();
@@ -2689,6 +2703,7 @@ impl WorldSim {
         if beaten {
             self.body.hp = (self.body.hp - o.num("detention", "ill_treated_hp")).max(20.0);
         }
+        self.people_after_your_detention();
         let signed = self.next_rand(0x0D05) < o.num("detention", "cooperate_p");
         if signed {
             self.signed_cooperation = true;
@@ -2750,6 +2765,9 @@ impl WorldSim {
                 self.swept[i] = true;
                 let found = !self.interiors[i].hidden.is_empty() && self.next_rand(0x5E02) < crate::occupation::get().num("inspection", "cache_found_p");
                 Self::force_door(&mut self.interiors[i]);
+                if Some(i) == self.home_index() {
+                    self.people_searched(false);
+                }
                 self.searched_while_away(i, found, "你不在的时候，清查的人来过", Inspect::Sweep);
             }
         }
@@ -2760,6 +2778,9 @@ impl WorldSim {
                 self.occ.wave_at[i] = None;
                 let found = !self.interiors[i].hidden.is_empty() && self.next_rand(0x3A20) < self.wave_cache_p(i);
                 Self::force_door(&mut self.interiors[i]);
+                if Some(i) == self.home_index() {
+                    self.people_searched(true);
+                }
                 self.searched_while_away(i, found, "你不在的时候，挨家搜查的人来过", Inspect::Wave);
             }
         }
@@ -2768,7 +2789,7 @@ impl WorldSim {
         }
     }
 
-    fn size_waves(&mut self) {
+    pub(crate) fn size_waves(&mut self) {
         let n = self.interiors.len();
         let w = &mut self.occ;
         if w.wave_at.len() != n {
@@ -2894,6 +2915,9 @@ impl WorldSim {
 
     /// The wave reaches building `i`.
     fn wave_building(&mut self, i: usize, out: &mut TickOutput) {
+        if Some(i) == self.home_index() {
+            self.people_searched(true);
+        }
         let forced = Self::force_door(&mut self.interiors[i]);
         if forced {
             out.door_breach_thud = true;
@@ -4345,6 +4369,10 @@ impl WorldSim {
             }
         }
 
+        // Neighbours in their flats above yours.
+        if self.step_people_here(i_idx, pf, pat, input) {
+            return true;
+        }
         let loot_idx = if pf == 0 {
             self.interiors[i_idx].loots.iter().position(|l| !l.searched && l.at.dist(pat) <= 2.2)
         } else {
@@ -4354,6 +4382,10 @@ impl WorldSim {
                 .and_then(|fl| fl.loots.iter().position(|l| !l.searched && l.at.dist(pat) <= 2.2))
         };
         if let Some(li) = loot_idx {
+            if let Some(owner) = self.floor_is_lived_in(i_idx, pf, pat) {
+                self.prompt = format!("{owner}的东西，人还住在这儿");
+                return true;
+            }
             let (label, lk, back, lid) = if pf == 0 {
                 let l = &self.interiors[i_idx].loots[li];
                 (l.label, l.kind, l.in_backroom, l.id as i64)

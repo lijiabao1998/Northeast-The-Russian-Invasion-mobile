@@ -883,7 +883,7 @@ struct InteriorPlan {
     frames: u32,
 }
 
-const INTERIOR_NAMES: [&str; 16] = [
+const INTERIOR_NAMES: [&str; 17] = [
     "01_shop_interior_lit",
     "02_blackout_ambush_indoor",
     "03_player_home_stove",
@@ -900,6 +900,7 @@ const INTERIOR_NAMES: [&str; 16] = [
     "14_november_freeze_up",
     "15_checkpoint_line",
     "16_morning_market",
+    "17_neighbours",
 ];
 
 fn retarget_interior(mut commands: Commands, seed: Option<Res<InteriorPlanSeed>>) {
@@ -1179,6 +1180,71 @@ fn configure_interior_scene(
             clock.fog = 0.0;
             clock.flashlight_on = sim.flashlight_on;
             (pat, 1.55, Vec::new())
+        }
+        16 => {
+            // 17: 11:20 on 27 January, the eleventh day, one floor up in your own
+            // stairwell: a neighbour out of food (an old one, if the floor has one)
+            // has come to the door, and you have rations.
+            let still = sim::survival::SimInput { clock_running: true, ..Default::default() };
+            sim.hour = sim::survival::DAWN_HOUR + 0.001;
+            sim.tick(&heihe.city, &heihe.ground, forces, &still, 0.05);
+            let home = sim.interiors.iter().position(|it| it.kind == InteriorKind::PlayerHome).unwrap_or(0);
+            sim.player_at = sim.interiors[home].front_door.outside;
+            sim.assault_over = true;
+            sim.order_posted = true;
+            sim.dawn_survived = true;
+            for i in 0..sim.interiors.len() {
+                sim.mark_swept(i);
+            }
+            sim.hour = sim::survival::DAWN_HOUR + 24.0 * 9.0 + 4.0 + 20.0 / 60.0;
+            sim.mornings = 10;
+            sim.deal_people();
+            // The old household one floor up, or failing that anyone living there.
+            let pick = (0..sim.people.flats.len())
+                .filter(|&i| sim.people.flats[i].floor == 1 && sim.people.flats[i].household != sim::people::Household::Empty)
+                .max_by_key(|&i| sim.people.flats[i].household.old() as u8);
+            let mut pat = sim.interiors[home].stairwell_world();
+            if let Some(i) = pick {
+                let n = &mut sim.people.flats[i];
+                n.fate = sim::people::Fate::Home;
+                n.food_days = 0.5;
+                n.hungry_days = 1.0;
+                n.asking = Some(sim::people::Need::Food);
+                n.trust = 0.3;
+                let n = sim.people.flats[i].clone();
+                if let Some(at) = sim.neighbour_at(&n) {
+                    let st = sim.interiors[home].stairwell_world();
+                    let d = st.sub(at);
+                    let l = d.len().max(0.01);
+                    pat = at.add(d.mul(1.6 / l));
+                    let f = at.sub(pat);
+                    sim.player_facing = f.y.atan2(f.x);
+                }
+            }
+            sim.inv.food = 6;
+            sim.inv.coal = 4;
+            sim.player_at = pat;
+            sim.player_floor = 1;
+            sim.active_interior = Some(home);
+            sim.cutaway_interior = Some(home);
+            sim.active_interior_name = sim.interiors[home].name.clone();
+            sim.squads.clear();
+            sim.weather_override = Some(Weather::Clear);
+            sim.weather = Weather::Clear;
+            sim.fog_density = 0.0;
+            sim.tick(&heihe.city, &heihe.ground, forces, &still, 0.05);
+            sim.player_at = pat;
+            sim.player_floor = 1;
+            sim.player_anim = AnimState::Idle;
+            sim.sms = None;
+            sim.subtitle_ttl = 0.0;
+
+            clock.hour = sim.hour;
+            clock.speed = 1.0;
+            clock.blackout = sim.blackout;
+            clock.fog = 0.0;
+            clock.flashlight_on = sim.flashlight_on;
+            (pat, 1.5, Vec::new())
         }
         15 => {
             // 16: 08:40 on the ninth day of the occupation, at the morning market on
