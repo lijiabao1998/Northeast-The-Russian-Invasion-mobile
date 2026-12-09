@@ -55,17 +55,20 @@ centre() {
   awk -F, -v s="$SCALE" '{printf "%d %d\n", ($1+$3)/2*s, ($2+$4)/2*s}' <<< "$rect"
 }
 
-# A small landscape screen keeps SwiftShader quick: 1200×540 pixels, which the game
-# scales to 1600×720 logical pixels (0.75 pixels each).
+# A small phone held sideways keeps SwiftShader quick: 800×360 pixels, which the
+# game scales to 1600×720 logical pixels (half a pixel each). The density makes
+# Android treat it as a phone (360 dp wide is a tablet, with a taskbar). On the
+# second run a frame took over 7 s at 1200×540 while Android rebuilt the window,
+# and Android called the game not responding and closed it.
 adb wait-for-device
 adb shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done'
-adb shell wm size 540x1200
-adb shell wm density 120
+adb shell wm size 360x800
+adb shell wm density 240
 adb shell settings put system accelerometer_rotation 0
 adb shell settings put system user_rotation 1
 # Android shows a "Viewing full screen" card the first time an app hides the bars.
 adb shell settings put secure immersive_mode_confirmations confirmed
-SCALE=0.75
+SCALE=0.5
 
 adb install -r -t "$APK"
 adb logcat -c
@@ -129,6 +132,10 @@ alive || fail "the game is not running at the end"
 if grep -E 'FATAL EXCEPTION|Fatal signal|panicked at' "$OUT/logcat.txt" > "$OUT/crashes.txt"; then
   fail "a crash or a panic in the log:"
   head -20 "$OUT/crashes.txt"
+fi
+if grep -E "ANR in .*$PKG" "$OUT/logcat.txt" > "$OUT/anr.txt"; then
+  fail "Android called the game not responding:"
+  head -5 "$OUT/anr.txt"
 fi
 pos() { sed -n 's/.*player=\([-0-9.]*\),\([-0-9.]*\).*/\1 \2/p' <<< "$1"; }
 read -r x0 y0 <<< "$(pos "$before")"
