@@ -102,6 +102,13 @@ SwiftShader draws on the CI machine's processor. The game also caps a frame's st
    - The manifest keeps the activity through more setting changes (font size and weight, colour mode, touchscreen, network country).
    - It also names a not-responding as a failure.
 4. Cancelled to make way for the fix to 3.
+5. Run 6 (the receipt only, no code changed) failed the same way as 3, with Android settled.
+   - The game's activity was rebuilt right after the screen finished turning from the upright home screen to landscape.
+   - A landscape-only game opened from an upright home screen always turns, so this can happen on a phone too.
+   - The fix has two parts:
+     - The launcher now opens `StartActivity`, a blank landscape screen with no game in it. It takes the turn and then opens the game.
+     - If the game's activity is destroyed anyway, `MainActivity.onDestroy` ends the process instead of waiting on Bevy's thread forever.
+   - The check opens the game the way the launcher does. It fails if the game's process changes or its activity is destroyed.
 
 ## What is not on the phone yet
 
@@ -110,5 +117,5 @@ SwiftShader draws on the CI machine's processor. The game also caps a frame's st
 - **The Back gesture.** It is Android's, not Esc.
 - **The line of keyboard hints** at the bottom of the HUD still shows, and its right end touches the 睡觉 button.
 - **Layout and detail.** Nothing has been tuned for a phone beyond the scale.
-- **A theme change.** If Android rebuilds the activity, the game freezes and has to be closed and opened again. A new wallpaper's colours can do that, and no manifest setting covers it. Nothing is saved at that point beyond the morning autosave.
+- **A theme change.** If Android rebuilds the game's activity, the app ends its process instead of hanging. Android then starts the game again or goes back to the home screen. A new wallpaper's colours can do that, and no manifest setting covers it. Nothing is saved beyond the morning autosave.
 - **A real phone's frame time and memory.** Neither has been measured yet.

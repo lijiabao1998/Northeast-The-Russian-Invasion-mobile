@@ -12,23 +12,33 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:theme="@style/Theme.AppCompat.NoActionBar"
         tools:targetApi="34">
-        <!-- Landscape either way up. configChanges keeps the activity alive when the
-             phone turns over, or a setting changes; Bevy gets a resize instead. Bevy
-             cannot start over in the same process, so an activity Android rebuilds
-             (a change of theme, which no configChanges covers) freezes the game. -->
+        <!-- The launcher opens StartActivity, which turns the screen sideways and
+             then opens the game (see StartActivity.java). -->
+        <activity
+            android:name=".StartActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.AppCompat.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- The game. Landscape either way up. configChanges keeps the activity alive
+             when the phone turns over or a setting changes; Bevy gets a resize
+             instead. Bevy cannot start over in the same process, so there is only
+             ever one (singleTask), and if Android rebuilds it anyway (a change of
+             theme, which no configChanges covers) MainActivity ends the process. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|locale|orientation|keyboardHidden|screenSize|smallestScreenSize|density|keyboard|navigation|screenLayout|uiMode|fontScale|fontWeightAdjustment|colorMode|touchscreen|mcc|mnc"
             android:theme="@style/Theme.AppCompat.NoActionBar">
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="northeast_android" />
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
         </activity>
     </application>
 

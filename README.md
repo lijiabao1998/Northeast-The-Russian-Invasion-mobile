@@ -111,7 +111,7 @@ On the phone the town is the desktop's town at the desktop's detail, except that
 | 菜单, 地图, 快进 | Esc, M, Tab |
 | 放大, 缩小 | Zoom, like the mouse wheel |
 
-The menus and the pause and speed buttons at the top left take a tap. Not on the phone yet: shooting and ordering the militia (the left and right mouse buttons, at a point on the ground), and clicks on the tactical map. The phone's Back gesture is Android's, not Esc. If Android rebuilds the app's window (a theme change, such as a new wallpaper's colours), the game stops drawing and has to be closed and opened again.
+The menus and the pause and speed buttons at the top left take a tap. Not on the phone yet: shooting and ordering the militia (the left and right mouse buttons, at a point on the ground), and clicks on the tactical map. The phone's Back gesture is Android's, not Esc. Bevy runs once per process, so if Android rebuilds the game's activity (a theme change, such as a new wallpaper's colours), the app ends its process rather than hang, and the game starts again from the start menu (the morning autosave is under 继续). The launcher opens a blank landscape screen first (`StartActivity`), so the game is never made in the middle of the turn from an upright home screen.
 
 Frame times: the middle of the top of the screen shows the median frame time of the last two seconds, the frames a second it comes to, and the slowest frame in twenty. Every five seconds a line goes to the log, which a computer can read over USB with `adb logcat | grep NEPERF`:
 

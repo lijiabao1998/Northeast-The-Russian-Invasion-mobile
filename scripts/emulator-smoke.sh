@@ -68,17 +68,18 @@ adb shell settings put system user_rotation 1
 # Android shows a "Viewing full screen" card the first time an app hides the bars.
 adb shell settings put secure immersive_mode_confirmations confirmed
 SCALE=0.5
-# boot_completed comes before Android has finished starting up. On the third run
-# the game started while Android was still applying the theme: that rebuilt the
-# game's window ("relaunch") in the middle of a 7 s frame, Android called the game
-# not responding, and the game never drew again. Wait for the start-up broadcasts
-# to finish and then a little longer.
+# boot_completed comes before Android has finished starting up: wait for the
+# start-up broadcasts to finish and then a little longer.
 adb shell am wait-for-broadcast-idle > /dev/null 2>&1 || true
 sleep 30
 
 adb install -r -t "$APK"
 adb logcat -c
-adb shell am start -n "$PKG/.MainActivity"
+# As the launcher does: StartActivity turns the screen sideways from the upright
+# home screen, then opens the game. Opened directly, the game was sometimes made
+# in the middle of the turn and Android rebuilt it (runs 3 and 6), which Bevy does
+# not survive.
+adb shell am start -n "$PKG/.StartActivity"
 
 FAIL=0
 fail() { log "FAIL: $*"; FAIL=1; }
@@ -89,6 +90,7 @@ if first="$(wait_for 'NEPERF' "$BOOT_SECS")"; then
 else
   fail "no NEPERF line"
 fi
+pid0="$(adb shell pidof -s "$PKG" 2>/dev/null | tr -d '\r')"
 scale_line="$(lines 'NESCALE' | tail -n 1)"
 log "scale: ${scale_line##*NESCALE }"
 if [[ "$scale_line" =~ scale=([0-9.]+) ]]; then SCALE="${BASH_REMATCH[1]}"; fi
@@ -135,6 +137,12 @@ log "before: ${before##*NEPERF }"
 log "after:  ${after##*NEPERF }"
 
 alive || fail "the game is not running at the end"
+pid1="$(adb shell pidof -s "$PKG" 2>/dev/null | tr -d '\r')"
+[[ "$pid0" == "$pid1" ]] || fail "the game's process changed ($pid0 to $pid1): Android rebuilt the activity"
+if grep -E 'activity destroyed' "$OUT/logcat.txt" > "$OUT/destroyed.txt"; then
+  fail "the game's activity was destroyed:"
+  head -5 "$OUT/destroyed.txt"
+fi
 if grep -E 'FATAL EXCEPTION|Fatal signal|panicked at' "$OUT/logcat.txt" > "$OUT/crashes.txt"; then
   fail "a crash or a panic in the log:"
   head -20 "$OUT/crashes.txt"

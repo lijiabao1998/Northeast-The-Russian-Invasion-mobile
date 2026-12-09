@@ -20,6 +20,19 @@ public class MainActivity extends GameActivity {
         hideSystemUi();
     }
 
+    /**
+     * Bevy runs once per process. GameActivity's onDestroy waits for the game's
+     * thread to end, and it never does, so Android would find the app not
+     * responding and the game would never draw again. End the process instead:
+     * Android then starts the game afresh or goes back to the home screen.
+     */
+    @Override
+    protected void onDestroy() {
+        android.util.Log.w("northeast", "activity destroyed (finishing=" + isFinishing()
+                + ", rebuilding=" + isChangingConfigurations() + "); ending the process");
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
