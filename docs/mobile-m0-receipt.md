@@ -62,7 +62,46 @@ The icon is drawn by `tools/android/make_icon.py` in the game's font.
 
 ## Checked
 
-RESULTS
+**CI run 48285660023 on d0c7a00: green.** The sim tests, the arm64 APK and the emulator check passed; the release job is skipped off `main`.
+
+**The emulator.** API 34, x86_64, SwiftShader, an 800×360 screen at density 240. The game ran at 1600×720 logical, half a pixel each.
+
+| | |
+|---|---|
+| launch to the first frame (unpacking 20 MB and building the town included) | 9.3 s |
+| the first frame | 5.1 s |
+| a finger on 开始生存 to a running game | about 5 s |
+| frame time while walking: median / slowest in twenty | 1.35–1.45 s / 1.9 s |
+| memory held (VmRSS) | 716–722 MB playing, 839 MB at the first frame |
+| stick held up 50 s, then right 30 s (about 50 frames) | walked 14.4 m |
+| crashes, panics, not-responding | none |
+
+SwiftShader draws on the CI machine's processor. The game also caps a frame's step at 0.1 s, so on the emulator it runs at about a fourteenth of real speed. These numbers show the APK installs, starts, takes touch and walks. **They say nothing about a phone's frame time: no real phone has run it yet.**
+
+**The desktop with `NORTHEAST_TOUCH=1`.** Arc 140V, 1600×720.
+- `--interior-shots` took its 17 pictures with the pad on screen.
+- Frame times: median 13–17 ms.
+- The pad covers nothing in the HUD except the end of the keyboard-hint line, which reaches the 睡觉 button.
+
+**The APK.** `Northeast-arm64-debug.apk` from run 48285660023:
+- 56,384,679 bytes, SHA-256 43d4c939…9efebc;
+- signer a40da80a…71bf5dc (the AOSP test key);
+- the arm64 build takes about 11 minutes in CI.
+
+**What went wrong on the way (runs 1–4)**
+
+1. The check asked whether the game was alive before Android had started it. The script now gives it 30 s.
+2. A finger on 开始生存, at the right place, did nothing.
+   - Bevy's own touch pointer is made on the press and removed on the release.
+   - On a two-second frame both arrive in one frame, so the menu never saw a press.
+   - Touch now moves and presses the mouse pointer instead, with the release a frame later (00ae868).
+3. The game started while Android was still applying its theme after boot.
+   - Android rebuilt the activity in the middle of a 7.6 s frame (1200×540 then) and called the game not responding.
+   - The game never drew again, because Bevy cannot start over in the same process.
+   - The check now waits for Android to settle and uses the smaller screen.
+   - The manifest keeps the activity through more setting changes (font size and weight, colour mode, touchscreen, network country).
+   - It also names a not-responding as a failure.
+4. Cancelled to make way for the fix to 3.
 
 ## What is not on the phone yet
 
@@ -71,3 +110,5 @@ RESULTS
 - **The Back gesture.** It is Android's, not Esc.
 - **The line of keyboard hints** at the bottom of the HUD still shows, and its right end touches the 睡觉 button.
 - **Layout and detail.** Nothing has been tuned for a phone beyond the scale.
+- **A theme change.** If Android rebuilds the activity, the game freezes and has to be closed and opened again. A new wallpaper's colours can do that, and no manifest setting covers it. Nothing is saved at that point beyond the morning autosave.
+- **A real phone's frame time and memory.** Neither has been measured yet.
