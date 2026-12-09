@@ -9,18 +9,30 @@
 //! two slow frames still counts. On a desktop `NORTHEAST_TOUCH=1` shows the pad and
 //! the left mouse button stands in for one finger.
 //!
+//! A finger that comes down anywhere else works the menus and the game's own
+//! buttons as the mouse pointer would: it moves the pointer there, presses and lets
+//! go, always a frame or more apart. Bevy's own touch pointers are turned off; a tap
+//! that started and ended between two frames was lost with them (seen on the
+//! emulator in CI, at a frame every two seconds). Only the pointer moves: the
+//! game's mouse buttons are not pressed, so a tap is never a shot.
+//!
 //! Every time the screen changes, the rectangles of the buttons on it go to the log
 //! as `NEPAD` lines, so the emulator check in CI knows where to tap.
 
 use bevy::{
+    camera::RenderTarget,
     input::{
         mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel},
         touch::{TouchInput, TouchPhase},
         ButtonState, InputSystems,
     },
-    picking::prelude::Pickable,
+    picking::{
+        input::PointerInputSettings,
+        pointer::{Location, PointerAction, PointerButton, PointerId, PointerInput},
+        prelude::Pickable,
+    },
     prelude::*,
-    window::PrimaryWindow,
+    window::{PrimaryWindow, WindowRef},
 };
 
 use crate::menu_ui::MenuScreen;
@@ -42,8 +54,14 @@ const GAP: f32 = 6.0;
 
 pub fn install(app: &mut App) {
     app.init_resource::<TouchPad>()
+        .insert_resource(PointerInputSettings { is_touch_enabled: false, is_mouse_enabled: true })
         .add_systems(Startup, spawn_pad)
-        .add_systems(PreUpdate, (read_fingers, press_keys).chain().after(InputSystems))
+        // After Bevy reads the keyboard, and before picking reads the pointer, so a
+        // press and the release written a frame later are seen in different frames.
+        .add_systems(
+            PreUpdate,
+            (read_fingers, press_keys).chain().after(InputSystems).before(bevy::picking::PickingSystems::ProcessInput),
+        )
         .add_systems(Update, (show_pad, move_knob, log_buttons));
 }
 
@@ -73,6 +91,13 @@ pub struct TouchPad {
     zoom: f32,
     /// The mouse went down on the pad: keep the game from reading it as a shot.
     mouse_on_pad: bool,
+    /// The finger working the menus through the mouse pointer, and where the
+    /// pointer is.
+    pointer_finger: Option<u64>,
+    pointer_at: Vec2,
+    /// The pointer was pressed this frame; a lift in the same frame waits here.
+    pressed_now: bool,
+    release_next: bool,
 }
 
 /// The keys the stick presses: up, down, left and right of the screen, the way
@@ -298,12 +323,25 @@ fn read_fingers(
     mut touches: MessageReader<TouchInput>,
     mut clicks: MessageReader<MouseButtonInput>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
-    window: Option<Single<&Window, With<PrimaryWindow>>>,
+    window: Option<Single<(Entity, &Window), With<PrimaryWindow>>>,
     zone: Option<Single<(&ComputedNode, &UiGlobalTransform, &InheritedVisibility), With<StickZone>>>,
     buttons: Query<(&PadButton, &ComputedNode, &UiGlobalTransform, &InheritedVisibility)>,
     live: Res<Touches>,
+    mut pointer: MessageWriter<PointerInput>,
     mut pad: ResMut<TouchPad>,
 ) {
+    // The mouse pointer, moved by a finger that is not on the pad.
+    let target = window.as_ref().and_then(|w| RenderTarget::Window(WindowRef::Primary).normalize(Some(w.0)));
+    let mut send = |action: PointerAction, at: Vec2| {
+        if let Some(target) = target.clone() {
+            pointer.write(PointerInput::new(PointerId::Mouse, Location { target, position: at }, action));
+        }
+    };
+    pad.pressed_now = false;
+    if std::mem::take(&mut pad.release_next) {
+        send(PointerAction::Release(PointerButton::Primary), pad.pointer_at);
+    }
+
     let mut seen: Vec<(Finger, Phase, Vec2)> = Vec::new();
     for t in touches.read() {
         let phase = match t.phase {
@@ -313,7 +351,7 @@ fn read_fingers(
         };
         seen.push((Finger::Touch(t.id), phase, t.position));
     }
-    let cursor = window.as_ref().and_then(|w| w.cursor_position());
+    let cursor = window.as_ref().and_then(|w| w.1.cursor_position());
     for c in clicks.read() {
         if c.button != MouseButton::Left {
             continue;
@@ -355,10 +393,23 @@ fn read_fingers(
                 if finger == Finger::Mouse {
                     pad.mouse_on_pad = on_pad;
                 }
+                if let (Finger::Touch(id), false, None) = (finger, on_pad, pad.pointer_finger) {
+                    pad.pointer_finger = Some(id);
+                    let delta = at - pad.pointer_at;
+                    pad.pointer_at = at;
+                    pad.pressed_now = true;
+                    send(PointerAction::Move { delta }, at);
+                    send(PointerAction::Press(PointerButton::Primary), at);
+                }
             }
             Phase::Move => {
                 if pad.stick_finger == Some(finger) {
                     pad.stick = (at - pad.stick_origin).clamp_length_max(STICK_RADIUS);
+                }
+                if matches!(finger, Finger::Touch(id) if pad.pointer_finger == Some(id)) && at != pad.pointer_at {
+                    let delta = at - pad.pointer_at;
+                    pad.pointer_at = at;
+                    send(PointerAction::Move { delta }, at);
                 }
             }
             Phase::Up => {
@@ -370,6 +421,14 @@ fn read_fingers(
                 if finger == Finger::Mouse {
                     // Let the game see this release, then stop hiding the mouse.
                     pad.mouse_on_pad = false;
+                }
+                if matches!(finger, Finger::Touch(id) if pad.pointer_finger == Some(id)) {
+                    pad.pointer_finger = None;
+                    if pad.pressed_now {
+                        pad.release_next = true;
+                    } else {
+                        send(PointerAction::Release(PointerButton::Primary), pad.pointer_at);
+                    }
                 }
             }
         }
@@ -383,6 +442,14 @@ fn read_fingers(
         pad.stick = Vec2::ZERO;
     }
     pad.held.retain(|(f, _)| !gone(f));
+    if pad.pointer_finger.is_some_and(|id| gone(&Finger::Touch(id))) {
+        pad.pointer_finger = None;
+        if pad.pressed_now {
+            pad.release_next = true;
+        } else {
+            send(PointerAction::Release(PointerButton::Primary), pad.pointer_at);
+        }
+    }
 
     // A mouse press on the pad is a finger on a button, not a shot.
     if pad.mouse_on_pad {
