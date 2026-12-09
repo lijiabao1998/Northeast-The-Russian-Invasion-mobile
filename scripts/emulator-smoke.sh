@@ -57,9 +57,8 @@ centre() {
 
 # A small phone held sideways keeps SwiftShader quick: 800×360 pixels, which the
 # game scales to 1600×720 logical pixels (half a pixel each). The density makes
-# Android treat it as a phone (360 dp wide is a tablet, with a taskbar). On the
-# second run a frame took over 7 s at 1200×540 while Android rebuilt the window,
-# and Android called the game not responding and closed it.
+# Android treat it as a phone (360 dp wide is a tablet, with a taskbar). At
+# 1200×540 the first frames took up to 7.6 s.
 adb wait-for-device
 adb shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done'
 adb shell wm size 360x800
@@ -69,6 +68,13 @@ adb shell settings put system user_rotation 1
 # Android shows a "Viewing full screen" card the first time an app hides the bars.
 adb shell settings put secure immersive_mode_confirmations confirmed
 SCALE=0.5
+# boot_completed comes before Android has finished starting up. On the third run
+# the game started while Android was still applying the theme: that rebuilt the
+# game's window ("relaunch") in the middle of a 7 s frame, Android called the game
+# not responding, and the game never drew again. Wait for the start-up broadcasts
+# to finish and then a little longer.
+adb shell am wait-for-broadcast-idle > /dev/null 2>&1 || true
+sleep 30
 
 adb install -r -t "$APK"
 adb logcat -c
