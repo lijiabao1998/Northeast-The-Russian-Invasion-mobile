@@ -1,5 +1,9 @@
 [workspace]
-members = ["crates/sim", "crates/game"]
+members = ["crates/sim", "crates/game", "crates/mobile"]
+# A plain cargo build is the desktop game. crates/mobile is built for Android only
+# (cargo ndk ... -p northeast_android); building it here too would turn on its
+# Android features in Bevy and rebuild all of Bevy for the desktop.
+default-members = ["crates/sim", "crates/game"]
 resolver = "2"
 
 [workspace.package]
@@ -18,3 +22,14 @@ debug = false
 [profile.release]
 opt-level = 3
 codegen-units = 1
+
+# The APK's library (cargo build --profile android): the release build, stripped
+# so the .so stays small. Bevy and the other dependencies get 16 codegen units, so
+# CI builds them in minutes rather than an hour; our own crates keep the release
+# build's one. Desktop builds keep using [profile.release] unchanged.
+[profile.android]
+inherits = "release"
+strip = true
+
+[profile.android.package."*"]
+codegen-units = 16
