@@ -7,7 +7,9 @@
 #
 # The emulator draws with SwiftShader (on the CPU), so its frame times say nothing
 # about a phone's; this only shows that the APK starts, unpacks its data, draws the
-# town, and takes touch on the menu and on the stick.
+# town, and takes touch on the menu and on the stick. On a CI runner a frame takes
+# about three seconds, and the game moves at most 0.1 s of play a frame, so the
+# stick is held for over a minute to walk a few metres.
 set -euo pipefail
 
 APK="${1:?usage: emulator-smoke.sh APK}"
@@ -22,6 +24,7 @@ lines() { adb logcat -d 2>/dev/null | tr -d '\r' | grep -E "$1" || true; }
 shot() { adb exec-out screencap -p > "$OUT/$1.png" 2>/dev/null || true; }
 
 # Wait up to $2 seconds for a log line matching $1; print the newest one.
+# Messages go to stderr, so a caller can keep the line itself.
 wait_for() {
   local pattern="$1" secs="$2" waited=0
   while (( waited < secs )); do
@@ -31,11 +34,15 @@ wait_for() {
       printf '%s\n' "$found"
       return 0
     fi
-    alive || { log "the game stopped while waiting for: $pattern"; return 1; }
+    # The process takes a moment to appear after `am start`.
+    if (( waited >= 30 )) && ! alive; then
+      log "the game is not running (waiting for: $pattern)" >&2
+      return 1
+    fi
     sleep 3
     waited=$((waited + 3))
   done
-  log "gave up after ${secs}s waiting for: $pattern"
+  log "gave up after ${secs}s waiting for: $pattern" >&2
   return 1
 }
 
@@ -48,14 +55,16 @@ centre() {
   awk -F, -v s="$SCALE" '{printf "%d %d\n", ($1+$3)/2*s, ($2+$4)/2*s}' <<< "$rect"
 }
 
-# A small landscape screen keeps SwiftShader quick: 1200×540 pixels at density 120,
-# which the game scales to 1600×720 logical pixels (0.75 pixels each).
+# A small landscape screen keeps SwiftShader quick: 1200×540 pixels, which the game
+# scales to 1600×720 logical pixels (0.75 pixels each).
 adb wait-for-device
 adb shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done'
 adb shell wm size 540x1200
 adb shell wm density 120
 adb shell settings put system accelerometer_rotation 0
 adb shell settings put system user_rotation 1
+# Android shows a "Viewing full screen" card the first time an app hides the bars.
+adb shell settings put secure immersive_mode_confirmations confirmed
 SCALE=0.75
 
 adb install -r -t "$APK"
@@ -67,12 +76,12 @@ fail() { log "FAIL: $*"; FAIL=1; }
 
 # First start: copy 20 MB out of the APK, build the town, draw the start menu.
 if first="$(wait_for 'NEPERF' "$BOOT_SECS")"; then
-  log "first frame times: $first"
+  log "first frame times: ${first##*NEPERF }"
 else
   fail "no NEPERF line"
 fi
 scale_line="$(lines 'NESCALE' | tail -n 1)"
-log "scale: ${scale_line:-none}"
+log "scale: ${scale_line##*NESCALE }"
 if [[ "$scale_line" =~ scale=([0-9.]+) ]]; then SCALE="${BASH_REMATCH[1]}"; fi
 wait_for 'NEPAD screen=Start' 60 > /dev/null || true
 shot 1-start
@@ -85,13 +94,13 @@ if xy="$(centre Start '开始生存')"; then
 else
   fail "no NEPAD line for 开始生存"
 fi
-wait_for 'NEPERF .*started=true' 120 > /dev/null || fail "tapping 开始生存 did not start a run"
-wait_for 'NEPAD screen=Playing .*label="stick"' 60 > /dev/null || fail "no stick on screen"
-sleep 10
+wait_for 'NEPERF .*started=true' 180 > /dev/null || fail "tapping 开始生存 did not start a run"
+wait_for 'NEPAD screen=Playing .*label="stick"' 120 > /dev/null || fail "no stick on screen"
+sleep 15
 shot 2-playing
 before="$(lines 'NEPERF' | tail -n 1)"
 
-# Thumb on the stick: down in its middle, push up for 15 s, then right for 10 s.
+# Thumb on the stick: down in its middle, push up for 50 s, then right for 30 s.
 if xy="$(centre Playing stick)"; then
   read -r cx cy <<< "$xy"
   push="$(awk -v s="$SCALE" 'BEGIN{printf "%d", 50*s}')"
@@ -99,22 +108,22 @@ if xy="$(centre Playing stick)"; then
   adb shell input motionevent DOWN "$cx" "$cy"
   adb shell input motionevent MOVE "$cx" "$((cy - push / 2))"
   adb shell input motionevent MOVE "$cx" "$((cy - push))"
-  sleep 15
+  sleep 50
   shot 3-walking
   adb shell input motionevent MOVE "$((cx + push))" "$cy"
-  sleep 10
+  sleep 30
   adb shell input motionevent UP "$((cx + push))" "$cy"
 else
   fail "no NEPAD line for the stick"
 fi
-sleep 8
+sleep 15
 after="$(lines 'NEPERF' | tail -n 1)"
 shot 4-walked
 
 adb logcat -d > "$OUT/logcat.txt" || true
-lines 'NEPERF|NEPAD|NESCALE' > "$OUT/northeast-lines.txt"
-log "before: $before"
-log "after:  $after"
+lines 'NEPERF|NEPAD|NESCALE' | grep -v RustStdoutStderr > "$OUT/northeast-lines.txt" || true
+log "before: ${before##*NEPERF }"
+log "after:  ${after##*NEPERF }"
 
 alive || fail "the game is not running at the end"
 if grep -E 'FATAL EXCEPTION|Fatal signal|panicked at' "$OUT/logcat.txt" > "$OUT/crashes.txt"; then

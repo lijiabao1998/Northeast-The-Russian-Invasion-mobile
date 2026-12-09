@@ -194,6 +194,9 @@ jobs:
           target: google_apis
           arch: x86_64
           force-avd-creation: false
+          # The town takes over a gigabyte; the default AVD has two.
+          ram-size: 4096M
+          disk-size: 6000M
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -no-boot-anim -camera-back none -noaudio
           disable-animations: true
           # The runner runs each line as its own `sh -c`: keep it one line.

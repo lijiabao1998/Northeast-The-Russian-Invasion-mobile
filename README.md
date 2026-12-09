@@ -91,6 +91,52 @@ The buildings are OpenStreetMap's, filled in from CMAB (see `CREDITS.md`). To cu
 2. Extract `processed_1809_20230514_all.*` into `data/raw/cmab-v7/heihe/`.
 3. Run `python -I tools/cmab/slice_heihe.py data/raw/cmab-v7/heihe/processed_1809_20230514_all.shp data/heihe/cmab.json` with a Python that has `pyshp`.
 
+## On a phone (Android)
+
+This repository is the phone build: lijiabao1998/northeastwar's `main` (58755d2, L4 finished) with an Android package added. The game is the same code; `crates/game` is a library that the desktop program (`src/main.rs`) and the Android library (`crates/mobile`) both start.
+
+Install: every green `main` here is published as a GitHub Release. The newest APK is always at `releases/latest/download/Northeast-arm64.apk`. It needs Android 12 or newer, an arm64 phone and Vulkan. It is signed with the public AOSP test key (`android/test-signing/README.md`), so it is a test build, not a store release, and the phone has to allow installing from unknown sources. A newer test APK installs over an older one and keeps the saves.
+
+On the phone the town is the desktop's town at the desktop's detail, except that shadows start hard (`NORTHEAST_SHADOWS=soft` is the desktop's). The screen is laid out as a 1600×720 window: the HUD is scaled to 720 logical pixels tall.
+
+| On the phone | Does |
+| --- | --- |
+| Stick, lower left | Walks, eight ways (W A S D) |
+| 跑 | Runs while held (Shift); running is heard |
+| E 动作 | E: doors, searching, talking, picking up |
+| 吃, 喝, 绷带, 暖贴 | Z, X, Q, C |
+| 手电, 顶门 添火 | L, T |
+| 上楼, 下楼 | Page Up, Page Down |
+| 睡觉 | J: sleep, or pass days |
+| 菜单, 地图, 快进 | Esc, M, Tab |
+| 放大, 缩小 | Zoom, like the mouse wheel |
+
+The menus and the pause and speed buttons at the top left take a tap. Not on the phone yet: shooting and ordering the militia (the left and right mouse buttons, at a point on the ground), and clicks on the tactical map. The phone's Back gesture is Android's, not Esc.
+
+Frame times: the middle of the top of the screen shows the median frame time of the last two seconds, the frames a second it comes to, and the slowest frame in twenty. Every five seconds a line goes to the log, which a computer can read over USB with `adb logcat | grep NEPERF`:
+
+```
+NEPERF median_ms=… p95_ms=… fps=… frames=… rss_mb=… started=… paused=… player=x,y
+```
+
+`NEPAD` lines give where each screen's buttons are, and `NESCALE` the scale. To try the phone's layout on a desktop, with the mouse as one finger:
+
+```bash
+NORTHEAST_TOUCH=1 cargo run -p northeast --release
+```
+
+Building the APK (what CI does, `.github/workflows/ci.yml`): Rust 1.99.1 with the `aarch64-linux-android` target, `cargo-ndk`, the Android NDK and SDK, and JDK 17.
+
+```bash
+cargo ndk -t arm64-v8a -P 31 build --profile android -p northeast_android
+mkdir -p android/app/src/main/jniLibs/arm64-v8a
+cp target/aarch64-linux-android/android/libnortheast_android.so android/app/src/main/jniLibs/arm64-v8a/
+bash scripts/stage-apk-assets.sh        # data, fonts and sounds into target/apk-assets
+bash scripts/gradle-assemble.sh assembleDebug
+```
+
+The APK carries `data/` (without the raw OpenStreetMap download) and `assets/`. On the first start after an install or an update, `crates/mobile` copies them into the app's own folder and points `NORTHEAST_DATA` there, so the game reads its files as it does on a desktop; saves go beside them in `saves/`. CI also starts an x86_64 APK on an emulator (`scripts/emulator-smoke.sh`): it taps 开始生存, walks with the stick, and checks for a crash and for the NEPERF lines. The emulator draws on the CPU, so its frame times say nothing about a phone's.
+
 ## Map data
 
 Streets, footprints, the river bank and the place names come from OpenStreetMap through the Overpass API. The importer is `tools/osm_import/import_osm.py`. It writes `data/heihe/city.json`, which the game builds the town from. It was written for the Godot build and also makes a glTF mesh for it, which the Rust build does not use; it has not been run since the Godot project was retired. The same tool is how later cities (Harbin, Changchun, Shenyang) should come in: add a region file, fetch, build.

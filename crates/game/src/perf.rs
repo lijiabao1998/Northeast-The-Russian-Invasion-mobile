@@ -1,11 +1,15 @@
 //! The frame time, on screen and in the log, for measuring on a phone.
 //!
-//! On screen, under the buttons at the top: the median frame time of the last
-//! two seconds, the frames a second it comes to, and the slowest frame in twenty
-//! (95th percentile). Every five seconds a line goes to the log (logcat on
-//! Android), starting `NEPERF`, which the emulator check in CI looks for:
+//! On screen, in a small line at the top middle (above the game's notices): the
+//! median frame time of the last two seconds, the frames a second it comes to,
+//! and the slowest frame in twenty (95th percentile). Every five seconds a line
+//! goes to the log (logcat on Android), starting `NEPERF`, which the emulator
+//! check in CI looks for:
 //!
-//! `NEPERF median_ms=… p95_ms=… fps=… frames=… started=… paused=… player=x,y`
+//! `NEPERF median_ms=… p95_ms=… fps=… frames=… rss_mb=… started=… paused=… player=x,y`
+//!
+//! `rss_mb` is the memory the game holds (resident set, from /proc/self/status on
+//! Android and Linux; 0 where there is no /proc).
 
 use std::collections::VecDeque;
 
@@ -38,10 +42,22 @@ fn spawn_readout(mut commands: Commands, assets: Res<AssetServer>) {
         Text::new(""),
         TextFont { font: font.into(), font_size: bevy::text::FontSize::Px(12.0), ..default() },
         TextColor(Color::srgba(1.0, 1.0, 0.85, 0.9)),
-        Node { position_type: PositionType::Absolute, top: Val::Px(46.0), left: Val::Percent(50.0), margin: UiRect::left(Val::Px(-90.0)), ..default() },
+        Node { position_type: PositionType::Absolute, top: Val::Px(4.0), left: Val::Percent(50.0), margin: UiRect::left(Val::Px(-90.0)), ..default() },
         GlobalZIndex(40),
         bevy::picking::prelude::Pickable::IGNORE,
     ));
+}
+
+/// The memory the game holds, in MB: VmRSS from /proc/self/status (Android, Linux).
+fn rss_mb() -> f32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("VmRSS:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<f32>().ok())
+        })
+        .map_or(0.0, |kb| kb / 1024.0)
 }
 
 /// The median and the 95th percentile of some frame times.
@@ -86,8 +102,9 @@ fn measure(
             None => (false, false, 0.0, 0.0),
         };
         info!(
-            "NEPERF median_ms={median:.1} p95_ms={p95:.1} fps={fps:.1} frames={} started={started} paused={paused} player={x:.1},{y:.1}",
-            log.frames
+            "NEPERF median_ms={median:.1} p95_ms={p95:.1} fps={fps:.1} frames={} rss_mb={:.0} started={started} paused={paused} player={x:.1},{y:.1}",
+            log.frames,
+            rss_mb()
         );
     }
 }
