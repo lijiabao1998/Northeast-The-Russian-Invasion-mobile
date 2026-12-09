@@ -46,8 +46,12 @@ impl Graphics {
             Some("4") => Msaa::Sample4,
             _ => Msaa::Off,
         };
+        // A phone starts on hard shadows: the 9-tap filter is per pixel, and a phone's
+        // GPU has fewer to spare for it.
         let shadows = match var("NORTHEAST_SHADOWS").as_deref() {
             Some("hard") => ShadowFilteringMethod::Hardware2x2,
+            Some("soft") => ShadowFilteringMethod::Gaussian,
+            _ if cfg!(target_os = "android") => ShadowFilteringMethod::Hardware2x2,
             _ => ShadowFilteringMethod::Gaussian,
         };
         let ghost_lit = matches!(var("NORTHEAST_GHOST").as_deref(), Some("lit"));

@@ -5,11 +5,18 @@ on:
     branches: [main]
   pull_request:
 
-# The game is Rust (the Godot project was retired on 19 November 2026).
-# crates/sim holds the world and the rules with no engine in it, so its tests run
-# on Linux. The Bevy client (crates/game) is built and checked on Windows by hand:
-# .cargo/config.toml points at the toolchain on the machine it is made on, so the
-# runner names its own target.
+# The game is Rust. crates/sim holds the world and the rules with no engine in it,
+# so its tests run on Linux. The Bevy client (crates/game) is started on a phone by
+# crates/mobile; the jobs below build it into an APK, start it on an emulator, and
+# publish every green main as a GitHub Release with the APK attached.
+#
+# .cargo/config.toml points at the Windows toolchain of the machine the game is
+# made on, so every job here names its own target.
+#
+# The Android jobs follow DefendTaipei-Android (lijiabao1998/DefendTaipei-Android).
+
+env:
+  RUST_TOOLCHAIN: "1.99.1"
 
 jobs:
   sim:
@@ -20,9 +27,254 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.99.1"
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Rules tests
         run: cargo test -p sim --target x86_64-unknown-linux-gnu
+
+  android:
+    name: Android APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-arm64
+
+      - name: Install cargo-ndk
+        id: cargo-ndk
+        continue-on-error: true
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Install cargo-ndk (fallback)
+        if: steps.cargo-ndk.outcome == 'failure'
+        run: cargo install cargo-ndk --locked
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle.properties
+            android/gradle/wrapper/gradle-wrapper.properties
+            android/gradle/libs.versions.toml
+
+      - name: Build the Rust library (.so)
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          echo "Using NDK: $ANDROID_NDK_HOME"
+          cargo ndk -t arm64-v8a -P 31 build --profile android -p northeast_android
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/android/libnortheast_android.so android/app/src/main/jniLibs/arm64-v8a/
+          ls -l android/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Stage the game's data, fonts and sounds
+        run: bash scripts/stage-apk-assets.sh
+
+      - name: Package the APK with Gradle
+        run: |
+          chmod +x android/gradlew
+          bash scripts/gradle-assemble.sh assembleDebug
+          cp android/app/build/outputs/apk/debug/app-debug.apk Northeast-arm64-debug.apk
+          ls -l Northeast-arm64-debug.apk
+
+      - name: Verify the public test signature
+        run: |
+          bash android/test-signing/verify-apk.sh Northeast-arm64-debug.apk > apk-test-signature-arm64.txt
+          cat apk-test-signature-arm64.txt
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Northeast-arm64-debug-apk
+          path: |
+            Northeast-arm64-debug.apk
+            apk-test-signature-arm64.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  # An x86_64 APK from the same project, started on an emulator. The phone APK
+  # above stays arm64 only; hosted runners are x86_64. Vulkan comes from
+  # SwiftShader (-gpu swiftshader_indirect).
+  emulator:
+    name: Emulator start and touch (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-x86_64
+
+      - name: Install cargo-ndk
+        id: cargo-ndk
+        continue-on-error: true
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Install cargo-ndk (fallback)
+        if: steps.cargo-ndk.outcome == 'failure'
+        run: cargo install cargo-ndk --locked
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle.properties
+            android/gradle/wrapper/gradle-wrapper.properties
+            android/gradle/libs.versions.toml
+
+      - name: Build the Rust library (.so)
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo ndk -t x86_64 -P 31 build --profile android -p northeast_android
+          mkdir -p android/app/src/main/jniLibs/x86_64
+          cp target/x86_64-linux-android/android/libnortheast_android.so android/app/src/main/jniLibs/x86_64/
+
+      - name: Stage the game's data, fonts and sounds
+        run: bash scripts/stage-apk-assets.sh
+
+      - name: Package the APK with Gradle
+        run: |
+          chmod +x android/gradlew
+          bash scripts/gradle-assemble.sh assembleDebug -PABI_FILTERS=x86_64
+          cp android/app/build/outputs/apk/debug/app-debug.apk Northeast-x86_64-debug.apk
+
+      - name: Verify the public test signature
+        run: |
+          bash android/test-signing/verify-apk.sh Northeast-x86_64-debug.apk > apk-test-signature-x86_64.txt
+          cat apk-test-signature-x86_64.txt
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Northeast-x86_64-debug-apk
+          path: |
+            Northeast-x86_64-debug.apk
+            apk-test-signature-x86_64.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Start, tap 开始生存, walk with the stick
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -no-boot-anim -camera-back none -noaudio
+          disable-animations: true
+          # The runner runs each line as its own `sh -c`: keep it one line.
+          script: chmod +x scripts/emulator-smoke.sh && SMOKE_OUT="$GITHUB_WORKSPACE/emulator-smoke" ./scripts/emulator-smoke.sh "$GITHUB_WORKSPACE/Northeast-x86_64-debug.apk"
+
+      - name: Upload the pictures and the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-smoke
+          path: emulator-smoke/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Every push to main that passes all checks becomes a GitHub Release with the
+  # tested APK attached as a plain file. The newest is always at
+  # releases/latest/download/Northeast-arm64.apk.
+  release:
+    name: Publish the APK
+    needs: [sim, android, emulator]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: apk-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: android/test-signing
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          name: Northeast-arm64-debug-apk
+          path: arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: Northeast-x86_64-debug-apk
+          path: x86_64
+
+      - name: Check the APKs are the signed builds CI verified in this run
+        run: /usr/bin/python3 src/android/test-signing/check_release_apks.py src/android/test-signing/certificate.sha256 arm64 x86_64
+
+      - name: Publish the release and keep the 15 newest builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          short="${GITHUB_SHA::7}"
+          tag="build-${GITHUB_RUN_NUMBER}-${short}"
+          mkdir dist
+          cp arm64/Northeast-arm64-debug.apk dist/Northeast-arm64.apk
+          cp x86_64/Northeast-x86_64-debug.apk dist/Northeast-x86_64-emulator.apk
+          cp arm64/apk-test-signature-arm64.txt x86_64/apk-test-signature-x86_64.txt dist/
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          subject="$(printf '%s\n' "$HEAD_MESSAGE" | head -n 1)"
+          arm_sha="$(grep Northeast-arm64.apk dist/SHA256SUMS.txt | cut -d' ' -f1)"
+          cat > notes.md <<EOF
+          東北：俄羅斯入侵 手機試做版 · main ${short}
+
+          **手機直接下載安裝：Northeast-arm64.apk**（不用解壓）
+          需要 Android 12 以上、arm64-v8a、Vulkan。用公開的 AOSP 測試金鑰簽署，是開發版，不是商店版；安裝時要允許「安裝未知來源應用程式」。
+          畫面上方中間是每幀毫秒數和 fps；\`adb logcat | grep NEPERF\` 每五秒一行。
+          \`Northeast-x86_64-emulator.apk\` 只給模擬器用。
+
+          - Commit：${subject} (${GITHUB_SHA})
+          - CI：${RUN_URL}（全部檢查通過才發布）
+          - arm64 SHA-256：\`${arm_sha}\`
+
+          Development test build for Android 12+ (arm64, Vulkan). Not a store release.
+          EOF
+          gh release create "$tag" dist/* \
+            --target "$GITHUB_SHA" \
+            --title "東北手機試做版 ${short}（build ${GITHUB_RUN_NUMBER}）" \
+            --notes-file notes.md \
+            --latest
+          gh release list --limit 100 --json tagName --jq '.[].tagName' \
+            | grep '^build-' | tail -n +16 \
+            | xargs -r -n1 gh release delete --yes --cleanup-tag

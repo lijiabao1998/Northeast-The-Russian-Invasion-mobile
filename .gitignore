@@ -24,3 +24,10 @@ __pycache__/
 /out-build.log
 /data/raw/
 /saves/
+
+# Android (Gradle and the Rust library cargo-ndk copies in)
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/local.properties

@@ -1,0 +1,15 @@
+[package]
+name = "northeast_android"
+description = "Android entry point: the library GameActivity loads, which starts the game in crates/game"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "northeast_android"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+northeast = { path = "../game" }
+bevy = { version = "0.20", features = ["android-game-activity"] }

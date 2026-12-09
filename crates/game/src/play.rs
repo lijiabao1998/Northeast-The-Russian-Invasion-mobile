@@ -1109,7 +1109,15 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
         TextColor(Color::srgb(0.94, 0.97, 0.92)),
         TextShadow::default(),
         BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.78)),
-        Node { position_type: PositionType::Absolute, bottom: Val::Px(96.0), right: Val::Px(24.0), padding: UiRect::all(Val::Px(12.0)), max_width: Val::Px(340.0), ..default() },
+        // With the touch buttons in the lower right, text messages sit above them.
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: Val::Px(if crate::touch_wanted() { 206.0 } else { 96.0 }),
+            right: Val::Px(24.0),
+            padding: UiRect::all(Val::Px(12.0)),
+            max_width: Val::Px(340.0),
+            ..default()
+        },
         Visibility::Hidden,
         HudRole::Sms,
     ));

@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# On a booted Android emulator: install the APK, start the game, tap 开始生存 on
+# the start menu, walk with the touch stick, and check that it keeps running and
+# logs its frame times. Pictures, the log and the NEPERF/NEPAD lines go to $SMOKE_OUT.
+#
+#   scripts/emulator-smoke.sh Northeast-x86_64-debug.apk
+#
+# The emulator draws with SwiftShader (on the CPU), so its frame times say nothing
+# about a phone's; this only shows that the APK starts, unpacks its data, draws the
+# town, and takes touch on the menu and on the stick.
+set -euo pipefail
+
+APK="${1:?usage: emulator-smoke.sh APK}"
+PKG="uk.lijiabao.northeast"
+OUT="${SMOKE_OUT:-emulator-smoke}"
+BOOT_SECS="${BOOT_SECS:-300}"
+mkdir -p "$OUT"
+
+log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+alive() { [[ -n "$(adb shell pidof -s "$PKG" 2>/dev/null | tr -d '\r')" ]]; }
+lines() { adb logcat -d 2>/dev/null | tr -d '\r' | grep -E "$1" || true; }
+shot() { adb exec-out screencap -p > "$OUT/$1.png" 2>/dev/null || true; }
+
+# Wait up to $2 seconds for a log line matching $1; print the newest one.
+wait_for() {
+  local pattern="$1" secs="$2" waited=0
+  while (( waited < secs )); do
+    local found
+    found="$(lines "$pattern" | tail -n 1)"
+    if [[ -n "$found" ]]; then
+      printf '%s\n' "$found"
+      return 0
+    fi
+    alive || { log "the game stopped while waiting for: $pattern"; return 1; }
+    sleep 3
+    waited=$((waited + 3))
+  done
+  log "gave up after ${secs}s waiting for: $pattern"
+  return 1
+}
+
+# Centre of a NEPAD button, in screen pixels: "<x> <y>".
+centre() {
+  local line rect
+  line="$(lines "NEPAD screen=$1 .*label=\"$2\"" | tail -n 1)"
+  [[ -n "$line" ]] || return 1
+  rect="$(sed -n 's/.*rect=\([-0-9,]*\).*/\1/p' <<< "$line")"
+  awk -F, -v s="$SCALE" '{printf "%d %d\n", ($1+$3)/2*s, ($2+$4)/2*s}' <<< "$rect"
+}
+
+# A small landscape screen keeps SwiftShader quick: 1200×540 pixels at density 120,
+# which the game scales to 1600×720 logical pixels (0.75 pixels each).
+adb wait-for-device
+adb shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done'
+adb shell wm size 540x1200
+adb shell wm density 120
+adb shell settings put system accelerometer_rotation 0
+adb shell settings put system user_rotation 1
+SCALE=0.75
+
+adb install -r -t "$APK"
+adb logcat -c
+adb shell am start -n "$PKG/.MainActivity"
+
+FAIL=0
+fail() { log "FAIL: $*"; FAIL=1; }
+
+# First start: copy 20 MB out of the APK, build the town, draw the start menu.
+if first="$(wait_for 'NEPERF' "$BOOT_SECS")"; then
+  log "first frame times: $first"
+else
+  fail "no NEPERF line"
+fi
+scale_line="$(lines 'NESCALE' | tail -n 1)"
+log "scale: ${scale_line:-none}"
+if [[ "$scale_line" =~ scale=([0-9.]+) ]]; then SCALE="${BASH_REMATCH[1]}"; fi
+wait_for 'NEPAD screen=Start' 60 > /dev/null || true
+shot 1-start
+
+# Tap 开始生存 with a finger (not the keyboard): the menus must take touch.
+if xy="$(centre Start '开始生存')"; then
+  log "tap 开始生存 at $xy"
+  # shellcheck disable=SC2086
+  adb shell input tap $xy
+else
+  fail "no NEPAD line for 开始生存"
+fi
+wait_for 'NEPERF .*started=true' 120 > /dev/null || fail "tapping 开始生存 did not start a run"
+wait_for 'NEPAD screen=Playing .*label="stick"' 60 > /dev/null || fail "no stick on screen"
+sleep 10
+shot 2-playing
+before="$(lines 'NEPERF' | tail -n 1)"
+
+# Thumb on the stick: down in its middle, push up for 15 s, then right for 10 s.
+if xy="$(centre Playing stick)"; then
+  read -r cx cy <<< "$xy"
+  push="$(awk -v s="$SCALE" 'BEGIN{printf "%d", 50*s}')"
+  log "stick at $cx,$cy; push $push px"
+  adb shell input motionevent DOWN "$cx" "$cy"
+  adb shell input motionevent MOVE "$cx" "$((cy - push / 2))"
+  adb shell input motionevent MOVE "$cx" "$((cy - push))"
+  sleep 15
+  shot 3-walking
+  adb shell input motionevent MOVE "$((cx + push))" "$cy"
+  sleep 10
+  adb shell input motionevent UP "$((cx + push))" "$cy"
+else
+  fail "no NEPAD line for the stick"
+fi
+sleep 8
+after="$(lines 'NEPERF' | tail -n 1)"
+shot 4-walked
+
+adb logcat -d > "$OUT/logcat.txt" || true
+lines 'NEPERF|NEPAD|NESCALE' > "$OUT/northeast-lines.txt"
+log "before: $before"
+log "after:  $after"
+
+alive || fail "the game is not running at the end"
+if grep -E 'FATAL EXCEPTION|Fatal signal|panicked at' "$OUT/logcat.txt" > "$OUT/crashes.txt"; then
+  fail "a crash or a panic in the log:"
+  head -20 "$OUT/crashes.txt"
+fi
+pos() { sed -n 's/.*player=\([-0-9.]*\),\([-0-9.]*\).*/\1 \2/p' <<< "$1"; }
+read -r x0 y0 <<< "$(pos "$before")"
+read -r x1 y1 <<< "$(pos "$after")"
+moved="$(awk -v a="${x0:-0}" -v b="${y0:-0}" -v c="${x1:-0}" -v d="${y1:-0}" 'BEGIN{printf "%.2f", sqrt((c-a)^2+(d-b)^2)}')"
+log "walked ${moved} m with the stick"
+awk -v m="$moved" 'BEGIN{exit !(m >= 1.0)}' || fail "the stick did not move the player"
+
+if (( FAIL )); then
+  log "Smoke test FAILED (see $OUT/)"
+  exit 1
+fi
+log "Smoke test OK"
