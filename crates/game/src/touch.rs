@@ -1468,7 +1468,12 @@ fn log_buttons(
     if *logged || now - *changed_at < 0.5 {
         return;
     }
-    *logged = true;
+    // The UI must have been laid out at the window's scale: 界面大小 changes the
+    // scale at once, and the layout catches up a frame or two later (seconds on
+    // the emulator), so the old places would be logged under the new size.
+    if nodes.iter().next().is_some_and(|(n, ..)| (n.inverse_scale_factor() * window.scale_factor() - 1.0).abs() > 0.01) {
+        return;
+    }
     let name = match screen.as_deref() {
         Some(MenuScreen::Start) => "Start",
         Some(MenuScreen::Playing) | None if map_open => "Map",
@@ -1477,16 +1482,19 @@ fn log_buttons(
         Some(MenuScreen::Controls { .. }) => "Controls",
     };
     let head = format!("NEPAD screen={name} window={:.0}x{:.0}", window.width(), window.height());
+    let mut said = 0;
     if name == "Playing" {
         if let Some(s) = stick {
             let r = node_rect(s.0, s.1);
             info!("{head} label=\"stick\" rect={:.0},{:.0},{:.0},{:.0}", r.min.x, r.min.y, r.max.x, r.max.y);
+            said += 1;
         }
     }
     if name == "Map" {
         if let Some(m) = picture {
             let r = node_rect(m.0, m.1);
             info!("{head} label=\"map\" rect={:.0},{:.0},{:.0},{:.0}", r.min.x, r.min.y, r.max.x, r.max.y);
+            said += 1;
         }
     }
     for (node, at, vis, children) in &nodes {
@@ -1501,7 +1509,11 @@ fn log_buttons(
         }
         let r = node_rect(node, at);
         info!("{head} label=\"{label}\" rect={:.0},{:.0},{:.0},{:.0}", r.min.x, r.min.y, r.max.x, r.max.y);
+        said += 1;
     }
+    // A screen whose buttons were not on show yet (going to the background, say)
+    // is tried again the next frame, so its lines come when it is drawn.
+    *logged = said > 0;
 }
 
 #[cfg(test)]
