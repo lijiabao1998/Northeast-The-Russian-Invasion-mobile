@@ -6,9 +6,11 @@ on:
   pull_request:
 
 # The game is Rust. crates/sim holds the world and the rules with no engine in it,
-# so its tests run on Linux. The Bevy client (crates/game) is started on a phone by
-# crates/mobile; the jobs below build it into an APK, start it on an emulator, and
-# publish every green main as a GitHub Release with the APK attached.
+# so its tests run on Linux, with crates/net (co-op over a local network). The Bevy
+# client (crates/game) is started on a phone by crates/mobile; the jobs below build
+# it into an APK, start it on an emulator (and play co-op against net_bot there),
+# build the Windows version, and publish every green main as a GitHub Release with
+# the APK and the Windows zip attached.
 #
 # .cargo/config.toml points at the Windows toolchain of the machine the game is
 # made on, so every job here names its own target.
@@ -17,6 +19,9 @@ on:
 
 env:
   RUST_TOOLCHAIN: "1.99.1"
+  # Every build of one commit can play together; a room refuses other commits
+  # (crates/net/src/lib.rs, build_id).
+  NORTHEAST_BUILD: ${{ github.sha }}
 
 jobs:
   sim:
@@ -33,6 +38,9 @@ jobs:
 
       - name: Rules tests
         run: cargo test -p sim --target x86_64-unknown-linux-gnu
+
+      - name: Co-op network tests
+        run: cargo test -p net --target x86_64-unknown-linux-gnu
 
   android:
     name: Android APK (arm64-v8a)
@@ -180,6 +188,9 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Build net_bot (the other player in the co-op check)
+        run: cargo build --release -p net --bin net_bot --target x86_64-unknown-linux-gnu
+
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
@@ -187,7 +198,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
-      - name: Start, tap 开始生存, walk with the stick
+      - name: Start, tap 开始生存, walk with the stick; then 联机 with net_bot
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -200,7 +211,7 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -no-boot-anim -camera-back none -noaudio
           disable-animations: true
           # The runner runs each line as its own `sh -c`: keep it one line.
-          script: chmod +x scripts/emulator-smoke.sh && SMOKE_OUT="$GITHUB_WORKSPACE/emulator-smoke" ./scripts/emulator-smoke.sh "$GITHUB_WORKSPACE/Northeast-x86_64-debug.apk"
+          script: chmod +x scripts/emulator-smoke.sh scripts/emulator-coop.sh && SMOKE_OUT="$GITHUB_WORKSPACE/emulator-smoke" ./scripts/emulator-smoke.sh "$GITHUB_WORKSPACE/Northeast-x86_64-debug.apk"; a=$?; SMOKE_OUT="$GITHUB_WORKSPACE/emulator-smoke" NEBOT="$GITHUB_WORKSPACE/target/x86_64-unknown-linux-gnu/release/net_bot" ./scripts/emulator-coop.sh; b=$?; echo "smoke=$a coop=$b"; [ "$a" = 0 ] && [ "$b" = 0 ]
 
       - name: Upload the pictures and the log
         if: always()
@@ -211,12 +222,52 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # The same game for Windows: northeast.exe with its data and assets in one zip.
+  # MSVC with the C runtime linked in, so it needs nothing installed.
+  windows:
+    name: Windows desktop (x64)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-x64
+
+      - name: Build the game and net_bot
+        shell: bash
+        run: cargo build --release -p northeast -p net --target x86_64-pc-windows-msvc
+
+      - name: Co-op network tests on Windows
+        shell: bash
+        run: cargo test --release -p net --target x86_64-pc-windows-msvc
+
+      - name: Pack the zip
+        shell: bash
+        run: bash scripts/package-windows.sh target/x86_64-pc-windows-msvc/release Northeast-windows-x64.zip
+
+      - name: Upload the zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Northeast-windows-x64
+          path: Northeast-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+
   # Every push to main that passes all checks becomes a GitHub Release with the
   # tested APK attached as a plain file. The newest is always at
   # releases/latest/download/Northeast-arm64.apk.
   release:
     name: Publish the APK
-    needs: [sim, android, emulator]
+    needs: [sim, android, emulator, windows]
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -238,6 +289,10 @@ jobs:
         with:
           name: Northeast-x86_64-debug-apk
           path: x86_64
+      - uses: actions/download-artifact@v4
+        with:
+          name: Northeast-windows-x64
+          path: windows
 
       - name: Check the APKs are the signed builds CI verified in this run
         run: /usr/bin/python3 src/android/test-signing/check_release_apks.py src/android/test-signing/certificate.sha256 arm64 x86_64
@@ -256,7 +311,8 @@ jobs:
           cp arm64/Northeast-arm64-debug.apk dist/Northeast-arm64.apk
           cp x86_64/Northeast-x86_64-debug.apk dist/Northeast-x86_64-emulator.apk
           cp arm64/apk-test-signature-arm64.txt x86_64/apk-test-signature-x86_64.txt dist/
-          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+          cp windows/Northeast-windows-x64.zip dist/
+          (cd dist && sha256sum *.apk *.zip > SHA256SUMS.txt)
           subject="$(printf '%s\n' "$HEAD_MESSAGE" | head -n 1)"
           arm_sha="$(grep Northeast-arm64.apk dist/SHA256SUMS.txt | cut -d' ' -f1)"
           cat > notes.md <<EOF
@@ -266,6 +322,10 @@ jobs:
           需要 Android 12 以上、arm64-v8a、Vulkan。用公開的 AOSP 測試金鑰簽署，是開發版，不是商店版；安裝時要允許「安裝未知來源應用程式」。
           畫面上方中間是每幀毫秒數和 fps；\`adb logcat | grep NEPERF\` 每五秒一行。
           \`Northeast-x86_64-emulator.apk\` 只給模擬器用。
+
+          **電腦版：Northeast-windows-x64.zip**，解壓後雙擊 northeast.exe（沒有數位簽章，Windows 提示時點「更多資訊」→「仍要執行」）。
+
+          **聯機**：開始選單 →「联机」。同一個 Wi-Fi 或同一個手機熱點上，手機和電腦都能一起玩，最多 4 人；同一個 build 的 APK 和電腦版才能互連。電腦第一次建立房間時，Windows 防火牆要允許「私人網路」。
 
           - Commit：${subject} (${GITHUB_SHA})
           - CI：${RUN_URL}（全部檢查通過才發布）

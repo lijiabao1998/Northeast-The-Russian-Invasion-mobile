@@ -146,6 +146,23 @@ bash scripts/gradle-assemble.sh assembleDebug
 
 The APK carries `data/` (without the raw OpenStreetMap download) and `assets/`. On the first start after an install or an update, `crates/mobile` copies them into the app's own folder and points `NORTHEAST_DATA` there, so the game reads its files as it does on a desktop; saves go beside them in `saves/`. CI also starts an x86_64 APK on an emulator (`scripts/emulator-smoke.sh`): it picks the armed 18:10 start and taps 开始生存, taps the ground and holds 开火 until the rounds go down, opens 更多, spreads and pinches two fingers on the street (sent as raw multi-touch events), opens the map and zooms it with two fingers, drags it with one, sends a militiaman with a tap and closes it, pauses, steps 界面大小 round all five sizes, opens 操作与按键说明 and drags it up (it is taller than the emulator's screen), and goes on with Back, walks with the stick, goes to the home screen and back (the game must save, come back paused in the same process and draw again), and checks for a crash and for the NEPERF lines. The emulator draws on the CPU, so its frame times say nothing about a phone's.
 
+## Co-op on a local network (联机)
+
+Up to four players, on phones and computers together, on the same Wi-Fi or the same phone hotspot (the phone sharing its hotspot can play too). On the start menu, 联机 (同一 Wi-Fi · 手机热点) opens a page with this device's address, 建立房间 (host with the start picked on the start menu; 用上次的存档建立房间 when there is a save), the rooms found near, and 输入房主的地址加入 with a keypad (a computer can type). Rooms are found two ways at once: each host says so on every local network once a second (UDP 47432), and the page asks every address of each /24 it is on (TCP 47431), which gets through where a hotspot drops broadcasts or a firewall stops them coming in. The game is TCP 47431; Windows asks about its firewall the first time a room is opened.
+
+The world runs on the host's device; the others send what they press and draw the world the host sends back, twenty times a second (about 8 to 9 KB a frame, 150 to 190 KB/s for each guest). Each player has their own body, inventory, torch and floor; the stash at home is shared. Squads go after the nearest player, blasts hurt whoever they reach; a fallen guest drops what they carried and gets up beside the host after 30 seconds, and the game ends when the host falls. Everyone has to press J to sleep. The host sets the clock; nobody can pause, and the host's pause menu does not stop the world. A guest saves nothing on their device. The rules are in `crates/sim/src/survival.rs` (`Mate`, `Seat`, `add_mate`, `view_as`), the network in `crates/net`, the screens in `crates/game/src/coop.rs`; the receipt is `docs/mobile-m3-receipt.md`.
+
+Builds from one commit play together (CI stamps `NORTHEAST_BUILD`); a build made here is `dev` and plays with any. Every green `main` release also has `Northeast-windows-x64.zip`. `net_bot` is a player with no screen, for trying a room from a terminal:
+
+```bash
+cargo run --release -p net --bin net_bot -- host          # open a room, wait for someone to walk in it
+cargo run --release -p net --bin net_bot -- join 192.168.1.23
+cargo run --release -p net --bin net_bot -- find          # list the rooms near
+cargo run --release -p net --example frame_size          # how big a frame is
+```
+
+CI plays the emulator against `net_bot` on the runner (`scripts/emulator-coop.sh`): the phone finds net_bot's room by itself and joins and walks; joins again by typing 10.0.2.2; then hosts, and net_bot joins through `adb forward` and walks in the phone's world.
+
 ## Map data
 
 Streets, footprints, the river bank and the place names come from OpenStreetMap through the Overpass API. The importer is `tools/osm_import/import_osm.py`. It writes `data/heihe/city.json`, which the game builds the town from. It was written for the Godot build and also makes a glTF mesh for it, which the Rust build does not use; it has not been run since the Godot project was retired. The same tool is how later cities (Harbin, Changchun, Shenyang) should come in: add a region file, fetch, build.
