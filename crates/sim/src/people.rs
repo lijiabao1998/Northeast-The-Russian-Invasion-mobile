@@ -168,6 +168,8 @@ pub struct People {
     /// curfew, shots from the building, help you have given.
     pub seen_curfew: u32,
     pub heard_shots: u32,
+    /// Hammering or sawing in your flat in the curfew, since the last report.
+    pub heard_work_night: bool,
     pub known_helping: f32,
     /// The registration deadline has passed without your slip: noticed once,
     /// and waiting to be told.
@@ -572,6 +574,7 @@ impl WorldSim {
         let informers: Vec<usize> = (0..self.people.flats.len()).filter(|&i| self.people.flats[i].reports()).collect();
         let curfew = std::mem::take(&mut self.people.seen_curfew);
         let shots = std::mem::take(&mut self.people.heard_shots);
+        let work = std::mem::take(&mut self.people.heard_work_night);
         let helping = self.people.known_helping >= t.num("reports", "helping_at");
         if helping {
             self.people.known_helping = 0.0;
@@ -593,6 +596,10 @@ impl WorldSim {
                 amount += t.num("reports", "shots");
                 what_zh.push("楼里响过枪");
             }
+            if work && told(self, 23) {
+                amount += t.num("reports", "curfew");
+                what_zh.push("半夜在家里敲敲打打");
+            }
             if helping && told(self, 19) {
                 amount += t.num("reports", "helping");
                 what_zh.push("到处帮人");
@@ -608,7 +615,7 @@ impl WorldSim {
                 self.people.empty_reported = true;
                 what_zh.push("家里一直没人");
                 if let Some(home) = self.home_index() {
-                    let found = !self.interiors[home].hidden.is_empty() && self.people_roll(id, 15, day) < o.num("inspection", "cache_found_p");
+                    let found = !self.interiors[home].hidden.is_empty() && self.people_roll(id, 15, day) < self.hidden_find_p(home, o.num("inspection", "cache_found_p"));
                     self.searched_while_away(home, found, "有人报告你家没人，当兵的来过", crate::survival::Inspect::Visit);
                 }
             }

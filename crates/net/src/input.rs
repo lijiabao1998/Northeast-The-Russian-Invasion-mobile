@@ -30,6 +30,7 @@ pub fn merge(acc: &mut SimInput, new: &SimInput) {
     acc.toggle_sleep |= new.toggle_sleep;
     acc.wipe_phone |= new.wipe_phone;
     acc.toggle_phone |= new.toggle_phone;
+    acc.home.extend(new.home.iter().cloned());
 
     macro_rules! newest {
         ($($f:ident),*) => { $( if new.$f.is_some() { acc.$f = new.$f; } )* };

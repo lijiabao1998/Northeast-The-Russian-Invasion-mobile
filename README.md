@@ -35,9 +35,11 @@ You are not a soldier. Being seen is the danger. A soldier has to see you: insid
 
 The clock runs 15 times faster than play, through the night and on into the days. The date and the day are at the top left. Indoors, J lies you down to sleep: time runs fast until you are rested or something wakes you.
 
-Money (L4). You start with ¥300 in cash and savings in the bank behind your phone (HUD: 现金). From the seventh day of the occupation a morning market stands on 文化街, east of the 邮政路 crossing, 06:30 to 11:00: one seller for each good, a money changer who turns a transfer from your phone into cash (less his cut, which grows), and a man who buys what you bring from home (take it from the cupboard at home with E). Prices run on two tracks: packaged and imported goods three to five times dearer in the first month, local potatoes and rice much less. The occupier's hub in the 工人文化宫 hands out water once a week and aid once a week, with no papers at first, then only to people with the registration slip, then only to pensioners. Searches and checkpoints can take cash; detention takes the phone, and with it the bank. From the first morning of the occupation you go out dressed for the street: the cold outdoors costs a fraction of the invasion night's. Numbers and sources: `data/money.json`, `docs/research/money.md`; the cold is `body/dressed_out` in `data/living.json`.
+Money (L4). You start with ¥300 in cash and savings in the bank behind your phone (HUD: 现金). From the seventh day of the occupation a morning market stands on 文化街, east of the 邮政路 crossing, 06:30 to 11:00: one seller for each good, a money changer who turns a transfer from your phone into cash (less his cut, which grows), and a man who buys what you bring from home (带上家当 in the 「家」 panel at your cupboard). Prices run on two tracks: packaged and imported goods three to five times dearer in the first month, local potatoes and rice much less. The occupier's hub in the 工人文化宫 hands out water once a week and aid once a week, with no papers at first, then only to people with the registration slip, then only to pensioners. Searches and checkpoints can take cash; detention takes the phone, and with it the bank. From the first morning of the occupation you go out dressed for the street: the cold outdoors costs a fraction of the invasion night's. Numbers and sources: `data/money.json`, `docs/research/money.md`; the cold is `body/dressed_out` in `data/living.json`.
 
 Neighbours (L4). Two flats a landing on the floors above yours, each dealt from the run's seed by Heilongjiang's census: some empty, families, couples, people alone, a few old people alone or in pairs, one of them the unit head who keeps the stairwell's list. Go up and press E by their door to talk, or to give a ration or coal when they are short. By day, one who has run out comes down and knocks. The old die first in the cold, within a week or two without fuel, and steadily of everything else; looking in on them halves that. One who has come to trust you warns you, sometimes, that a search is on the street or that men are asking for your door, shares food when yours runs out, and tells you who went to the commandant's office about you. One household in twenty reports: nights out in the curfew by the door, shots, help given about the building, no slip after the deadline, a flat left empty (and soldiers go through it), the men in the stairwell. A month in, the unit head is asked for the list. Searches of the building take its men at your odds; some come back, thinner, and some of those report from then on. The things on a neighbour's floor are theirs while they live. Numbers and sources: `data/people.json`, `docs/research/people.md`.
+
+The home you make (H1). E at the cupboard in your flat opens 「家」. Start a job there and stand still where it is done (a yellow ring on the floor): sheet the windows with plastic and tape (with all of them done the flat loses a quarter less heat and the stove burns a quarter less), hang quilts or board them up (with all of them covered, light does not show), fit a bar to the door (T drops and lifts it; forcing the door takes two minutes more), mend a forced door, cut a hiding place in the floor (searches find what is in it half as often), hang tins behind the door (time to hide what you carry when they come in), saw up furniture for boards. Boards, nails, plastic sheeting, tape, quilts, a hammer and a saw turn up in hardware and clothes shops and in flats; every ration eaten leaves a tin. Hammering in the curfew carries about 150 m: a patrol in earshot comes to the door, and the stairwell hears it too. At home you eat, drink and feed the stove from the cupboard. Numbers and sources: `data/home.json`, `docs/research/home.md`; the receipt is `docs/rust-h1-receipt.md`.
 
 ### Controls
 
@@ -46,13 +48,13 @@ Neighbours (L4). Two flats a landing on the floors above yours, each dealt from 
 | Walk / run | WASD or arrows / Shift |
 | Zoom | Mouse wheel |
 | Speed of time (1× to 16×) | Tab, + and −, [ and ] |
-| Doors, cupboards, people; buy, sell and change money at the market | E |
+| Doors, cupboards, people; buy, sell and change money at the market; 「家」 at your own cupboard | E |
 | Sleep, and get up | J (indoors) |
 | Up and down stairs | Space / Ctrl at a stairwell |
 | Bandage / eat / drink / hand warmer | Q / Z / X / C |
 | Torch / curtains | L / K |
 | Wipe the phone / leave it at home or take it | Backspace / 0 (at home) |
-| Bar a door, board a window, feed the stove | T |
+| Wedge a door, board a broken window, feed the stove; drop or lift the bar at home | T |
 | Rally the neighbours (after the alert) | H |
 | Fire / switch weapon | Left mouse / N |
 | Heavy weapon: switch / fire | U / F |

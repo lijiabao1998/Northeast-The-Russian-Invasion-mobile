@@ -1058,12 +1058,8 @@ mod tests {
         let mut sim = on_day(&city, &ground, &forces, 5, 10.0);
         let home = sim.home_index().unwrap();
         step_into(&mut sim, &city, &ground, &forces, home);
-        let locker = sim.interiors[home].locker_at.unwrap();
-        // The cupboard's own stash comes out first, then the things worth selling.
-        press(&mut sim, &city, &ground, &forces, locker);
-        if sim.purse.carried.is_empty() {
-            press(&mut sim, &city, &ground, &forces, locker);
-        }
+        // 带上家当 in the 「家」 panel (crate::home).
+        sim.home_cmd(&crate::home::HomeCmd::Belongings);
         assert_eq!(sim.purse.carried.len(), get().belongings.len(), "{}", sim.subtitle_zh);
         assert!(sim.purse.at_home.is_empty());
         let item = sim.purse.carried[0];

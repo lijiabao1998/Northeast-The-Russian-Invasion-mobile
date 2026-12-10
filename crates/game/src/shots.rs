@@ -885,7 +885,7 @@ struct InteriorPlan {
     frames: u32,
 }
 
-const INTERIOR_NAMES: [&str; 17] = [
+const INTERIOR_NAMES: [&str; 19] = [
     "01_shop_interior_lit",
     "02_blackout_ambush_indoor",
     "03_player_home_stove",
@@ -903,6 +903,8 @@ const INTERIOR_NAMES: [&str; 17] = [
     "15_checkpoint_line",
     "16_morning_market",
     "17_neighbours",
+    "18_home_made",
+    "19_home_panel",
 ];
 
 fn retarget_interior(mut commands: Commands, seed: Option<Res<InteriorPlanSeed>>) {
@@ -1183,6 +1185,86 @@ fn configure_interior_scene(
             clock.fog = 0.0;
             clock.flashlight_on = sim.flashlight_on;
             (pat, 1.55, Vec::new())
+        }
+        17 | 18 => {
+            // 18: 16:40 on 20 January, the fourth day, in your own flat after a
+            // few days' work (sim::home): one window sheeted and quilted, one
+            // boarded, the bar dropped across the door, tins on a string behind
+            // it, the floor cut for a hiding place; boarding the first window is
+            // half done, the yellow ring where you stand to go on with it.
+            // 19: the same at 13:10, at the cupboard with the 「家」 panel open.
+            let still = sim::survival::SimInput { clock_running: true, ..Default::default() };
+            sim.hour = sim::survival::DAWN_HOUR + 0.001;
+            sim.tick(&heihe.city, &heihe.ground, forces, &still, 0.05);
+            let home = sim.interiors.iter().position(|it| it.kind == InteriorKind::PlayerHome).unwrap_or(0);
+            sim.assault_over = true;
+            sim.order_posted = true;
+            sim.dawn_survived = true;
+            for i in 0..sim.interiors.len() {
+                sim.mark_swept(i);
+            }
+            // 18 after sunset, lit by the stove: by day, and in twilight, the floors
+            // above the cutaway wash the room out. 19 by day.
+            sim.hour = 24.0 * 3.0 + if idx == 17 { hm(16, 40) } else { hm(13, 10) };
+            sim.mornings = 4;
+            {
+                let intr = &mut sim.interiors[home];
+                let n = intr.windows.len();
+                for (k, w) in intr.windows.iter_mut().enumerate() {
+                    match k % 3 {
+                        0 => {
+                            w.film = true;
+                            w.quilt = n == 1;
+                        }
+                        1 => w.boarded = true,
+                        _ => w.quilt = true,
+                    }
+                }
+                intr.curtains_closed = false;
+                intr.front_door.bar = true;
+                intr.front_door.barred = true;
+                intr.front_door.open = false;
+                intr.front_door.barricade_hp = 1440.0;
+                intr.alarm = true;
+                intr.cache_floor = true;
+                intr.stove_fuel_s = 400.0;
+                intr.room_temp_c = 9.5;
+                intr.work = Some(sim::home::Work { job: sim::home::Job::Board, target: 0, done_min: 21.0, paid: vec![] });
+                intr.windows[0].quilt = false;
+                intr.revision = intr.revision.wrapping_add(1);
+            }
+            sim.inv.boards = 2;
+            sim.inv.nails = 24;
+            sim.inv.tools = sim::home::HAMMER;
+            sim.squads.clear();
+            sim.weather_override = Some(Weather::Clear);
+            sim.weather = Weather::Clear;
+            sim.fog_density = 0.0;
+            let pat = if idx == 17 {
+                sim::home::spot(&sim.interiors[home], sim::home::Job::Board, 0)
+            } else {
+                sim.interiors[home].locker_at.unwrap_or(sim.interiors[home].front_door.inside)
+            };
+            sim.player_at = pat;
+            sim.player_floor = 0;
+            sim.tick(&heihe.city, &heihe.ground, forces, &still, 0.05);
+            sim.player_at = pat;
+            sim.player_floor = 0;
+            sim.active_interior = Some(home);
+            sim.cutaway_interior = Some(home);
+            sim.active_interior_name = sim.interiors[home].name.clone();
+            let door = sim.interiors[home].front_door.inside.sub(pat);
+            sim.player_facing = door.y.atan2(door.x);
+            sim.player_anim = AnimState::Idle;
+            sim.sms = None;
+            sim.subtitle_ttl = 0.0;
+
+            clock.hour = sim.hour;
+            clock.speed = 1.0;
+            clock.blackout = sim.blackout;
+            clock.fog = 0.0;
+            clock.flashlight_on = sim.flashlight_on;
+            (pat, if idx == 17 { 2.6 } else { 1.45 }, Vec::new())
         }
         16 => {
             // 17: 11:20 on 27 January, the eleventh day, one floor up in your own
@@ -1495,6 +1577,7 @@ fn run_interior(
     heihe: Res<crate::Heihe>,
     mut play: Option<ResMut<PlayState>>,
     atlas: Option<Res<FigureAtlas>>,
+    mut screen: Option<ResMut<MenuScreen>>,
 ) {
     let Some(mut plan) = plan else { return };
     let (Some(play), Some(atlas)) = (play.as_deref_mut(), atlas.as_deref()) else {
@@ -1523,6 +1606,9 @@ fn run_interior(
     if plan.frames == 0 {
         let (pat, zoom, tracers) = configure_interior_scene(plan.index, &heihe, &play.forces, &mut play.sim, &mut clock);
         play.started = true;
+        if let Some(s) = screen.as_deref_mut() {
+            *s = if INTERIOR_NAMES[plan.index] == "19_home_panel" { MenuScreen::Home } else { MenuScreen::Playing };
+        }
         *pending_tracers = tracers;
 
         let (who, tf, pmesh) = &mut *player;

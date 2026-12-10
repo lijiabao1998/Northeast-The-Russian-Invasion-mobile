@@ -10,6 +10,7 @@ pub mod facade;
 pub mod figure;
 pub mod forces;
 pub mod geom;
+pub mod home;
 pub mod interior;
 pub mod living;
 pub mod look;

@@ -471,6 +471,22 @@ pub struct Inventory {
     pub has_rifle: bool,
     pub has_radio: bool,
     pub radio_strikes: u32,
+    /// Materials and tools for the jobs at home (crate::home).
+    #[serde(default)]
+    pub boards: u32,
+    #[serde(default)]
+    pub nails: u32,
+    #[serde(default)]
+    pub film: u32,
+    #[serde(default)]
+    pub tape: u32,
+    #[serde(default)]
+    pub quilts: u32,
+    #[serde(default)]
+    pub tins: u32,
+    /// crate::home::HAMMER, SAW.
+    #[serde(default)]
+    pub tools: u8,
 }
 
 impl Inventory {
@@ -1329,6 +1345,9 @@ pub struct SimInput {
     pub wipe_phone: bool,
     /// At home: leave the phone there, or take it again.
     pub toggle_phone: bool,
+    /// Commands from the 「家」 panel (crate::home), in the order given.
+    #[serde(default)]
+    pub home: Vec<crate::home::HomeCmd>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -1379,7 +1398,7 @@ pub struct WorldSim {
     /// When the next visit to your home comes (hour), if one is due.
     pub visit_at: Option<f32>,
     /// What you find when you next come home, if they came while you were out.
-    home_note: Option<(String, String)>,
+    pub(crate) home_note: Option<(String, String)>,
     /// L3's second part: the phone, body marks, registration, checkpoints, waves.
     #[serde(default)]
     pub occ: crate::occupation::Occupied,
@@ -1487,6 +1506,9 @@ pub struct WorldSim {
     /// Empty in a game played alone.
     #[serde(default)]
     pub mates: Vec<Mate>,
+    /// The visit coming is a patrol that heard work in the curfew (crate::home).
+    #[serde(default)]
+    pub visit_noise: bool,
     /// Whose share of the world is in the player fields above right now: 0 is the
     /// host's; a mate's while their turn of the step runs, and on a guest's screen.
     #[serde(default)]
@@ -1708,6 +1730,7 @@ impl WorldSim {
             next_militia_idx: 0,
             gunfire_reveal_timer: 0.0,
             mates: Vec::new(),
+            visit_noise: false,
             seat_id: 0,
             seat_hit: [false; 4],
             purse: Default::default(),
@@ -1900,6 +1923,7 @@ impl WorldSim {
         while self.mornings < mornings {
             self.mornings += 1;
             let m_now = self.mornings;
+            self.tear_film(m_now);
             if m_now == 1 {
                 self.dawn_survived = true;
                 self.say("天亮了。你还活着。前线往南去了，解放军撤出了黑河。", "Dawn. You are still alive. The front has moved south; the PLA has left Heihe.");
@@ -2023,7 +2047,7 @@ impl WorldSim {
         }
     }
 
-    fn take_contraband(&mut self) -> crate::occupation::Contraband {
+    pub(crate) fn take_contraband(&mut self) -> crate::occupation::Contraband {
         let c = self.carried_contraband();
         let i = &mut self.inv;
         i.unlocked_primaries = 0;
@@ -2042,7 +2066,7 @@ impl WorldSim {
         c
     }
 
-    fn give_contraband(&mut self, c: crate::occupation::Contraband) {
+    pub(crate) fn give_contraband(&mut self, c: crate::occupation::Contraband) {
         let i = &mut self.inv;
         i.unlocked_primaries |= c.primaries;
         i.has_rifle = i.unlocked_primaries != 0;
@@ -2217,11 +2241,11 @@ impl WorldSim {
             self.people_searched(false);
         }
         let o = crate::occupation::get();
-        let forced = Self::force_door(&mut self.interiors[i]);
+        let forced = if self.active_interior == Some(i) { self.door_with_you_in(i) } else { Self::force_door(&mut self.interiors[i]) };
         if forced {
             out.door_breach_thud = true;
         }
-        let found = !self.interiors[i].hidden.is_empty() && self.next_rand(0x5E01) < o.num("inspection", "cache_found_p");
+        let found = !self.interiors[i].hidden.is_empty() && self.next_rand(0x5E01) < self.hidden_find_p(i, o.num("inspection", "cache_found_p"));
         if self.active_interior == Some(i) {
             if forced {
                 self.say("他们把顶住的门砸开了，枪口对着屋里。", "They smash in the barred door, rifles first.");
@@ -2238,12 +2262,14 @@ impl WorldSim {
     }
 
     /// A barricaded or locked front door is broken in: forced, and left open.
-    fn force_door(intr: &mut Interior) -> bool {
+    pub(crate) fn force_door(intr: &mut Interior) -> bool {
         let d = &mut intr.front_door;
         if d.barricade_hp > 0.0 {
             d.barricade_hp = 0.0;
+            d.barred = false;
             d.destroyed = true;
             d.open = true;
+            intr.revision = intr.revision.wrapping_add(1);
             true
         } else {
             false
@@ -2902,8 +2928,9 @@ impl WorldSim {
         let t_out = self.outdoor_c();
         let play_s = hours * 3600.0 / TIME_SCALE;
         for intr in &mut self.interiors {
-            intr.stove_fuel_s = (intr.stove_fuel_s - play_s).max(0.0);
-            let leak = 1.0 + intr.open_doors_count() as f32 * l.num("building", "open_door_mul");
+            let cov = crate::home::cover(intr);
+            intr.stove_fuel_s = (intr.stove_fuel_s - play_s * cov.mul).max(0.0);
+            let leak = cov.mul + cov.extra + cov.open * l.num("building", "broken_window_mul") + intr.open_doors_count() as f32 * l.num("building", "open_door_mul");
             let (balance, tau) = if intr.kind == InteriorKind::BasementShelter {
                 (l.num("building", "basement_c"), l.num("building", "basement_tau_h") / leak)
             } else {
@@ -2925,7 +2952,7 @@ impl WorldSim {
         for i in 0..n {
             if !self.swept[i] && self.sweep_hour(i) <= self.hour {
                 self.swept[i] = true;
-                let found = !self.interiors[i].hidden.is_empty() && self.next_rand(0x5E02) < crate::occupation::get().num("inspection", "cache_found_p");
+                let found = !self.interiors[i].hidden.is_empty() && self.next_rand(0x5E02) < self.hidden_find_p(i, crate::occupation::get().num("inspection", "cache_found_p"));
                 Self::force_door(&mut self.interiors[i]);
                 if Some(i) == self.home_index() {
                     self.people_searched(false);
@@ -2969,11 +2996,12 @@ impl WorldSim {
 
     fn wave_cache_p(&self, i: usize) -> f32 {
         let o = crate::occupation::get();
-        if self.occ.wave_dogs.get(i).copied().unwrap_or(false) {
+        let p = if self.occ.wave_dogs.get(i).copied().unwrap_or(false) {
             o.num("waves", "reprisal_cache_found_p")
         } else {
             o.num("waves", "cache_found_p")
-        }
+        };
+        self.hidden_find_p(i, p)
     }
 
     /// Each morning from the fourth: a search wave may start through each
@@ -3080,7 +3108,7 @@ impl WorldSim {
         if Some(i) == self.home_index() {
             self.people_searched(true);
         }
-        let forced = Self::force_door(&mut self.interiors[i]);
+        let forced = if self.active_interior == Some(i) { self.door_with_you_in(i) } else { Self::force_door(&mut self.interiors[i]) };
         if forced {
             out.door_breach_thud = true;
         }
@@ -3123,12 +3151,19 @@ impl WorldSim {
     fn visit_home(&mut self, out: &mut TickOutput) {
         let Some(home) = self.home_index() else { return };
         let o = crate::occupation::get();
-        let forced = Self::force_door(&mut self.interiors[home]);
+        let noise = std::mem::take(&mut self.visit_noise);
+        let forced = if self.active_interior == Some(home) { self.door_with_you_in(home) } else { Self::force_door(&mut self.interiors[home]) };
         if forced {
             out.door_breach_thud = true;
         }
-        let found = !self.interiors[home].hidden.is_empty() && self.next_rand(0x7153) < o.num("visits", "cache_found_p");
-        if self.active_interior == Some(home) {
+        let found = !self.interiors[home].hidden.is_empty() && self.next_rand(0x7153) < self.hidden_find_p(home, o.num("visits", "cache_found_p"));
+        if self.active_interior == Some(home) && noise {
+            self.say("有人砸门，用俄语和中文喊：刚才谁在敲？开门！", "Someone pounds on the door: who was hammering? Open up!");
+            if found {
+                self.interiors[home].hidden = Default::default();
+            }
+            self.inspect_player(Inspect::Visit, forced, found);
+        } else if self.active_interior == Some(home) {
             self.say("天刚亮就有人砸门。他们点着名找你。", "At first light someone pounds on the door. They ask for you by name.");
             if found {
                 self.interiors[home].hidden = Default::default();
@@ -3146,10 +3181,11 @@ impl WorldSim {
 
     /// Eat one ration: a day's worth of calories against the reserve.
     pub(crate) fn eat_ration(&mut self) -> bool {
-        if self.inv.food == 0 {
+        if !self.use_one(crate::home::Good::Food) {
             return false;
         }
-        self.inv.food -= 1;
+        let tins_max = crate::home::get().num("loot", "tins_carried_max") as u32;
+        self.inv.tins = (self.inv.tins + 1).min(tins_max.max(self.inv.tins));
         let living = crate::living::get();
         let gain = living.num("body", "food_item_kcal") * 100.0 / living.num("body", "food_reserve_kcal");
         self.body.hunger = (self.body.hunger + gain).min(100.0);
@@ -3159,10 +3195,9 @@ impl WorldSim {
 
     /// Drink a bottle.
     pub(crate) fn drink_water(&mut self) -> bool {
-        if self.inv.water == 0 {
+        if !self.use_one(crate::home::Good::Water) {
             return false;
         }
-        self.inv.water -= 1;
         let living = crate::living::get();
         let gain = living.num("body", "water_item_l") * 100.0 / living.num("body", "water_reserve_l");
         self.body.thirst = (self.body.thirst + gain).min(100.0);
@@ -3171,10 +3206,9 @@ impl WorldSim {
     }
 
     pub(crate) fn take_medicine(&mut self) -> bool {
-        if self.inv.medicine == 0 {
+        if !self.use_one(crate::home::Good::Medicine) {
             return false;
         }
-        self.inv.medicine -= 1;
         self.body.illness = (self.body.illness - crate::living::get().num("body", "medicine_cures")).max(0.0);
         self.say("吃了药。烧退了一些。", "You take the medicine. The fever eases a little.");
         true
@@ -3185,13 +3219,11 @@ impl WorldSim {
     pub(crate) fn feed_stove(&mut self, i: usize, out: &mut TickOutput) -> bool {
         let living = crate::living::get();
         let play_s_per_h = 3600.0 / TIME_SCALE;
-        if self.inv.coal > 0 {
-            self.inv.coal -= 1;
+        if self.use_one(crate::home::Good::Coal) {
             self.interiors[i].stove_fuel_s += living.num("fuel", "coal_unit_burn_h") * play_s_per_h;
             self.say("添了一块煤，炉子旺起来了。", "Coal on the stove. It catches.");
             true
-        } else if self.inv.wood > 0 {
-            self.inv.wood -= 1;
+        } else if self.use_one(crate::home::Good::Wood) {
             self.interiors[i].stove_fuel_s += living.num("fuel", "wood_unit_burn_h") * play_s_per_h;
             self.say("把劈开的木头塞进炉膛。", "Wood into the stove.");
             true
@@ -4166,9 +4198,12 @@ impl WorldSim {
         let someone_at = |p: P2, r: f32| others.iter().any(|o| o.dist(p) <= r);
 
         for (i, intr) in self.interiors.iter_mut().enumerate() {
+            // Film, quilts and boards keep the heat in: the flat loses less and the
+            // stove burns less for the same warmth.
+            let cov = crate::home::cover(intr);
             if world_turn {
                 intr.breach_alert = (intr.breach_alert - dt).max(0.0);
-                intr.stove_fuel_s = (intr.stove_fuel_s - dt).max(0.0);
+                intr.stove_fuel_s = (intr.stove_fuel_s - dt * cov.mul).max(0.0);
             }
 
             if (intr.origin.x - pat.x).abs() <= 24.0 && (intr.origin.y - pat.y).abs() <= 24.0 {
@@ -4226,7 +4261,7 @@ impl WorldSim {
             if !world_turn {
                 continue;
             }
-            let broken_n = intr.windows.iter().filter(|w| w.broken && !w.boarded).count() as f32
+            let broken_n = cov.open
                 + intr.floors.iter().filter(|f| f.front_wall_breached).count() as f32 * 1.4
                 + if intr.any_structural_damage() { 0.8 } else { 0.0 };
             let open_n = intr.open_doors_count() as f32;
@@ -4235,7 +4270,7 @@ impl WorldSim {
             // the stove's or the radiators' while they run. Cooling takes days in a
             // whole building; broken windows and open doors make it quicker and colder.
             let burning = intr.stove_fuel_s > 0.0;
-            let leak = 1.0 + broken_n * broken_mul + open_n * open_mul;
+            let leak = cov.mul + cov.extra + broken_n * broken_mul + open_n * open_mul;
             let (balance, tau_h) = if intr.kind == InteriorKind::BasementShelter {
                 if burning { (basement_c + stove_rise, stove_tau) } else { (basement_c, basement_tau / leak) }
             } else if burning {
@@ -4333,7 +4368,22 @@ impl WorldSim {
             }
         }
 
-        if input.fortify_or_stove {
+        // At home, once a bar is fitted (crate::home), T drops and lifts it. The
+        // quick fixes below (a scrap to wedge the door, to board a gone window)
+        // stay as they were.
+        let mut home_t = false;
+        let at_home = self.player_floor == 0 && self.active_interior.is_some_and(|i| self.home_index() == Some(i));
+        if input.fortify_or_stove && at_home {
+            let i = self.active_interior.expect("at home");
+            let intr = &self.interiors[i];
+            let by_stove = intr.stove_at.is_some_and(|p| p.dist(pat) <= 2.4);
+            if !by_stove && intr.front_door.bar && !intr.front_door.destroyed && intr.front_door.at.dist(pat) <= 2.6 {
+                self.toggle_bar(i);
+                out.door_action = true;
+                home_t = true;
+            }
+        }
+        if input.fortify_or_stove && !home_t {
             if let Some(i) = self.active_interior.or(self.cutaway_interior) {
                 let intr = &mut self.interiors[i];
                 let d_stove = intr.stove_at.map(|p| p.dist(pat)).unwrap_or(f32::MAX);
@@ -4347,6 +4397,7 @@ impl WorldSim {
                     if self.inv.scrap > 0 {
                         self.inv.scrap -= 1;
                         w.boarded = true;
+                        intr.revision = intr.revision.wrapping_add(1);
                         out.door_action = true;
                         self.say("用木板废铁封死破窗，挡住了穿堂冷风。", "Boarded up the shattered window!");
                     } else {
@@ -4374,11 +4425,14 @@ impl WorldSim {
                     if self.inv.scrap > 0 {
                         self.inv.scrap -= 1;
                         w.boarded = true;
+                        intr.revision = intr.revision.wrapping_add(1);
                         out.door_action = true;
                         self.say("封住了屋里被打碎的玻璃窗！", "Boarded shattered window!");
                     } else {
                         self.say("封窗需要废铁 1 份。", "Need 1 scrap.");
                     }
+                } else if at_home {
+                    self.say("走到门边、破窗或煤炉旁按 T，可顶门、封窗或生炉子。蒙塑料布、挂棉被、钉木板：在柜子前按 E。", "T by a door, a broken window or the stove. Sheeting, quilts and boards: E at the cupboard.");
                 } else if intr.stove_at.is_some() {
                     self.say("走到门边、破窗或铁皮煤炉旁按 T，可顶门、封窗或生煤炉。", "Move near a door, broken window, or stove and press T.");
                 } else {
@@ -4395,11 +4449,16 @@ impl WorldSim {
             if (intr.origin.x - at.x).abs() > bound || (intr.origin.y - at.y).abs() > bound {
                 continue;
             }
+            let mut here = false;
             for w in &mut intr.windows {
                 if !w.broken && !w.boarded && w.at.dist(at) <= radius {
                     w.broken = true;
-                    broke = true;
+                    here = true;
                 }
+            }
+            if here {
+                intr.revision = intr.revision.wrapping_add(1);
+                broke = true;
             }
         }
         if broke {
@@ -4481,11 +4540,10 @@ impl WorldSim {
     }
 
     fn handle_items(&mut self, input: &SimInput) {
-        if input.use_bandage && !self.body.bleeding && self.body.illness > 10.0 && self.inv.medicine > 0 {
+        if input.use_bandage && !self.body.bleeding && self.body.illness > 10.0 && self.have(crate::home::Good::Medicine) > 0 {
             self.take_medicine();
         } else if input.use_bandage && (self.body.bleeding || self.body.hp < 100.0) {
-            if self.inv.bandage > 0 {
-                self.inv.bandage -= 1;
+            if self.use_one(crate::home::Good::Bandage) {
                 self.body.bleeding = false;
                 self.body.hp = (self.body.hp + 14.0).min(100.0);
                 self.say("你把伤口扎紧了，血止住了。", "You bind the wound tight. Bleeding stops.");
@@ -4499,8 +4557,7 @@ impl WorldSim {
         if input.use_water {
             self.drink_water();
         }
-        if input.use_warmer && self.inv.warmer > 0 {
-            self.inv.warmer -= 1;
+        if input.use_warmer && self.use_one(crate::home::Good::Warmer) {
             self.body.temp = (self.body.temp + 0.75).min(36.9);
             self.say("暖宝宝贴在胸口，身上暖起来了。", "Hand warmer against your chest.");
         }
@@ -4612,6 +4669,10 @@ impl WorldSim {
     }
 
     fn step_interactions(&mut self, input: &SimInput, dt: f32, out: &mut TickOutput) {
+        for c in &input.home {
+            self.home_cmd(c);
+        }
+        self.step_home_work(input.wish_move.len() > 0.05, dt, out);
         if let Some(i_idx) = self.active_interior.or(self.cutaway_interior) {
             if self.interact_interior(i_idx, input, out) {
                 return;
@@ -4772,10 +4833,12 @@ impl WorldSim {
                         _ => {
                             intr.front_door.barricade_hp = 0.0;
                             intr.front_door.open = true;
+                            intr.front_door.barred = false;
+                            intr.revision = intr.revision.wrapping_add(1);
                         }
                     }
                     out.door_action = true;
-                    self.say("拆开了顶门木棍，门重新打开了。", "Removed door barricade.");
+                    self.say("拆开了顶门的东西，门重新打开了。", "Removed door barricade.");
                     return true;
                 }
                 self.prompt = "按 E 拆开顶门障碍 · 通行大门".into();
@@ -4840,6 +4903,11 @@ impl WorldSim {
         // Priority inside rooms:
         // 0F: locker stash -> room loot shelf -> NPC talk -> unlocked real door E open/close -> stairwell -> stove/windows.
         // >=1F: upper-floor loot shelf -> stairwell -> tactical prompt.
+        if pf == 0 && self.at_cupboard().is_some() {
+            // The screen opens the 「家」 panel on E (crate::home).
+            self.prompt = "按 E：打开「家」——存取东西、动手做活、藏东西".into();
+            return true;
+        }
         if pf == 0 {
             let locker_hit = self.interiors[i_idx].locker_at.is_some_and(|p| p.dist(pat) <= 2.2)
                 && {
@@ -4951,7 +5019,14 @@ impl WorldSim {
                 if rolled.coat && self.body.coat_bonus < 0.35 {
                     self.body.coat_bonus = 0.35;
                 }
-                self.say(&format!("翻找了 [{label}]，收获一批过冬物资！"), "Searched indoor shelves.");
+                let flat = matches!(self.interiors[i_idx].kind, InteriorKind::Residential | InteriorKind::NeighbourHome) && back;
+                let kit = crate::home::roll_kit(lk, flat, lid * 131 + i_idx as i64 * 37 + pf as i64 * 17);
+                let got = kit.give(&mut self.inv);
+                if got.is_empty() {
+                    self.say(&format!("翻找了 [{label}]，收获一批过冬物资！"), "Searched indoor shelves.");
+                } else {
+                    self.say(&format!("翻找了 [{label}]，收获一批过冬物资，还有 {got}。"), "Searched indoor shelves.");
+                }
                 return true;
             }
             self.prompt = format!("按 E：翻找 {}F 的 [{label}]", pf + 1);
@@ -5081,6 +5156,11 @@ impl WorldSim {
             }
         } else if intr.windows.iter().any(|w| w.broken && !w.boarded && w.at.dist(pat) <= 2.6) {
             self.prompt = "破窗灌风：按 T 消耗 1 废铁钉木板封窗".into();
+        } else if intr.kind == InteriorKind::PlayerHome {
+            self.prompt = format!(
+                "室内 [{} {:.1}°C] · 柜子前按 E 打开「家」· E开关门 · Space上楼 · T顶门/生炉/封窗 · K窗帘 · L手电",
+                intr.name, intr.room_temp_c
+            );
         } else {
             self.prompt = format!(
                 "室内 [{} {:.1}°C] · E开柜/开关门 · Space上楼 · T生炉/封窗 · K窗帘 · L手电",
@@ -5116,6 +5196,11 @@ impl WorldSim {
         if loot.scrap > 0 { parts.push(format!("废铁×{}", loot.scrap)); }
         if loot.coal > 0 { parts.push(format!("煤炭×{}", loot.coal)); }
         if loot.molotov > 0 { parts.push(format!("燃烧瓶×{}", loot.molotov)); }
+        let kit = crate::home::roll_kit(self.doors[idx].kind, false, seed);
+        let got = kit.give(&mut self.inv);
+        if !got.is_empty() {
+            parts.push(got);
+        }
         let name = self.doors[idx].name.clone();
         if parts.is_empty() {
             self.say(&format!("{name}：柜台里已经空了。"), "Empty shelves.");
@@ -6577,7 +6662,9 @@ impl WorldSim {
             let intr = &self.interiors[i_idx];
             let room_lit = !self.blackout && self.hour < BLACKOUT_HOUR;
             let flame_lit = intr.stove_fuel_s > 0.0;
-            if self.flashlight_on && !intr.curtains_closed {
+            if crate::home::blacked_out(intr) {
+                0.22
+            } else if self.flashlight_on && !intr.curtains_closed {
                 1.35
             } else if !room_lit && !flame_lit && !self.flashlight_on {
                 0.22
@@ -7156,6 +7243,9 @@ impl WorldSim {
                     intr.front_door.barricade_hp = (intr.front_door.barricade_hp - 12.0 * dt).max(0.0);
                     if intr.front_door.barricade_hp <= 0.0 {
                         intr.front_door.open = true;
+                        if std::mem::take(&mut intr.front_door.barred) {
+                            intr.revision = intr.revision.wrapping_add(1);
+                        }
                         broke_open = true;
                     }
                 }
@@ -8868,9 +8958,11 @@ mod tests {
         let locker = sim.interiors[home_idx].locker_at.unwrap();
         let base_food = sim.inv.food;
         sim.player_at = locker;
-        sim.tick(&city, &ground, &forces, &SimInput { interact_just_pressed: true, ..Default::default() }, 0.1);
+        sim.tick(&city, &ground, &forces, &SimInput::default(), 0.1);
+        assert_eq!(sim.at_cupboard(), Some(home_idx), "E here opens the 「家」 panel");
+        sim.tick(&city, &ground, &forces, &SimInput { home: vec![crate::home::HomeCmd::TakeSupplies], ..Default::default() }, 0.1);
         assert!(sim.home_visited, "entering PlayerHome must set home_visited milestone");
-        assert!(sim.inv.food > base_food, "locker stash E press must transfer supplies");
+        assert!(sim.inv.food > base_food, "the panel's 拿上吃的喝的 must transfer supplies");
 
         // Rally militia at resistance cell and order into interior via right-click spot -> Garrison.
         sim.hour = hm(18, 35);
@@ -10790,6 +10882,9 @@ mod tests {
         assert_eq!(sim.active_interior, Some(home));
         sim.inv.coal = 1;
         sim.inv.wood = 0;
+        // At home the cupboard's coal and wood are burnt too: empty it.
+        sim.interiors[home].stash.coal = 0;
+        sim.interiors[home].stash.wood = 0;
         let t = SimInput { fortify_or_stove: true, ..Default::default() };
         let l = crate::living::get();
         let per_h = 3600.0 / TIME_SCALE;
@@ -11156,18 +11251,17 @@ mod tests {
         sim.inv.unlock_primary(PrimaryWeapon::Ak74m);
         sim.inv.ammo = 30;
         sim.inv.has_radio = true;
-        let e = SimInput { interact_just_pressed: true, ..Default::default() };
+        // The 「家」 panel's 藏起来, 带上家当 and 拿出来 (crate::home).
+        let cmd = |c: crate::home::HomeCmd| SimInput { home: vec![c], ..Default::default() };
         sim.tick(&city, &ground, &forces, &SimInput::default(), 0.05);
-        sim.tick(&city, &ground, &forces, &e, 0.05);
+        sim.tick(&city, &ground, &forces, &cmd(crate::home::HomeCmd::Hide), 0.05);
         assert!(sim.carried_contraband().is_empty(), "hidden");
         assert!(sim.interiors[home].hidden.armed() && sim.interiors[home].hidden.radio);
-        // The things worth selling come out of the cupboard first (L4), then
-        // what is hidden behind it.
         assert!(!sim.purse.at_home.is_empty());
-        sim.tick(&city, &ground, &forces, &e, 0.05);
+        sim.tick(&city, &ground, &forces, &cmd(crate::home::HomeCmd::Belongings), 0.05);
         assert!(sim.purse.at_home.is_empty() && !sim.purse.carried.is_empty(), "the valuables");
         assert!(sim.carried_contraband().is_empty(), "still hidden");
-        sim.tick(&city, &ground, &forces, &e, 0.05);
+        sim.tick(&city, &ground, &forces, &cmd(crate::home::HomeCmd::Unhide), 0.05);
         assert!(sim.inv.has_rifle && sim.inv.has_radio && sim.inv.ammo == 30, "and taken out again");
         assert!(sim.interiors[home].hidden.is_empty());
     }

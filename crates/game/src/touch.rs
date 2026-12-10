@@ -1486,6 +1486,7 @@ fn log_buttons(
         Some(MenuScreen::Paused) => "Paused",
         Some(MenuScreen::Controls { .. }) => "Controls",
         Some(MenuScreen::Lobby) => "Lobby",
+        Some(MenuScreen::Home) => "Home",
     };
     let head = format!("NEPAD screen={name} window={:.0}x{:.0}", window.width(), window.height());
     let mut said = 0;

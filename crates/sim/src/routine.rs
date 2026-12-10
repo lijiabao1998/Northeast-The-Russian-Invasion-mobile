@@ -8,6 +8,7 @@
 use crate::city::City;
 use crate::clock;
 use crate::forces::{Forces, TIME_SCALE};
+use crate::home::Good;
 use crate::survival::{TickOutput, WorldSim, SLEEP_MIN_FATIGUE};
 use crate::walk::Ground;
 
@@ -151,7 +152,7 @@ impl WorldSim {
         }
         let room = &self.interiors[i];
         if room.stove_at.is_some() && (want_fire || room.room_temp_c < r.warm_below_c) && room.stove_fuel_s < melt_s {
-            let has_fuel = self.inv.coal > 0 || self.inv.wood > 0 || room.furniture > 0;
+            let has_fuel = self.have(Good::Coal) > 0 || self.have(Good::Wood) > 0 || room.furniture > 0;
             if has_fuel && self.feed_stove(i, out) {
                 return true;
             }
@@ -255,13 +256,13 @@ impl WorldSim {
 
             let i = self.active_interior;
             let room_c = i.map(|i| self.interiors[i].room_temp_c).unwrap_or(-30.0);
-            let fuel_left = self.inv.coal + self.inv.wood + i.map(|i| self.interiors[i].furniture).unwrap_or(0);
+            let fuel_left = self.have(Good::Coal) + self.have(Good::Wood) + i.map(|i| self.interiors[i].furniture).unwrap_or(0);
             let fire = i.is_some_and(|i| self.interiors[i].stove_fuel_s >= self.melt_fuel_s());
-            if self.body.thirst < r.drink_below - 20.0 && self.inv.water == 0 && !fire && fuel_left == 0 {
+            if self.body.thirst < r.drink_below - 20.0 && self.have(Good::Water) == 0 && !fire && fuel_left == 0 {
                 stop = Stop::NoWater;
                 break;
             }
-            if self.body.hunger < r.eat_below - 10.0 && self.inv.food == 0 {
+            if self.body.hunger < r.eat_below - 10.0 && self.have(Good::Food) == 0 {
                 stop = Stop::NoFood;
                 break;
             }
