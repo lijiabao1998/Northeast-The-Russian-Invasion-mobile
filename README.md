@@ -103,7 +103,7 @@ On the phone the town is the desktop's town at the desktop's detail, except that
 | --- | --- |
 | Stick, lower left | Walks, eight ways (W A S D) |
 | 跑 | Runs while held (Shift); running is heard |
-| A tap on the ground | Aims there: a white ring on the ground, or a red one on a Russian soldier if the tap lands within 2.5 m of one, and then the ring follows him. The aim stays until the next tap; setting off with the stick takes away a ring on the ground (not one on a soldier) |
+| A tap on the ground | Aims there: an amber ring on the ground, or a red one on a Russian soldier if the tap lands within 2.5 m of one, and then the ring follows him. The aim stays until the next tap; setting off with the stick takes away a ring on the ground (not one on a soldier) |
 | 开火 | Fires at the aim while held (the left mouse button); with nothing aimed at, the way you face. A tap on the ground never fires |
 | 民兵 | Sends a militiaman to the aim (the right mouse button) |
 | E 动作 | E: doors, searching, talking, picking up |
