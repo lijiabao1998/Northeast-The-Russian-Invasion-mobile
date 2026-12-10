@@ -12,6 +12,7 @@ mod boards;
 mod coop;
 mod fit;
 mod graphics;
+mod home_ui;
 mod map_ui;
 mod menu_ui;
 pub mod perf;
@@ -283,6 +284,9 @@ pub fn run() {
     menu_ui::install(&mut app, interactive || menu_dir.is_some(), interactive || menu_dir.is_some());
     if interactive {
         coop::install(&mut app);
+    }
+    if interactive || interior_dir.is_some() {
+        home_ui::install(&mut app);
     }
     if touch_wanted() {
         touch::install(&mut app);

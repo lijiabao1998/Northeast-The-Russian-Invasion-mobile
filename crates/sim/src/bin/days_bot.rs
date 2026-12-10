@@ -35,6 +35,7 @@
 
 use sim::forces::Forces;
 use sim::geom::P2;
+use sim::home::{Good, HomeCmd};
 use sim::interior::InteriorKind;
 use sim::route::{Routes, Walked};
 use sim::survival::{SimInput, WorldSim, DAWN_HOUR};
@@ -79,7 +80,14 @@ fn main() {
             let stove = sim.interiors[idx].stove_at.unwrap();
             if let Some(locker) = sim.interiors[idx].locker_at {
                 sim.player_at = locker;
-                sim.tick(&city, &ground, &forces, &SimInput { interact_just_pressed: true, ..Default::default() }, 0.1);
+                // At home the cupboard is the 「家」 panel: take what the old
+                // cupboard gave (food, water, bandages, warmers, rounds, scrap, coal).
+                let input = if kind == InteriorKind::PlayerHome {
+                    SimInput { home: vec![HomeCmd::TakeSupplies, HomeCmd::Take(Good::Scrap, u32::MAX), HomeCmd::Take(Good::Coal, u32::MAX)], ..Default::default() }
+                } else {
+                    SimInput { interact_just_pressed: true, ..Default::default() }
+                };
+                sim.tick(&city, &ground, &forces, &input, 0.1);
             }
             let loots: Vec<_> = sim.interiors[idx].loots.iter().map(|l| l.at).collect();
             for at in loots {
@@ -236,7 +244,12 @@ fn main() {
                 if hide && sim.assault_over && !sim.sleeping && !sim.carried_contraband().is_empty() {
                     if let Some(locker) = sim.interiors[idx].locker_at {
                         sim.player_at = locker;
-                        sim.tick(&city, &ground, &forces, &SimInput { interact_just_pressed: true, clock_running: true, ..Default::default() }, 0.1);
+                        let input = if kind == InteriorKind::PlayerHome {
+                            SimInput { home: vec![HomeCmd::Hide], clock_running: true, ..Default::default() }
+                        } else {
+                            SimInput { interact_just_pressed: true, clock_running: true, ..Default::default() }
+                        };
+                        sim.tick(&city, &ground, &forces, &input, 0.1);
                         sim.player_at = stove;
                         continue;
                     }
@@ -467,12 +480,7 @@ fn go_to_market(sim: &mut WorldSim, city: &sim::city::City, ground: &Ground, for
             through_door(sim, city, ground, forces, home, true);
             if let Some(locker) = sim.interiors[home].locker_at {
                 sim.player_at = locker;
-                for _ in 0..3 {
-                    if sim.purse.at_home.is_empty() {
-                        break;
-                    }
-                    press(sim, city, ground, forces);
-                }
+                sim.tick(city, ground, forces, &SimInput { home: vec![HomeCmd::Belongings], clock_running: true, ..Default::default() }, 0.1);
             }
             through_door(sim, city, ground, forces, home, false);
         }

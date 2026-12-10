@@ -298,6 +298,13 @@ pub fn act(coop: &mut Coop, a: CoopAction) {
 // ---------------------------------------------------------------------------
 // A frame of play.
 
+/// A guest's 「家」 panel: the command goes to the host with the input.
+pub fn guest_home(coop: &mut Coop, cmd: sim::home::HomeCmd) {
+    if let Some(g) = coop.guest_mut() {
+        g.send(&SimInput { clock_running: true, home: vec![cmd], ..Default::default() }, None);
+    }
+}
+
 /// A guest's frame in `step_play`: send what is pressed, take the host's world.
 /// What it brought (shots, blasts, this player's footsteps and hits).
 pub fn guest_frame(coop: &mut Coop, sim: &mut WorldSim, input: &SimInput, facing: Option<f32>, clock: &mut Clock) -> Option<TickOutput> {

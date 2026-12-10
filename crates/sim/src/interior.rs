@@ -196,6 +196,14 @@ pub struct RoomDoor {
     pub barricade_hp: f32,
     pub max_barricade_hp: f32,
     pub has_curtain: bool,
+    /// A timber bar has been fitted (crate::home), and whether it is down now.
+    #[serde(default)]
+    pub bar: bool,
+    #[serde(default)]
+    pub barred: bool,
+    /// Mended after it was forced: boards across the leaf.
+    #[serde(default)]
+    pub patched: bool,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -235,6 +243,11 @@ pub struct RoomWindow {
     pub out: P2,
     pub broken: bool,
     pub boarded: bool,
+    /// Plastic sheeting taped over it, and a quilt hung over it (crate::home).
+    #[serde(default)]
+    pub film: bool,
+    #[serde(default)]
+    pub quilt: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -263,6 +276,7 @@ pub struct RoomNpc {
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct HomeStash {
     pub food: u32,
     pub water: u32,
@@ -271,6 +285,15 @@ pub struct HomeStash {
     pub ammo: u32,
     pub scrap: u32,
     pub coal: u32,
+    pub medicine: u32,
+    pub wood: u32,
+    pub boards: u32,
+    pub nails: u32,
+    pub film: u32,
+    pub tape: u32,
+    pub quilts: u32,
+    pub tins: u32,
+    pub tools: u8,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -313,6 +336,15 @@ pub struct Interior {
     pub discovered: bool,
     pub breach_alert: f32,
     pub revision: u32,
+    /// The job under way here (crate::home).
+    #[serde(default)]
+    pub work: Option<crate::home::Work>,
+    /// The hiding place is under the floor, not behind the cupboard.
+    #[serde(default)]
+    pub cache_floor: bool,
+    /// Tins on a string behind the front door.
+    #[serde(default)]
+    pub alarm: bool,
 }
 
 /// Visual meshes built once per enterable building and toggled in Bevy when entered/approached.
@@ -347,6 +379,9 @@ pub struct InteriorLive {
     pub discovered: bool,
     pub breach_alert: f32,
     pub revision: u32,
+    pub work: Option<crate::home::Work>,
+    pub cache_floor: bool,
+    pub alarm: bool,
 }
 
 /// The fields of `Interior` that never change once the map is built. Every other
@@ -393,6 +428,9 @@ impl Interior {
             discovered: self.discovered,
             breach_alert: self.breach_alert,
             revision: self.revision,
+            work: self.work.clone(),
+            cache_floor: self.cache_floor,
+            alarm: self.alarm,
         }
     }
 
@@ -413,6 +451,9 @@ impl Interior {
         self.discovered = l.discovered;
         self.breach_alert = l.breach_alert;
         self.revision = l.revision;
+        self.work = l.work;
+        self.cache_floor = l.cache_floor;
+        self.alarm = l.alarm;
     }
 }
 
@@ -602,6 +643,9 @@ impl Interior {
                         door.open = true;
                         door.barricade_hp = 0.0;
                     }
+                    if door.barricade_hp <= 0.0 {
+                        door.barred = false;
+                    }
                 }
             }
         }
@@ -715,8 +759,9 @@ impl Interior {
                 return false;
             }
         }
-        if !ignore_curtains && self.curtains_closed {
-            for win in &self.windows {
+        if !ignore_curtains {
+            // Curtains close every window; a quilt or boards close their own.
+            for win in self.windows.iter().filter(|w| self.curtains_closed || w.quilt || w.boarded) {
                 let wb = LocalBox {
                     cx: (win.u_a + win.u_b) * 0.5,
                     cy: 0.0,
@@ -1046,21 +1091,78 @@ impl Interior {
         } else {
             Rgb { r: 0.20, g: 0.30, b: 0.36 }
         };
+        // Each window as it is now (a change bumps `revision`, which rebuilds this):
+        // glass while it is whole, boards where it is boarded, and the sheeting and
+        // quilts of crate::home.
+        let film_col = Rgb { r: 0.80, g: 0.84, b: 0.85 };
+        let tape_col = Rgb { r: 0.70, g: 0.64, b: 0.48 };
+        let quilt_red = Rgb { r: 0.64, g: 0.20, b: 0.22 };
+        let quilt_green = Rgb { r: 0.28, g: 0.46, b: 0.32 };
+        let glass_y = floor_h + sill_h * 0.65;
         for win in &self.windows {
             let cx = (win.u_a + win.u_b) * 0.5;
             let span = (win.u_b - win.u_a).abs().max(0.8);
             m.static_solid.boxed(self.to_world(cx, 0.28), floor_h, [span * 0.68, 0.56, 0.14], yaw, rad_col);
-            m.window_glass.boxed(self.to_world(cx, 0.0), floor_h + sill_h * 0.65, [span, 0.85, 0.04], yaw, glass_col);
-            for p in 0..3 {
-                m.window_boards.boxed(
-                    self.to_world(cx, 0.12),
-                    floor_h + 0.52 + p as f32 * 0.32,
-                    [span + 0.15, 0.16, 0.08],
-                    yaw,
-                    board_col,
-                );
+            if !win.broken && !win.boarded {
+                m.window_glass.boxed(self.to_world(cx, 0.0), glass_y, [span, 0.85, 0.04], yaw, glass_col);
+            }
+            if win.boarded {
+                for p in 0..3 {
+                    m.window_boards.boxed(
+                        self.to_world(cx, 0.12),
+                        floor_h + 0.52 + p as f32 * 0.32,
+                        [span + 0.15, 0.16, 0.08],
+                        yaw,
+                        board_col,
+                    );
+                }
+            }
+            if win.film {
+                m.static_solid.boxed(self.to_world(cx, 0.05), glass_y - 0.04, [span + 0.10, 0.93, 0.015], yaw, film_col);
+                for y in [glass_y - 0.05, glass_y + 0.86] {
+                    m.static_solid.boxed(self.to_world(cx, 0.06), y, [span + 0.14, 0.06, 0.02], yaw, tape_col);
+                }
+            }
+            if win.quilt {
+                m.static_solid.boxed(self.to_world(cx, 0.15), glass_y - 0.18, [span + 0.22, 1.18, 0.08], yaw, quilt_red);
+                m.static_solid.boxed(self.to_world(cx, 0.19), glass_y + 0.22, [span + 0.22, 0.24, 0.01], yaw, quilt_green);
             }
             m.curtains.boxed(self.to_world(cx, 0.20), floor_h + 0.18, [span + 0.12, 1.45, 0.07], yaw, curtain_col);
+        }
+
+        // The front door's bar (crate::home): iron brackets either side, and the
+        // plank across them when it is dropped, or leaning by the door when not.
+        let fd = &self.front_door;
+        if fd.bar && !fd.destroyed {
+            let half = fd.width * 0.5 + 0.10;
+            for side in [-1.0, 1.0] {
+                m.static_solid.boxed(self.to_world(fd.u_center + side * half, 0.10), floor_h + 0.95, [0.08, 0.16, 0.14], yaw, iron_dark);
+            }
+            if fd.barred {
+                m.static_solid.boxed(self.to_world(fd.u_center, 0.15), floor_h + 0.98, [fd.width + 0.36, 0.10, 0.07], yaw, board_col);
+            } else {
+                m.static_solid.boxed(self.to_world(fd.u_center + half + 0.30, 0.12), floor_h, [0.10, 1.05, 0.06], yaw, board_col);
+            }
+        }
+        // A mended door: two planks nailed inside the frame, above the leaf.
+        if fd.patched && !fd.destroyed {
+            m.static_solid.boxed(self.to_world(fd.u_center, 0.06), floor_h + 2.02, [fd.width + 0.20, 0.14, 0.05], yaw, board_col);
+        }
+        // Tins on a string behind the front door.
+        if self.alarm {
+            let tin = Rgb { r: 0.74, g: 0.75, b: 0.77 };
+            let string_y = floor_h + 1.55;
+            m.static_solid.boxed(self.to_world(fd.u_center, 0.24), string_y, [fd.width + 0.30, 0.015, 0.015], yaw, Rgb { r: 0.55, g: 0.50, b: 0.42 });
+            for k in 0..4 {
+                let u = fd.u_center + (k as f32 - 1.5) * fd.width * 0.26;
+                m.static_solid.boxed(self.to_world(u, 0.24), string_y - 0.14 - (k % 2) as f32 * 0.05, [0.08, 0.11, 0.08], yaw, tin);
+            }
+        }
+        // The hiding place: a square of floor boards cut and laid back.
+        if self.cache_floor {
+            let at = crate::home::floor_spot(self);
+            m.static_solid.boxed(at, floor_h, [0.72, 0.012, 0.72], yaw, Rgb { r: 0.40, g: 0.29, b: 0.18 });
+            m.static_solid.boxed(at, floor_h + 0.012, [0.74, 0.004, 0.03], yaw, Rgb { r: 0.16, g: 0.12, b: 0.08 });
         }
 
         // Permanent doorframe & threshold doormat (door leaves/curtains render dynamically via ActorPools).
@@ -1819,6 +1921,9 @@ fn assemble_interior(
         barricade_hp: 0.0,
         max_barricade_hp: if front_style == DoorStyle::SteelSecurity { 120.0 } else { 65.0 },
         has_curtain: front_style == DoorStyle::CottonCurtain,
+        bar: false,
+        barred: false,
+        patched: false,
     };
 
     let back_door = c.back_u.map(|bu| RoomDoor {
@@ -1839,6 +1944,9 @@ fn assemble_interior(
         barricade_hp: 0.0,
         max_barricade_hp: 65.0,
         has_curtain: false,
+        bar: false,
+        barred: false,
+        patched: false,
     });
 
     let inner_door_u = if two_room {
@@ -1864,6 +1972,9 @@ fn assemble_interior(
         barricade_hp: 0.0,
         max_barricade_hp: 50.0,
         has_curtain: false,
+        bar: false,
+        barred: false,
+        patched: false,
     });
 
     let num_floors = if matches!(kind, InteriorKind::PlayerHome | InteriorKind::NeighbourHome) {
@@ -1901,6 +2012,8 @@ fn assemble_interior(
                 out: c.u.right(),
                 broken: false,
                 boarded: false,
+                film: false,
+                quilt: false,
             });
         }
     }
@@ -2168,8 +2281,12 @@ fn assemble_interior(
     }
 
     let stash = match kind {
-        InteriorKind::PlayerHome => HomeStash { food: 2, water: 2, bandage: 1, warmer: 2, ammo: 0, scrap: 2, coal: 3 },
-        InteriorKind::BasementShelter => HomeStash { food: 2, water: 3, bandage: 2, warmer: 1, ammo: 0, scrap: 2, coal: 3 },
+        InteriorKind::PlayerHome => {
+            let mut st = HomeStash { food: 2, water: 2, bandage: 1, warmer: 2, ammo: 0, scrap: 2, coal: 3, ..Default::default() };
+            crate::home::stock_home(&mut st);
+            st
+        }
+        InteriorKind::BasementShelter => HomeStash { food: 2, water: 3, bandage: 2, warmer: 1, ammo: 0, scrap: 2, coal: 3, ..Default::default() },
         _ => HomeStash::default(),
     };
 
@@ -2220,5 +2337,8 @@ fn assemble_interior(
         discovered: kind == InteriorKind::PlayerHome,
         breach_alert: 0.0,
         revision: 0,
+        work: None,
+        cache_floor: false,
+        alarm: false,
     }
 }

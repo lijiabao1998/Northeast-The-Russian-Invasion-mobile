@@ -1565,6 +1565,8 @@ pub fn step_play(
         floor_delta,
         clock_running: true,
         toggle_sleep: false,
+        // The 「家」 panel's commands are applied by home_ui (a guest's go to the host).
+        home: Vec::new(),
         // Backspace: wipe the phone. 0: at home, leave it there or take it.
         wipe_phone: !map_open && keys.just_pressed(KeyCode::Backspace),
         toggle_phone: !map_open && keys.just_pressed(KeyCode::Digit0),

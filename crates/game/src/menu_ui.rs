@@ -33,6 +33,8 @@ pub enum MenuScreen {
     Controls { return_to: ReturnScreen },
     /// 联机: rooms on the same Wi-Fi or hotspot (coop.rs).
     Lobby,
+    /// 「家」: the panel at the cupboard in your own flat (home_ui.rs).
+    Home,
 }
 
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -1129,6 +1131,7 @@ fn drive_menus(
             MenuScreen::Lobby => queue.0.push(MenuAction::Coop(crate::coop::CoopAction::Back)),
             MenuScreen::Controls { .. } => queue.0.push(MenuAction::CloseControls),
             MenuScreen::Paused => queue.0.push(MenuAction::ResumeGame),
+            MenuScreen::Home => queue.0.push(MenuAction::ResumeGame),
             MenuScreen::Playing => {
                 if let Some(p) = play.as_deref_mut() {
                     if p.preview_barricade {
