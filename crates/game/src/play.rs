@@ -1239,6 +1239,12 @@ pub fn spawn_fx(
 /// (one life, docs/DESIGN.md rule 1).
 fn autosave(play: Option<Res<PlayState>>, mut last_morning: Local<Option<u32>>, mut buried: Local<bool>) {
     let Some(p) = play else { return };
+    // A guest's world is the host's: never saved here, and a guest who falls
+    // takes none of this device's saves with them.
+    if crate::coop::is_guest() {
+        *last_morning = None;
+        return;
+    }
     if !p.started {
         *last_morning = None;
         return;
@@ -1276,7 +1282,7 @@ pub fn step_play(
     mut clock: ResMut<Clock>,
     mut player: Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
     soot_q: Query<Entity, With<SootMark>>,
-    (menu, mut audio_q, mut audio_state, mut speed_q, mut map, scenario, mut touch): (
+    (menu, mut audio_q, mut audio_state, mut speed_q, mut map, scenario, mut touch, mut coop): (
         Res<MenuScreen>,
         ResMut<AudioQueue>,
         ResMut<AudioState>,
@@ -1284,6 +1290,7 @@ pub fn step_play(
         Option<ResMut<crate::map_ui::TacticalMap>>,
         Option<Res<crate::menu_ui::StartScenario>>,
         Option<ResMut<crate::touch::TouchAim>>,
+        Option<ResMut<crate::coop::Coop>>,
     ),
 ) {
     if *menu != MenuScreen::Playing || !play.started {
@@ -1296,8 +1303,24 @@ pub fn step_play(
     let map_open = map.as_ref().is_some_and(|m| m.open);
 
     // Drain HUD speed bar clicks first so click_cooldown suppresses accidental firing on click.
+    // With others the host sets the clock, and nobody pauses; a guest's torch
+    // goes to the host as a key.
+    let mut guest_torch = false;
     for action in speed_q.actions.drain(..) {
         match action {
+            SpeedAction::Set(_) if crate::coop::is_guest() => {
+                play.click_cooldown = 0.24;
+            }
+            SpeedAction::TogglePause if crate::coop::active() => {
+                play.click_cooldown = 0.24;
+                if let Some(c) = coop.as_deref_mut() {
+                    c.notice("联机时不能暂停。".into());
+                }
+            }
+            SpeedAction::ToggleFlashlight if crate::coop::is_guest() => {
+                guest_torch = true;
+                play.click_cooldown = 0.24;
+            }
             SpeedAction::Set(s) => {
                 clock.speed = s;
                 play.paused = false;
@@ -1315,7 +1338,7 @@ pub fn step_play(
         }
     }
 
-    if play.sim.dead && keys.just_pressed(KeyCode::Enter) {
+    if play.sim.dead && keys.just_pressed(KeyCode::Enter) && !crate::coop::active() {
         let scen = scenario.map(|s| s.0).unwrap_or(0);
         let p_mut = &mut *play;
         crate::menu_ui::apply_scenario(
@@ -1346,7 +1369,7 @@ pub fn step_play(
         let next = (idx + dir).clamp(0, (SPEED_LEVELS.len() - 1) as i32) as usize;
         SPEED_LEVELS[next]
     };
-    if !play.sim.dead && !map_open {
+    if !play.sim.dead && !map_open && !crate::coop::is_guest() {
         if keys.just_pressed(KeyCode::Tab) {
             let idx = SPEED_LEVELS
                 .iter()
@@ -1382,7 +1405,7 @@ pub fn step_play(
             play.sim.interiors[i].num_floors > 1
                 && play.sim.player_at.dist(play.sim.interiors[i].stairwell_world()) <= 2.4
         });
-    if !play.sim.dead && !map_open {
+    if !play.sim.dead && !map_open && !crate::coop::active() {
         if keys.just_pressed(KeyCode::KeyP) || (!near_stairs && keys.just_pressed(KeyCode::Space)) {
             play.paused = !play.paused;
         }
@@ -1536,7 +1559,7 @@ pub fn step_play(
         select_primary: None,
         cycle_at: !map_open && keys.just_pressed(KeyCode::KeyU),
         select_at: None,
-        toggle_flashlight: !map_open && keys.just_pressed(KeyCode::KeyL),
+        toggle_flashlight: guest_torch || (!map_open && keys.just_pressed(KeyCode::KeyL)),
         toggle_curtains: !map_open && keys.just_pressed(KeyCode::KeyK),
         fortify_or_stove: !map_open && keys.just_pressed(KeyCode::KeyT),
         floor_delta,
@@ -1548,7 +1571,10 @@ pub fn step_play(
     };
     // J: tired, lie down; not tired, let the days pass by the routine; again, stop.
     let mut input = input;
-    if !map_open && keys.just_pressed(KeyCode::KeyJ) {
+    if !map_open && keys.just_pressed(KeyCode::KeyJ) && crate::coop::active() {
+        // With others there are no days at a glance: everyone lies down, or nobody sleeps.
+        input.toggle_sleep = true;
+    } else if !map_open && keys.just_pressed(KeyCode::KeyJ) {
         if play.sim.passing {
             play.sim.passing = false;
             play.sim.subtitle_zh = "你停了下来。".into();
@@ -1587,7 +1613,8 @@ pub fn step_play(
         return;
     }
 
-    if play.sim.flashlight_on && wish.len() < 0.05 && !play.sim.sleeping && !play.sim.dead && !map_open {
+    let torch_facing = play.sim.flashlight_on && wish.len() < 0.05 && !play.sim.sleeping && !play.sim.dead && !map_open;
+    if torch_facing {
         play.sim.player_facing = play.flashlight_yaw;
     }
 
@@ -1609,9 +1636,27 @@ pub fn step_play(
     let sub_dt = (sim_dt / steps as f32).min(0.25);
 
     let mut fx = sim::survival::TickOutput::default();
-    {
+    // A guest does not step the world: it sends what is pressed and takes the host's.
+    let guest_fx = match coop.as_deref_mut() {
+        Some(c) if crate::coop::is_guest() => {
+            let facing = if torch_facing { Some(play.flashlight_yaw) } else { None };
+            crate::coop::guest_frame(c, &mut play.sim, &input, facing, &mut clock)
+        }
+        _ => None,
+    };
+    if let Some(g) = guest_fx {
+        fx = g;
+    } else {
         let state = &mut *play;
+        let mut host = coop.as_deref_mut().and_then(|c| c.host_mut());
         for s in 0..steps {
+            if let Some(h) = host.as_deref_mut() {
+                if s == 0 {
+                    h.feed(&mut state.sim);
+                } else {
+                    net::host::Host::calm(&mut state.sim);
+                }
+            }
             let step_input = if s == 0 {
                 input.clone()
             } else {
@@ -1625,6 +1670,9 @@ pub fn step_play(
                 }
             };
             let out = state.sim.tick(&heihe.city, &heihe.ground, &state.forces, &step_input, sub_dt);
+            if let Some(h) = host.as_deref_mut() {
+                h.collect(&out);
+            }
             fx.tracers.extend(out.tracers);
             fx.explosions.extend(out.explosions);
             fx.footstep |= out.footstep;
@@ -1752,7 +1800,7 @@ pub fn step_play(
     spawn_fx(&mut commands, &atlas, &fx.tracers, &fx.explosions);
 }
 
-fn vault_hop_y(vault_t: f32) -> f32 {
+pub(crate) fn vault_hop_y(vault_t: f32) -> f32 {
     if vault_t > 0.0 {
         ((vault_t / 0.45).clamp(0.0, 1.0) * std::f32::consts::PI).sin() * 0.55
     } else {
@@ -2775,11 +2823,13 @@ pub fn sync_fx(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn sync_hud(
     play: Res<PlayState>,
     menu: Res<MenuScreen>,
     clock: Res<Clock>,
     interactive: Res<Interactive>,
+    coop: Option<Res<crate::coop::Coop>>,
     mut q: Query<(&HudRole, &mut Text, &mut TextColor, &mut Visibility)>,
     mut speed_bar_q: Query<&mut Visibility, (With<SpeedBarRoot>, Without<HudRole>)>,
     mut speed_btns: Query<(&SpeedBtn, &mut BackgroundColor)>,
@@ -3079,6 +3129,9 @@ pub fn sync_hud(
                         sim::clock::label(s.hour),
                         s.slept_hours
                     );
+                    *vis = Visibility::Inherited;
+                } else if active && s.dead && crate::coop::is_guest() {
+                    text.0 = crate::coop::fallen_words(s, crate::coop::my_id(coop.as_deref())).unwrap_or_default();
                     *vis = Visibility::Inherited;
                 } else if active && s.dead {
                     let h = s.hours_alive as u32;

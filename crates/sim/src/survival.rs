@@ -636,6 +636,9 @@ pub struct Squad {
     pub hostile: bool,
     pub stuck_t: f32,
     pub last_lead_at: P2,
+    /// Which player this squad is after (co-op): 0 is the host, else a mate's id.
+    #[serde(default)]
+    pub target: u8,
 }
 
 /// How far south of the Heilongjiang bank the Russian crossing has reached (metres).
@@ -1107,6 +1110,131 @@ pub struct Pedestrian {
     pub speed: f32,
 }
 
+/// At most this many other players join a host (co-op).
+pub const MAX_MATES: usize = 3;
+/// Seconds a fallen mate waits before getting up beside the host.
+pub const MATE_RESPAWN_S: f32 = 30.0;
+
+/// One player's share of the world (co-op). The host's lives in the world's own
+/// player fields (`player_at`, `body`, `inv`, ...); each mate's is kept here and
+/// put in those fields while their turn of the step runs (`WorldSim::swap_seat`).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Seat {
+    pub id: u8,
+    pub dead: bool,
+    #[serde(with = "crate::save::static_str")]
+    pub death_zh: crate::save::StaticText,
+    #[serde(with = "crate::save::static_str")]
+    pub death_en: crate::save::StaticText,
+    pub at: P2,
+    pub facing: f32,
+    pub gait: Gait,
+    pub speed: f32,
+    pub phase: f32,
+    pub shoot_cd: f32,
+    pub anim: AnimState,
+    pub in_cover: bool,
+    pub vault_t: f32,
+    pub floor: u8,
+    pub body: Body,
+    pub inv: Inventory,
+    pub notice: f32,
+    pub challenged: bool,
+    pub under_fire_for: f32,
+    pub search_hold: f32,
+    pub active_door: Option<usize>,
+    pub active_interior: Option<usize>,
+    pub cutaway_interior: Option<usize>,
+    pub flashlight_on: bool,
+    pub current_room_temp: Option<f32>,
+    pub active_interior_name: String,
+    pub selected_barricade: BarricadeKind,
+    pub prompt: String,
+    pub subtitle_zh: String,
+    pub subtitle_en: String,
+    pub subtitle_ttl: f32,
+    pub tank_lock_warning: bool,
+    pub noise_m: f32,
+    pub noise_t: f32,
+    pub gunfire_reveal_timer: f32,
+    pub warned_cold: bool,
+    pub warned_hunger: bool,
+    pub warned_thirst: bool,
+    pub warned_river: bool,
+    pub last_track: P2,
+}
+
+impl Default for Seat {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            dead: false,
+            death_zh: "",
+            death_en: "",
+            at: P2::new(0.0, 0.0),
+            facing: 0.0,
+            gait: Gait::Still,
+            speed: 0.0,
+            phase: 0.0,
+            shoot_cd: 0.0,
+            anim: AnimState::Idle,
+            in_cover: false,
+            vault_t: 0.0,
+            floor: 0,
+            body: Body::default(),
+            inv: Inventory::default(),
+            notice: 0.0,
+            challenged: false,
+            under_fire_for: 0.0,
+            search_hold: 0.0,
+            active_door: None,
+            active_interior: None,
+            cutaway_interior: None,
+            flashlight_on: false,
+            current_room_temp: None,
+            active_interior_name: String::new(),
+            selected_barricade: BarricadeKind::Sandbag,
+            prompt: String::new(),
+            subtitle_zh: String::new(),
+            subtitle_en: String::new(),
+            subtitle_ttl: 0.0,
+            tank_lock_warning: false,
+            noise_m: 0.0,
+            noise_t: 0.0,
+            gunfire_reveal_timer: 0.0,
+            warned_cold: false,
+            warned_hunger: false,
+            warned_thirst: false,
+            warned_river: false,
+            last_track: P2::new(0.0, 0.0),
+        }
+    }
+}
+
+/// Another player in the host's world (co-op).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Mate {
+    /// 1 to `MAX_MATES`; the host is 0.
+    pub id: u8,
+    pub name: String,
+    /// Connected and in the world. One who left keeps their place for when they
+    /// come back.
+    pub present: bool,
+    pub seat: Seat,
+    /// Their fall has been seen to (what they carried dropped); they get up after
+    /// `respawn_s`.
+    pub fallen: bool,
+    pub respawn_s: f32,
+    /// They pressed J: ready to sleep. The night passes only when everyone is.
+    pub wants_sleep: bool,
+    /// What they ask for this step (from the network). Not saved.
+    #[serde(skip)]
+    pub input: SimInput,
+    /// Footsteps, doors and hits for them since this was last emptied. Not saved.
+    #[serde(skip)]
+    pub out: TickOutput,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LootDrop {
     pub at: P2,
@@ -1134,20 +1262,20 @@ pub struct RadioCallout {
     pub urgent: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TracerFx {
     pub from: [f32; 3],
     pub to: [f32; 3],
     pub friendly: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ExplosionFx {
     pub at: P2,
     pub radius: f32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct TickOutput {
     pub tracers: Vec<TracerFx>,
     pub explosions: Vec<ExplosionFx>,
@@ -1163,7 +1291,7 @@ pub struct TickOutput {
     pub slab_collapse: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SimInput {
     pub wish_move: P2,
     pub sprinting: bool,
@@ -1355,6 +1483,18 @@ pub struct WorldSim {
     lancet_cd: f32,
     next_militia_idx: usize,
     gunfire_reveal_timer: f32,
+    /// The other players (co-op), each with their share of the world (`Seat`).
+    /// Empty in a game played alone.
+    #[serde(default)]
+    pub mates: Vec<Mate>,
+    /// Whose share of the world is in the player fields above right now: 0 is the
+    /// host's; a mate's while their turn of the step runs, and on a guest's screen.
+    #[serde(default)]
+    pub seat_id: u8,
+    /// Who was hurt this step, by seat id (the host's also comes in
+    /// `TickOutput::player_hit`).
+    #[serde(skip)]
+    pub seat_hit: [bool; 4],
 }
 
 const PED_COATS: [Rgb; 5] = [
@@ -1567,6 +1707,9 @@ impl WorldSim {
             lancet_cd: 75.0,
             next_militia_idx: 0,
             gunfire_reveal_timer: 0.0,
+            mates: Vec::new(),
+            seat_id: 0,
+            seat_hit: [false; 4],
             purse: Default::default(),
             market: Default::default(),
             people: Default::default(),
@@ -1673,9 +1816,25 @@ impl WorldSim {
     /// One step of the world. Asleep, you do nothing and the step watches for what
     /// wakes you; the client runs these steps fast (SLEEP_PLAY_SPEED).
     pub fn tick(&mut self, city: &City, ground: &Ground, forces: &Forces, input: &SimInput, dt: f32) -> TickOutput {
+        // Co-op: a mate's J says they are ready to sleep, or wakes everyone.
+        let mut mate_wakes = false;
+        for m in self.mates.iter_mut().filter(|m| m.present && m.input.toggle_sleep) {
+            if self.sleeping {
+                mate_wakes = true;
+            } else {
+                m.wants_sleep = !m.wants_sleep;
+            }
+        }
+        if mate_wakes {
+            self.wake(WakeReason::ByHand);
+        }
         if input.toggle_sleep && !self.dead {
             if self.sleeping {
                 self.wake(WakeReason::ByHand);
+            } else if let Some(m) = self.mates.iter().find(|m| m.present && !m.seat.dead && !m.wants_sleep) {
+                let zh = format!("{} 还没躺下（也要按 J），大家都躺下才能睡。", m.name);
+                let en = format!("{} has not lain down yet (J); everyone must, to sleep.", m.name);
+                self.say(&zh, &en);
             } else {
                 self.try_sleep();
             }
@@ -1695,6 +1854,8 @@ impl WorldSim {
             }
             if let Some(why) = self.wake_reason(&out, hp_before) {
                 self.wake(why);
+            } else if self.seat_hit[1..].iter().any(|h| *h) {
+                self.wake(WakeReason::Hurt);
             }
         }
         out
@@ -2435,6 +2596,7 @@ impl WorldSim {
             self.next_id += 1;
             let id = self.next_id;
             self.squads.push(Squad {
+                target: 0,
                 id,
                 state: SquadState::Patrol,
                 route_idx: usize::MAX,
@@ -3148,6 +3310,9 @@ impl WorldSim {
     }
 
     fn wake(&mut self, why: WakeReason) {
+        for m in &mut self.mates {
+            m.wants_sleep = false;
+        }
         self.sleeping = false;
         self.body.asleep = false;
         self.woke = Some(why);
@@ -3193,6 +3358,7 @@ impl WorldSim {
 
     fn tick_world(&mut self, city: &City, ground: &Ground, forces: &Forces, input: &SimInput, dt: f32) -> TickOutput {
         let mut out = TickOutput::default();
+        self.seat_hit = [false; 4];
         if self.dead {
             self.player_anim = AnimState::Dead;
             return out;
@@ -3277,6 +3443,74 @@ impl WorldSim {
         }
 
         // 2. Player movement, visited street cells & snow footprints.
+        self.person_move(ground, input, dt, &mut out);
+
+        // 2b. Seamless interior detection, doorway transitions, stairs, gravity collapse, microclimate & indoor tools (L/K/T).
+        self.step_interiors_state(input, dt, &mut out);
+        self.apply_slab_gravity(&mut out);
+        if self.dead {
+            return out;
+        }
+        // 2c. Checkpoints and the office where you register (they may take hours).
+        let street_took_e = self.step_occupied_streets(city, ground, forces, input) || self.step_money_places(city, ground, input);
+        if self.dead {
+            return out;
+        }
+
+        // 3. Body temp, hunger, thirst, blood & quick-use keys.
+        if self.person_body(city, ground, input, dt, &mut out) {
+            return out;
+        }
+
+        // 4. Scavenging shops & progressive supply caches, indoor loot, NPC dialogue & resistance rally.
+        if !street_took_e {
+            self.step_interactions(input, dt, &mut out);
+        }
+
+        // 5. Pedestrians, combat, autonomous militia & active grenades.
+        self.step_pedestrians(city, ground, dt);
+        self.step_combat_actions(city, ground, forces, input, &mut out);
+        // 5b. The other players' turns of steps 2 to 5 (co-op).
+        if !self.mates.is_empty() {
+            self.step_mates(city, ground, forces, dt, &mut out);
+        }
+        self.step_militia(ground, forces, dt, &mut out);
+
+        // 6. Russian infantry squads (spawn after 17:36 crossing), sight, challenge & combat.
+        // Each squad is after one player; the squads after a mate step in that mate's turn.
+        if !self.mates.is_empty() {
+            self.retarget_squads();
+        }
+        let light = self.player_light(city);
+        self.step_squads(city, ground, forces, light, dt, &mut out, 0);
+        if !self.mates.is_empty() {
+            self.step_squads_for_mates(city, ground, forces, dt, &mut out);
+        }
+        self.step_grenades(forces, dt, &mut out);
+        if self.dead {
+            return out;
+        }
+
+        // 7. Recon drone, 82mm mortar strikes, FPV drone & multi-wave Russian tank invasion.
+        self.step_drone_and_mortars(city, forces, light, dt, &mut out);
+        self.step_tanks(city, ground, forces, light, dt, &mut out);
+        if self.dead {
+            return out;
+        }
+
+        // 8. Pick player animation state & flush SMS audio cue.
+        self.person_pose(forces, input);
+        if !self.mates.is_empty() {
+            self.pose_mates(forces);
+        }
+        out.sms_arrived = std::mem::take(&mut self.pending_sms_chime);
+
+        out
+    }
+
+    /// Step 2 for whoever's seat is in the player fields: walking, the street cells
+    /// they have seen.
+    fn person_move(&mut self, ground: &Ground, input: &SimInput, dt: f32, out: &mut TickOutput) {
         let wish_len = input.wish_move.len();
         if wish_len > 0.05 {
             let prev_step = (self.player_phase / std::f32::consts::PI).floor() as i32;
@@ -3318,20 +3552,11 @@ impl WorldSim {
             self.player_gait = Gait::Still;
         }
         self.visited.insert(((self.player_at.x / 20.0).floor() as i32, (self.player_at.y / 20.0).floor() as i32));
+    }
 
-        // 2b. Seamless interior detection, doorway transitions, stairs, gravity collapse, microclimate & indoor tools (L/K/T).
-        self.step_interiors_state(input, dt, &mut out);
-        self.apply_slab_gravity(&mut out);
-        if self.dead {
-            return out;
-        }
-        // 2c. Checkpoints and the office where you register (they may take hours).
-        let street_took_e = self.step_occupied_streets(city, ground, forces, input) || self.step_money_places(city, ground, input);
-        if self.dead {
-            return out;
-        }
-
-        // 3. Body temp, hunger, thirst, blood & quick-use keys.
+    /// Step 3 for whoever's seat is in the player fields: the body, footprints,
+    /// the quick-use keys. True when they died (the step ends for them).
+    fn person_body(&mut self, city: &City, ground: &Ground, input: &SimInput, dt: f32, out: &mut TickOutput) -> bool {
         let indoors = self.active_interior.is_some();
         let sheltered = city.near_heat(self.player_at) || indoors;
         let on_ice = !indoors && ground.on_ice(self.player_at);
@@ -3344,7 +3569,7 @@ impl WorldSim {
                 let p = l.num("river", "fall_through_p_per_s") * (1.0 - ice / safe) * dt;
                 if self.next_rand(0x1CE0) < p {
                     self.kill_player("冰裂开了，你掉进了黑龙江。", "The ice gave way, and the Heilongjiang took you.");
-                    return out;
+                    return true;
                 }
             }
         }
@@ -3356,11 +3581,14 @@ impl WorldSim {
             self.last_player_track = self.player_at;
             self.push_track(self.player_at, dir, true, false);
         }
-        let fade_rate = dt * if self.weather == Weather::Flurries { 2.5 } else { 1.0 };
-        for t in &mut self.tracks {
-            t.age += fade_rate;
+        // The footprints age once a step, in the host's turn.
+        if self.seat_id == 0 {
+            let fade_rate = dt * if self.weather == Weather::Flurries { 2.5 } else { 1.0 };
+            for t in &mut self.tracks {
+                t.age += fade_rate;
+            }
+            self.tracks.retain(|t| t.age < 180.0);
         }
-        self.tracks.retain(|t| t.age < 180.0);
 
         self.body.indoors = indoors;
         self.body.dressed = self.assault_over;
@@ -3370,8 +3598,10 @@ impl WorldSim {
         };
         if let Some((czh, cen)) = self.body.tick(dt, self.hour, self.player_gait, sheltered, on_ice, near_barrel) {
             self.kill_player(czh, cen);
-            out.sms_arrived = std::mem::take(&mut self.pending_sms_chime);
-            return out;
+            if self.seat_id == 0 {
+                out.sms_arrived = std::mem::take(&mut self.pending_sms_chime);
+            }
+            return true;
         }
         if self.body.temp < 34.2 && !self.warned_cold {
             self.warned_cold = true;
@@ -3386,40 +3616,18 @@ impl WorldSim {
             self.say("饿得发慌，身上更冷了。", "Hunger. The cold bites harder on an empty stomach.");
         }
         self.handle_items(input);
+        false
+    }
 
-        // 4. Scavenging shops & progressive supply caches, indoor loot, NPC dialogue & resistance rally.
-        if !street_took_e {
-            self.step_interactions(input, dt, &mut out);
-        }
-
-        // 5. Pedestrians, combat, autonomous militia & active grenades.
-        self.step_pedestrians(city, ground, dt);
-        self.step_combat_actions(city, ground, forces, input, &mut out);
-        self.step_militia(ground, forces, dt, &mut out);
-
-        // 6. Russian infantry squads (spawn after 17:36 crossing), sight, challenge & combat.
-        let light = self.player_light(city);
-        self.step_squads(city, ground, forces, light, dt, &mut out);
-        self.step_grenades(forces, dt, &mut out);
-        if self.dead {
-            return out;
-        }
-
-        // 7. Recon drone, 82mm mortar strikes, FPV drone & multi-wave Russian tank invasion.
-        self.step_drone_and_mortars(city, forces, light, dt, &mut out);
-        self.step_tanks(city, ground, forces, light, dt, &mut out);
-        if self.dead {
-            return out;
-        }
-
-        // 8. Pick player animation state & flush SMS audio cue.
+    /// Step 8 for whoever's seat is in the player fields: crouched in cover, and
+    /// the pose to draw.
+    fn person_pose(&mut self, forces: &Forces, input: &SimInput) {
         self.player_in_cover = !self.dead
             && self.player_gait == Gait::Still
             && self.active_interior.is_none()
             && (self.barricade_cover_mul(forces, self.player_at) < 0.8
                 || self.crater_cover_mul(self.player_at) < 0.8
                 || self.wreck_cover_mul(self.player_at) < 0.8);
-        out.sms_arrived = std::mem::take(&mut self.pending_sms_chime);
         self.player_anim = if self.dead {
             AnimState::Dead
         } else if self.challenged && self.player_gait == Gait::Still && !self.inv.has_rifle {
@@ -3441,9 +3649,321 @@ impl WorldSim {
         } else {
             AnimState::Idle
         };
-
-        out
     }
+
+    /// Puts mate `k`'s seat in the player fields and whatever was there in theirs.
+    /// Done twice it puts everything back.
+    fn toggle_seat(&mut self, k: usize) {
+        let mut seat = std::mem::take(&mut self.mates[k].seat);
+        self.swap_seat(&mut seat);
+        self.mates[k].seat = seat;
+    }
+
+    fn swap_seat(&mut self, s: &mut Seat) {
+        use std::mem::swap;
+        swap(&mut self.seat_id, &mut s.id);
+        swap(&mut self.dead, &mut s.dead);
+        swap(&mut self.death_zh, &mut s.death_zh);
+        swap(&mut self.death_en, &mut s.death_en);
+        swap(&mut self.player_at, &mut s.at);
+        swap(&mut self.player_facing, &mut s.facing);
+        swap(&mut self.player_gait, &mut s.gait);
+        swap(&mut self.player_speed, &mut s.speed);
+        swap(&mut self.player_phase, &mut s.phase);
+        swap(&mut self.player_shoot_cd, &mut s.shoot_cd);
+        swap(&mut self.player_anim, &mut s.anim);
+        swap(&mut self.player_in_cover, &mut s.in_cover);
+        swap(&mut self.player_vault_t, &mut s.vault_t);
+        swap(&mut self.player_floor, &mut s.floor);
+        swap(&mut self.body, &mut s.body);
+        swap(&mut self.inv, &mut s.inv);
+        swap(&mut self.notice, &mut s.notice);
+        swap(&mut self.challenged, &mut s.challenged);
+        swap(&mut self.under_fire_for, &mut s.under_fire_for);
+        swap(&mut self.search_hold, &mut s.search_hold);
+        swap(&mut self.active_door, &mut s.active_door);
+        swap(&mut self.active_interior, &mut s.active_interior);
+        swap(&mut self.cutaway_interior, &mut s.cutaway_interior);
+        swap(&mut self.flashlight_on, &mut s.flashlight_on);
+        swap(&mut self.current_room_temp, &mut s.current_room_temp);
+        swap(&mut self.active_interior_name, &mut s.active_interior_name);
+        swap(&mut self.selected_barricade, &mut s.selected_barricade);
+        swap(&mut self.prompt, &mut s.prompt);
+        swap(&mut self.subtitle_zh, &mut s.subtitle_zh);
+        swap(&mut self.subtitle_en, &mut s.subtitle_en);
+        swap(&mut self.subtitle_ttl, &mut s.subtitle_ttl);
+        swap(&mut self.tank_lock_warning, &mut s.tank_lock_warning);
+        swap(&mut self.noise_m, &mut s.noise_m);
+        swap(&mut self.noise_t, &mut s.noise_t);
+        swap(&mut self.gunfire_reveal_timer, &mut s.gunfire_reveal_timer);
+        swap(&mut self.warned_cold, &mut s.warned_cold);
+        swap(&mut self.warned_hunger, &mut s.warned_hunger);
+        swap(&mut self.warned_thirst, &mut s.warned_thirst);
+        swap(&mut self.warned_river, &mut s.warned_river);
+        swap(&mut self.last_player_track, &mut s.last_track);
+    }
+
+    /// A new mate's seat, or a fallen one's when they get up: beside the host, on
+    /// the host's floor, dressed for the cold, with a rifle, a magazine and a
+    /// little to eat.
+    fn seat_beside_host(&self, id: u8, ground: &Ground) -> Seat {
+        let side = if id % 2 == 0 { 1.2 } else { -1.2 };
+        let want = self.player_at.add(P2::new(-self.player_facing.sin(), self.player_facing.cos()).mul(side));
+        let floor = if self.active_interior.is_some() { self.player_floor } else { 0 };
+        let at = ground.step_with_interiors_on_floor(&self.interiors, self.player_at, want, 0.35, floor, false);
+        let mut s = Seat { id, at, facing: self.player_facing, floor: self.player_floor, ..Seat::default() };
+        s.active_interior = self.active_interior;
+        s.cutaway_interior = self.cutaway_interior;
+        s.last_track = at;
+        s.body.coat_bonus = 0.35;
+        s.inv.has_rifle = true;
+        s.inv.unlock_primary(PrimaryWeapon::Ak74m);
+        s.inv.active_primary = PrimaryWeapon::Ak74m;
+        s.inv.ammo = 30;
+        s.inv.bandage = 1;
+        s.inv.food = 1;
+        s.inv.water = 1;
+        s
+    }
+
+    /// A player joins (co-op): beside the host, or back where they left if a mate
+    /// of that name was here before. Their id (1 to 3), or None when all three
+    /// places are taken.
+    pub fn add_mate(&mut self, name: &str, ground: &Ground) -> Option<u8> {
+        if let Some(m) = self.mates.iter_mut().find(|m| m.name == name) {
+            m.present = true;
+            m.input = SimInput::default();
+            return Some(m.id);
+        }
+        let id = (1..=MAX_MATES as u8).find(|id| !self.mates.iter().any(|m| m.id == *id))?;
+        let seat = self.seat_beside_host(id, ground);
+        self.mates.push(Mate {
+            id,
+            name: name.into(),
+            present: true,
+            seat,
+            fallen: false,
+            respawn_s: 0.0,
+            wants_sleep: false,
+            input: SimInput::default(),
+            out: TickOutput::default(),
+        });
+        Some(id)
+    }
+
+    /// A player left (or their connection dropped): they are taken out of the
+    /// world where they stand, and come back there.
+    pub fn mate_left(&mut self, id: u8) {
+        if let Some(m) = self.mates.iter_mut().find(|m| m.id == id) {
+            m.present = false;
+            m.wants_sleep = false;
+            m.input = SimInput::default();
+        }
+    }
+
+    pub fn mate_mut(&mut self, id: u8) -> Option<&mut Mate> {
+        self.mates.iter_mut().find(|m| m.id == id)
+    }
+
+    /// For a guest's screen: puts mate `id`'s seat in the player fields (and the
+    /// host's where theirs was), so what is drawn and said is theirs. False if
+    /// there is no such mate.
+    pub fn view_as(&mut self, id: u8) -> bool {
+        match self.mates.iter().position(|m| m.id == id) {
+            Some(k) => {
+                self.toggle_seat(k);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What a mate may ask for: the clock, the phone and sleeping are the host's.
+    fn mate_input(&self, k: usize) -> SimInput {
+        let mut i = self.mates[k].input.clone();
+        i.clock_running = false;
+        i.toggle_sleep = false;
+        i.wipe_phone = false;
+        i.toggle_phone = false;
+        i
+    }
+
+    /// What a mate's turn made: the shots and blasts are everyone's; footsteps,
+    /// doors and being hit are theirs.
+    fn settle_mate_out(&mut self, k: usize, mo: TickOutput, out: &mut TickOutput) {
+        out.tracers.extend(mo.tracers);
+        out.explosions.extend(mo.explosions);
+        out.mortar_whistle |= mo.mortar_whistle;
+        out.shout_stoy |= mo.shout_stoy;
+        out.door_breach_thud |= mo.door_breach_thud;
+        out.glass_break |= mo.glass_break;
+        out.tank_cannon |= mo.tank_cannon;
+        out.slab_collapse |= mo.slab_collapse;
+        let mine = &mut self.mates[k].out;
+        mine.footstep |= mo.footstep;
+        mine.door_action |= mo.door_action;
+        mine.player_hit |= mo.player_hit;
+    }
+
+    /// 5b. The mates' turns: each one's seat goes in the player fields and steps
+    /// 2 to 5 run for them as for the host (not the checkpoints and the market,
+    /// which are the host's). A fallen mate drops what they carried and gets up
+    /// beside the host half a minute later.
+    fn step_mates(&mut self, city: &City, ground: &Ground, forces: &Forces, dt: f32, out: &mut TickOutput) {
+        if self.sleeping {
+            return;
+        }
+        for k in 0..self.mates.len() {
+            if !self.mates[k].present {
+                continue;
+            }
+            if self.mates[k].seat.dead {
+                self.mate_fallen(k, ground, dt);
+                continue;
+            }
+            let input = self.mate_input(k);
+            let mut mo = TickOutput::default();
+            self.toggle_seat(k);
+            self.person_move(ground, &input, dt, &mut mo);
+            self.step_interiors_state(&input, dt, &mut mo);
+            self.apply_slab_gravity(&mut mo);
+            if !self.dead && !self.person_body(city, ground, &input, dt, &mut mo) {
+                self.step_interactions(&input, dt, &mut mo);
+                self.step_combat_actions(city, ground, forces, &input, &mut mo);
+            }
+            self.toggle_seat(k);
+            self.settle_mate_out(k, mo, out);
+        }
+    }
+
+    fn mate_fallen(&mut self, k: usize, ground: &Ground, dt: f32) {
+        if !self.mates[k].fallen {
+            self.mates[k].fallen = true;
+            self.mates[k].respawn_s = MATE_RESPAWN_S;
+            let seat = &self.mates[k].seat;
+            let drop = LootDrop {
+                at: seat.at,
+                ammo: seat.inv.ammo,
+                bandage: seat.inv.bandage,
+                food: seat.inv.food,
+                grants_rifle: seat.inv.has_rifle,
+                taken: false,
+            };
+            let name = self.mates[k].name.clone();
+            if drop.ammo + drop.bandage + drop.food > 0 || drop.grants_rifle {
+                self.drops.push(drop);
+            }
+            self.push_radio(&name, "MAN DOWN", &format!("{name} 倒下了，半分钟后在你身边重新出发。"), true);
+            return;
+        }
+        self.mates[k].respawn_s -= dt;
+        if self.mates[k].respawn_s <= 0.0 && !self.dead {
+            let id = self.mates[k].id;
+            self.mates[k].seat = self.seat_beside_host(id, ground);
+            self.mates[k].fallen = false;
+        }
+    }
+
+    /// Each squad goes after the player nearest its lead man; once it is onto
+    /// someone it keeps after them unless they are gone, far, or someone else is
+    /// much nearer while it is only walking its round.
+    fn retarget_squads(&mut self) {
+        let mut who: Vec<(u8, P2)> = vec![(self.seat_id, self.player_at)];
+        who.extend(self.mates.iter().filter(|m| m.present && !m.seat.dead).map(|m| (m.seat.id, m.seat.at)));
+        for g in &mut self.squads {
+            let Some(lead) = g.men.iter().find(|s| s.hp > 0.0).map(|s| s.at) else { continue };
+            let Some((best, best_d)) = who.iter().map(|(id, at)| (*id, lead.dist(*at))).min_by(|a, b| a.1.total_cmp(&b.1)) else {
+                continue;
+            };
+            let cur = who.iter().find(|(id, _)| *id == g.target).map(|(_, at)| lead.dist(*at));
+            let walking = matches!(g.state, SquadState::Patrol);
+            match cur {
+                None => g.target = best,
+                Some(d) if best != g.target && best_d < d * 0.6 && (walking || d > 120.0) => g.target = best,
+                _ => {}
+            }
+        }
+    }
+
+    /// The squads after a mate, in that mate's turn (their sight of the mate,
+    /// their shots at them).
+    fn step_squads_for_mates(&mut self, city: &City, ground: &Ground, forces: &Forces, dt: f32, out: &mut TickOutput) {
+        for k in 0..self.mates.len() {
+            let m = &self.mates[k];
+            if !m.present || m.seat.dead || !self.squads.iter().any(|g| g.target == m.id) {
+                continue;
+            }
+            let id = m.id;
+            let mut mo = TickOutput::default();
+            self.toggle_seat(k);
+            let light = self.player_light(city);
+            self.step_squads(city, ground, forces, light, dt, &mut mo, id);
+            self.toggle_seat(k);
+            self.settle_mate_out(k, mo, out);
+        }
+    }
+
+    fn pose_mates(&mut self, forces: &Forces) {
+        for k in 0..self.mates.len() {
+            if !self.mates[k].present {
+                continue;
+            }
+            let input = self.mate_input(k);
+            self.toggle_seat(k);
+            self.person_pose(forces, &input);
+            self.toggle_seat(k);
+        }
+    }
+
+    /// An explosion's harm to whoever's seat is in the player fields.
+    #[allow(clippy::too_many_arguments)]
+    fn blast_on_player(
+        &mut self,
+        at: P2,
+        radius: f32,
+        raw_dmg: f32,
+        use_mortar_table: bool,
+        forces: &Forces,
+        target_floor: u8,
+        concrete_mul: f32,
+        out: &mut TickOutput,
+    ) {
+        let d = at.dist(self.player_at);
+        let player_floor = if self.active_interior.is_some() { self.player_floor } else { 0 };
+        let shielded_by_slab = self.active_interior.is_some_and(|i| {
+            player_floor != target_floor && self.interiors[i].is_slab_intact(player_floor.max(target_floor), at)
+        });
+        let indoor_mul = self.active_interior.map(|i| self.interiors[i].blocks_mortar(self.player_at));
+        let dmg = if shielded_by_slab {
+            0.0
+        } else if use_mortar_table {
+            let raw = if let Some(im) = indoor_mul {
+                blast_harm(forces, d, false) * im
+            } else {
+                blast_harm(forces, d, self.body.sheltered)
+            };
+            raw * concrete_mul
+        } else if d < radius {
+            let same_room = self.active_interior.is_some_and(|i| self.interiors[i].contains(at));
+            let shelter = match indoor_mul {
+                Some(walls) if !same_room => walls,
+                _ if player_floor == target_floor && self.body.sheltered => 0.45,
+                _ => 1.0,
+            };
+            let falloff = (1.0 - (d / radius.max(0.5)) * 0.5).clamp(0.3, 1.0);
+            raw_dmg * shelter * falloff * concrete_mul
+        } else {
+            0.0
+        };
+        if dmg > 0.0 {
+            out.player_hit = true;
+            let roll = self.next_rand(91);
+            if self.body.hurt(dmg, 0.9, roll) {
+                self.kill_player("一发炮弹落在你身边。", "A shell landed beside you.");
+            }
+        }
+    }
+
 
     fn push_track(&mut self, at: P2, dir: P2, by_player: bool, is_vehicle: bool) {
         // Footprints need snow on the ground.
@@ -3584,6 +4104,9 @@ impl WorldSim {
                 self.say("脚下楼板已被炸穿！重重摔下一层楼！", "Floor slab blasted open! Fell through to lower floor!");
             }
         }
+        if self.seat_id != 0 {
+            return;
+        }
         for m in &mut self.militia {
             if m.hp <= 0.0 || m.floor == 0 {
                 continue;
@@ -3636,10 +4159,17 @@ impl WorldSim {
         let on_ground = self.player_floor == 0;
         let mut active_idx = None;
         let mut cutaway_idx = None;
+        // Co-op: the rooms cool once a step (in the host's turn), and a door is not
+        // swung shut while someone else stands in it.
+        let world_turn = self.seat_id == 0;
+        let others: Vec<P2> = self.mates.iter().filter(|m| m.present && !m.seat.dead).map(|m| m.seat.at).collect();
+        let someone_at = |p: P2, r: f32| others.iter().any(|o| o.dist(p) <= r);
 
         for (i, intr) in self.interiors.iter_mut().enumerate() {
-            intr.breach_alert = (intr.breach_alert - dt).max(0.0);
-            intr.stove_fuel_s = (intr.stove_fuel_s - dt).max(0.0);
+            if world_turn {
+                intr.breach_alert = (intr.breach_alert - dt).max(0.0);
+                intr.stove_fuel_s = (intr.stove_fuel_s - dt).max(0.0);
+            }
 
             if (intr.origin.x - pat.x).abs() <= 24.0 && (intr.origin.y - pat.y).abs() <= 24.0 {
                 let near_front = intr.front_door.at.dist(pat) <= 2.45;
@@ -3654,7 +4184,7 @@ impl WorldSim {
                         if push && !intr.front_door.open {
                             intr.front_door.open = true;
                             out.door_action = true;
-                        } else if d_front > 2.85 && intr.front_door.open {
+                        } else if d_front > 2.85 && intr.front_door.open && !someone_at(intr.front_door.at, 2.85) {
                             intr.front_door.open = false;
                         }
                     }
@@ -3665,7 +4195,7 @@ impl WorldSim {
                             if push && !bd.open {
                                 bd.open = true;
                                 out.door_action = true;
-                            } else if d_back > 2.85 && bd.open {
+                            } else if d_back > 2.85 && bd.open && !someone_at(bd.at, 2.85) {
                                 bd.open = false;
                             }
                         }
@@ -3676,7 +4206,7 @@ impl WorldSim {
                             if wish_moving && d_in <= 1.15 && !idoor.open {
                                 idoor.open = true;
                                 out.door_action = true;
-                            } else if d_in > 2.65 && idoor.open {
+                            } else if d_in > 2.65 && idoor.open && !someone_at(idoor.at, 2.65) {
                                 idoor.open = false;
                             }
                         }
@@ -3693,6 +4223,9 @@ impl WorldSim {
             }
 
             // Thermal inertia simulation for each interior room (cracked slabs & breached walls leak warmth).
+            if !world_turn {
+                continue;
+            }
             let broken_n = intr.windows.iter().filter(|w| w.broken && !w.boarded).count() as f32
                 + intr.floors.iter().filter(|f| f.front_wall_breached).count() as f32 * 1.4
                 + if intr.any_structural_damage() { 0.8 } else { 0.0 };
@@ -4333,7 +4866,7 @@ impl WorldSim {
             let at_locker = self.interiors[i_idx].locker_at.is_some_and(|p| p.dist(pat) <= 2.2);
             let carrying = !self.carried_contraband().is_empty();
             let home = self.interiors[i_idx].kind == InteriorKind::PlayerHome;
-            if at_locker && home && !carrying && !self.purse.at_home.is_empty() && self.assault_over {
+            if at_locker && home && !carrying && !self.purse.at_home.is_empty() && self.assault_over && self.seat_id == 0 {
                 if input.interact_just_pressed {
                     let n = self.take_belongings();
                     self.say(&format!("从柜子里拿出 {n} 件值钱的东西揣在身上，可以拿去市场卖。"), "You take the things worth selling from the cupboard.");
@@ -6011,12 +6544,15 @@ impl WorldSim {
         }
     }
 
-    fn step_squads(&mut self, city: &City, ground: &Ground, forces: &Forces, light: Light, dt: f32, out: &mut TickOutput) {
+    /// The squads after player `pass` (0 the host), with that player's seat in the
+    /// player fields. New squads come in the host's turn.
+    #[allow(clippy::too_many_arguments)]
+    fn step_squads(&mut self, city: &City, ground: &Ground, forces: &Forces, light: Light, dt: f32, out: &mut TickOutput, pass: u8) {
         // The men at the checkpoints hold their posts and are not patrols.
         let posts: Vec<(u32, crate::occupation::Post)> =
             self.occ.posts.iter().filter_map(|p| p.squad.map(|id| (id, p.clone()))).collect();
         let post_of = |id: u32| posts.iter().find(|(pid, _)| *pid == id).map(|(_, p)| p);
-        if self.hour >= CROSSING_HOUR {
+        if pass == 0 && self.hour >= CROSSING_HOUR {
             self.spawn_wait -= dt;
             let patrols = || self.squads.iter().filter(|g| post_of(g.id).is_none());
             let alive_soldiers: usize = patrols().map(|g| g.men.iter().filter(|m| m.hp > 0.0).count()).sum();
@@ -6125,6 +6661,9 @@ impl WorldSim {
         };
 
         for g in &mut self.squads {
+            if g.target != pass {
+                continue;
+            }
             g.ignore_for = (g.ignore_for - dt).max(0.0);
             if !g.men.iter().any(|m| m.hp > 0.0) {
                 continue;
@@ -6642,7 +7181,7 @@ impl WorldSim {
             self.push_track(at, dir, false, false);
         }
 
-        if robbed && self.assault_over {
+        if robbed && self.assault_over && self.seat_id == 0 {
             // Under occupation a stop is a search: what you carry decides it.
             self.inspect_player(Inspect::Patrol, false, false);
         } else if robbed {
@@ -6822,6 +7361,7 @@ impl WorldSim {
         }
         self.next_id += 1;
         self.squads.push(Squad {
+            target: 0,
             id: self.next_id,
             state: SquadState::Patrol,
             route_idx: ri,
@@ -7675,6 +8215,7 @@ impl WorldSim {
         out.explosions.push(ExplosionFx { at, radius });
         // Cover as it was before this blast: its own crater must not shelter anyone from it.
         let player_defilade = self.defilade_blast_mul(self.player_at);
+        let mate_defilade: Vec<f32> = self.mates.iter().map(|m| self.defilade_blast_mul(m.seat.at)).collect();
         let militia_defilade: Vec<f32> = self.militia.iter().map(|m| self.defilade_blast_mul(m.at)).collect();
         self.shatter_windows_near(at, 18.0, out);
         if target_floor == 0 && radius >= 4.5 && !self.interiors.iter().any(|it| it.contains(at)) {
@@ -7706,41 +8247,19 @@ impl WorldSim {
         }
 
         // Player takes splash harm from ANY explosion (including careless close-range friendly 155mm/RPG/grenade).
-        {
-            let d = at.dist(self.player_at);
-            let player_floor = if self.active_interior.is_some() { self.player_floor } else { 0 };
-            let shielded_by_slab = self.active_interior.is_some_and(|i| {
-                player_floor != target_floor && self.interiors[i].is_slab_intact(player_floor.max(target_floor), at)
-            });
-            let indoor_mul = self.active_interior.map(|i| self.interiors[i].blocks_mortar(self.player_at));
-            let concrete_mul = player_defilade;
-            let dmg = if shielded_by_slab {
-                0.0
-            } else if use_mortar_table {
-                let raw = if let Some(im) = indoor_mul {
-                    blast_harm(forces, d, false) * im
-                } else {
-                    blast_harm(forces, d, self.body.sheltered)
-                };
-                raw * concrete_mul
-            } else if d < radius {
-                let same_room = self.active_interior.is_some_and(|i| self.interiors[i].contains(at));
-                let shelter = match indoor_mul {
-                    Some(walls) if !same_room => walls,
-                    _ if player_floor == target_floor && self.body.sheltered => 0.45,
-                    _ => 1.0,
-                };
-                let falloff = (1.0 - (d / radius.max(0.5)) * 0.5).clamp(0.3, 1.0);
-                raw_dmg * shelter * falloff * concrete_mul
-            } else {
-                0.0
-            };
-            if dmg > 0.0 {
-                out.player_hit = true;
-                let roll = self.next_rand(91);
-                if self.body.hurt(dmg, 0.9, roll) {
-                    self.kill_player("一发炮弹落在你身边。", "A shell landed beside you.");
-                }
+        self.blast_on_player(at, radius, raw_dmg, use_mortar_table, forces, target_floor, player_defilade, out);
+        // And so does every other player (co-op).
+        for k in 0..self.mates.len() {
+            if !self.mates[k].present || self.mates[k].seat.dead {
+                continue;
+            }
+            let mut hit = TickOutput::default();
+            self.toggle_seat(k);
+            self.blast_on_player(at, radius, raw_dmg, use_mortar_table, forces, target_floor, mate_defilade[k], &mut hit);
+            let id = self.seat_id as usize;
+            self.toggle_seat(k);
+            if hit.player_hit {
+                self.seat_hit[id.min(3)] = true;
             }
         }
         for gi in 0..self.squads.len() {
@@ -7948,6 +8467,7 @@ mod tests {
         sim.inv.water = 1;
         let spot = sim.player_at;
         sim.squads.push(Squad {
+            target: 0,
             id: 1,
             state: SquadState::Challenge,
             route_idx: 0,
@@ -7979,6 +8499,7 @@ mod tests {
         sim2.alert_stage = 2;
         let p0 = sim2.player_at;
         sim2.squads.push(Squad {
+            target: 0,
             id: 2,
             state: SquadState::Challenge,
             route_idx: 0,
@@ -8069,6 +8590,7 @@ mod tests {
         // Put a patrol right in front of the trail facing it (player moved away beyond sight reach).
         sim.player_at = newest.add(P2::new(-220.0, 0.0));
         sim.squads.push(Squad {
+            target: 0,
             id: 99,
             state: SquadState::Patrol,
             route_idx: 0,
@@ -8223,6 +8745,7 @@ mod tests {
         sim.hour = hm(18, 20);
         sim.alert_stage = 2;
         sim.squads.push(Squad {
+            target: 0,
             id: 77,
             state: SquadState::Engage,
             route_idx: 0,
@@ -8566,6 +9089,7 @@ mod tests {
 
         sim.squads.clear();
         sim.squads.push(Squad {
+            target: 0,
             id: 91,
             state: SquadState::Patrol,
             route_idx: 0,
@@ -8710,6 +9234,7 @@ mod tests {
         sim.interiors[home].front_door.open = false;
         sim.interiors[home].front_door.barricade_hp = 1.0e6;
         sim.squads.push(Squad {
+            target: 0,
             id: 72,
             state: SquadState::Detain,
             route_idx: 0,
@@ -8803,6 +9328,7 @@ mod tests {
         sim.inv.has_rifle = false;
         sim.inv.food = 6;
         sim.squads.push(Squad {
+            target: 0,
             id: 73,
             state: SquadState::Check,
             route_idx: 0,
@@ -8873,6 +9399,7 @@ mod tests {
         sim.player_at = pa;
         sim.inv.has_rifle = false;
         sim.squads.push(Squad {
+            target: 0,
             id: 71,
             state: SquadState::Challenge,
             route_idx: 0,
@@ -8943,6 +9470,7 @@ mod tests {
         sim.inv.active_primary = PrimaryWeapon::Ak74m;
         sim.inv.ammo = 60;
         sim.squads.push(Squad {
+            target: 0,
             id: 88,
             state: SquadState::Patrol,
             route_idx: 0,
@@ -9364,6 +9892,7 @@ mod tests {
 
         // Clearing a squad broadcasts SECTOR CLEARED.
         sim.squads.push(Squad {
+            target: 0,
             id: 900,
             state: SquadState::Patrol,
             route_idx: 0,
@@ -9572,6 +10101,7 @@ mod tests {
             rescue_progress: 0.0,
         });
         sim.squads.push(Squad {
+            target: 0,
             id: 500,
             state: SquadState::Engage,
             route_idx: 0,
@@ -9823,6 +10353,7 @@ mod tests {
         assert!(sim.sleeping);
         sim.spawn_wait = 1.0e6;
         let mut sq = Squad {
+            target: 0,
             id: 1,
             state: SquadState::Patrol,
             route_idx: 0,
@@ -9933,6 +10464,7 @@ mod tests {
 
     fn test_squad(at: P2) -> Squad {
         Squad {
+            target: 0,
             id: 77,
             state: SquadState::Patrol,
             route_idx: 0,
@@ -11196,6 +11728,7 @@ mod tests {
             .expect("12m open road stretch");
         let dir = pa.sub(pb).norm();
         let make_patrol = |id: u32| Squad {
+            target: 0,
             id,
             state: SquadState::Patrol,
             route_idx: 0,

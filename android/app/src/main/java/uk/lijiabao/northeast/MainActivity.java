@@ -1,5 +1,7 @@
 package uk.lijiabao.northeast;
 
+import android.content.Context;
+import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -16,6 +18,36 @@ import com.google.androidgamesdk.GameActivity;
 public class MainActivity extends GameActivity {
     static {
         System.loadLibrary("northeast_android");
+    }
+
+    /** Lets the rooms' broadcasts through the Wi-Fi chip while the game is in front (联机). */
+    private WifiManager.MulticastLock beacons;
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        try {
+            if (beacons == null) {
+                WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wifi != null) {
+                    beacons = wifi.createMulticastLock("northeast-coop");
+                    beacons.setReferenceCounted(false);
+                }
+            }
+            if (beacons != null) {
+                beacons.acquire();
+            }
+        } catch (RuntimeException e) {
+            android.util.Log.w("northeast", "NECOOP no multicast lock: " + e);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        if (beacons != null && beacons.isHeld()) {
+            beacons.release();
+        }
+        super.onPause();
     }
 
     @Override

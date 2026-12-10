@@ -5,6 +5,14 @@
     <!-- Bevy draws with wgpu on Vulkan. -->
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400003" android:required="true" />
 
+    <!-- 联机 on the same Wi-Fi or a phone's hotspot (crates/net): TCP to the host,
+         and the hosts' UDP beacons, which a Wi-Fi chip drops unless the app holds a
+         multicast lock (MainActivity). All granted at install; nothing is asked. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
     <application
         android:appCategory="game"
         android:icon="@mipmap/ic_launcher"
