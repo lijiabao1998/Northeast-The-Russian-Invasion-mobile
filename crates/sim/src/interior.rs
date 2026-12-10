@@ -327,6 +327,95 @@ pub struct InteriorMesh {
     pub exterior_portal: Soup,
 }
 
+/// What changes in a room while the game runs (co-op sends only this; a guest
+/// builds the walls, which never change, from the map itself).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct InteriorLive {
+    pub front_door: RoomDoor,
+    pub back_door: Option<RoomDoor>,
+    pub inner_door: Option<RoomDoor>,
+    pub windows: Vec<RoomWindow>,
+    pub stove_fuel_s: f32,
+    pub stash: HomeStash,
+    pub loots: Vec<RoomLoot>,
+    pub floors: Vec<FloorState>,
+    pub npcs: Vec<RoomNpc>,
+    pub room_temp_c: f32,
+    pub furniture: u32,
+    pub hidden: crate::occupation::Contraband,
+    pub curtains_closed: bool,
+    pub discovered: bool,
+    pub breach_alert: f32,
+    pub revision: u32,
+}
+
+/// The fields of `Interior` that never change once the map is built. Every other
+/// field is in `InteriorLive` (a test holds the two lists to the struct).
+pub const INTERIOR_FIXED: &[&str] = &[
+    "id",
+    "building_id",
+    "name",
+    "kind",
+    "origin",
+    "u",
+    "v",
+    "half_w",
+    "depth",
+    "split_v",
+    "wall_h",
+    "num_floors",
+    "stairwell_u",
+    "stairwell_v",
+    "walk_walls",
+    "sight_walls",
+    "colliders",
+    "firing_spots",
+    "stove_at",
+    "locker_at",
+];
+
+impl Interior {
+    pub fn live(&self) -> InteriorLive {
+        InteriorLive {
+            front_door: self.front_door.clone(),
+            back_door: self.back_door.clone(),
+            inner_door: self.inner_door.clone(),
+            windows: self.windows.clone(),
+            stove_fuel_s: self.stove_fuel_s,
+            stash: self.stash.clone(),
+            loots: self.loots.clone(),
+            floors: self.floors.clone(),
+            npcs: self.npcs.clone(),
+            room_temp_c: self.room_temp_c,
+            furniture: self.furniture,
+            hidden: self.hidden.clone(),
+            curtains_closed: self.curtains_closed,
+            discovered: self.discovered,
+            breach_alert: self.breach_alert,
+            revision: self.revision,
+        }
+    }
+
+    pub fn set_live(&mut self, l: InteriorLive) {
+        self.front_door = l.front_door;
+        self.back_door = l.back_door;
+        self.inner_door = l.inner_door;
+        self.windows = l.windows;
+        self.stove_fuel_s = l.stove_fuel_s;
+        self.stash = l.stash;
+        self.loots = l.loots;
+        self.floors = l.floors;
+        self.npcs = l.npcs;
+        self.room_temp_c = l.room_temp_c;
+        self.furniture = l.furniture;
+        self.hidden = l.hidden;
+        self.curtains_closed = l.curtains_closed;
+        self.discovered = l.discovered;
+        self.breach_alert = l.breach_alert;
+        self.revision = l.revision;
+    }
+}
+
 impl Interior {
     pub fn to_local(&self, p: P2) -> (f32, f32) {
         let d = p.sub(self.origin);

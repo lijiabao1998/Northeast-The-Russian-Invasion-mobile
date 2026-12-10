@@ -426,6 +426,7 @@ fn configure_combat_scene(
             let s2 = step(c.add(P2::new(-12.5, 15.0)));
             let s3 = step(c.add(P2::new(-6.8, 16.0)));
             sim.squads.push(Squad {
+                target: 0,
                 id: 1,
                 state: SquadState::Engage,
                 route_idx: 0,
@@ -618,6 +619,7 @@ fn configure_combat_scene(
             let s1 = step(c.add(P2::new(-32.0, 52.0)));
             let s2 = step(c.add(P2::new(25.0, 65.0)));
             sim.squads.push(Squad {
+                target: 0,
                 id: 2,
                 state: SquadState::Patrol,
                 route_idx: 0,
@@ -1027,6 +1029,7 @@ fn configure_interior_scene(
                 t.lock_timer = 1.1;
             }
             sim.squads.push(Squad {
+                target: 0,
                 id: 5,
                 state: SquadState::Engage,
                 route_idx: 0,
