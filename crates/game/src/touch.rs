@@ -922,8 +922,9 @@ fn move_knob(pad: Res<TouchPad>, mut knob: Single<&mut UiTransform, With<StickKn
     knob.translation = Val2::px(pad.stick.x, pad.stick.y);
 }
 
-/// A ring on the ground where the aim is: amber on a spot, red on a soldier. Not
-/// white: the militia stand on white rings of their own.
+/// A ring on the ground where the aim is: cyan on a spot, red on a soldier. Not
+/// white, which the militia stand on, nor amber, which vanished under the
+/// streetlights on the emulator.
 #[allow(clippy::too_many_arguments)]
 fn draw_aim(
     mut commands: Commands,
@@ -938,13 +939,13 @@ fn draw_aim(
     let (spot, soldier) = colours
         .get_or_insert_with(|| {
             let mat = |c: Color| StandardMaterial { base_color: c, unlit: true, alpha_mode: AlphaMode::Blend, ..default() };
-            (materials.add(mat(Color::srgba(1.0, 0.74, 0.20, 0.9))), materials.add(mat(Color::srgba(1.0, 0.22, 0.16, 0.9))))
+            (materials.add(mat(Color::srgba(0.30, 0.92, 1.0, 0.95))), materials.add(mat(Color::srgba(1.0, 0.22, 0.16, 0.95))))
         })
         .clone();
     let Ok((mut tf, mut vis, mut mat)) = ring.single_mut() else {
         commands.spawn((
             AimRing,
-            Mesh3d(meshes.add(Torus::new(0.72, 0.92))),
+            Mesh3d(meshes.add(Torus::new(0.68, 0.95))),
             MeshMaterial3d(spot),
             Transform::default(),
             Visibility::Hidden,
