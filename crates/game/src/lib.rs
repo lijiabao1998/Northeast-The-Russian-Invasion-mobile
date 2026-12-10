@@ -428,7 +428,12 @@ pub fn setup(
         ClockText,
     ));
     commands.spawn((
-        Text::new("地图数据 © OpenStreetMap 贡献者（ODbL）· 建筑轮廓 CMAB（CC BY 4.0）   WASD 走 · Shift 跑 · 滚轮 缩放 · Tab / +- / [] 调速(1x-16x)"),
+        // On a phone the keys are on the buttons; the credits stay.
+        Text::new(if touch_wanted() {
+            "地图数据 © OpenStreetMap 贡献者（ODbL）· 建筑轮廓 CMAB（CC BY 4.0）"
+        } else {
+            "地图数据 © OpenStreetMap 贡献者（ODbL）· 建筑轮廓 CMAB（CC BY 4.0）   WASD 走 · Shift 跑 · 滚轮 缩放 · Tab / +- / [] 调速(1x-16x)"
+        }),
         TextFont { font: font.into(), font_size: bevy::text::FontSize::Px(13.0), ..default() },
         TextColor(Color::srgba(1.0, 1.0, 1.0, 0.8)),
         TextShadow::default(),

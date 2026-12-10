@@ -1112,7 +1112,7 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
         // With the touch buttons in the lower right, text messages sit above them.
         Node {
             position_type: PositionType::Absolute,
-            bottom: Val::Px(if crate::touch_wanted() { 206.0 } else { 96.0 }),
+            bottom: Val::Px(if crate::touch_wanted() { crate::touch::ABOVE_PAD } else { 96.0 }),
             right: Val::Px(24.0),
             padding: UiRect::all(Val::Px(12.0)),
             max_width: Val::Px(340.0),
@@ -1134,8 +1134,12 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
 }
 
 fn mouse_ground(cam: &Camera, cam_tf: &GlobalTransform, window: &Window) -> Option<P2> {
-    let cursor = window.cursor_position()?;
-    let ray = cam.viewport_to_world(cam_tf, cursor).ok()?;
+    ground_at(cam, cam_tf, window.cursor_position()?)
+}
+
+/// The point on the ground under a point on the screen (logical pixels).
+pub fn ground_at(cam: &Camera, cam_tf: &GlobalTransform, screen: Vec2) -> Option<P2> {
+    let ray = cam.viewport_to_world(cam_tf, screen).ok()?;
     if ray.direction.y.abs() < 1.0e-4 {
         return None;
     }
@@ -1233,13 +1237,14 @@ pub fn step_play(
     mut clock: ResMut<Clock>,
     mut player: Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
     soot_q: Query<Entity, With<SootMark>>,
-    (menu, mut audio_q, mut audio_state, mut speed_q, mut map, scenario): (
+    (menu, mut audio_q, mut audio_state, mut speed_q, mut map, scenario, mut touch): (
         Res<MenuScreen>,
         ResMut<AudioQueue>,
         ResMut<AudioState>,
         ResMut<SpeedActionQueue>,
         Option<ResMut<crate::map_ui::TacticalMap>>,
         Option<Res<crate::menu_ui::StartScenario>>,
+        Option<ResMut<crate::touch::TouchAim>>,
     ),
 ) {
     if *menu != MenuScreen::Playing || !play.started {
@@ -1354,13 +1359,29 @@ pub fn step_play(
         if keys.pressed(KeyCode::KeyA) || keys.pressed(KeyCode::ArrowLeft) { wish = wish.sub(right); }
     }
 
-    let aim = mouse_ground(eye_q.1, eye_q.2, &window);
+    // With touch controls the aim is where a finger last put it (touch.rs);
+    // otherwise it is under the mouse.
+    let aim = match touch.as_deref() {
+        Some(t) => t.world,
+        None => mouse_ground(eye_q.1, eye_q.2, &window),
+    };
+    let touch_fire = touch.as_deref().is_some_and(|t| t.fire);
+    let touch_militia = touch.as_deref_mut().is_some_and(|t| std::mem::take(&mut t.militia));
+    if touch_militia && aim.is_none() && !map_open {
+        play.sim.subtitle_zh = "先点一下地面，定下民兵要去的地方。".into();
+        play.sim.subtitle_en = "Tap the ground first, where the militia should go.".into();
+    }
+    let touch_militia_to = if touch_militia && !map_open { aim } else { None };
     play.cursor_world = aim;
     if let Some(c) = aim {
         let d = c.sub(play.sim.player_at);
         if d.len() > 0.35 {
             play.flashlight_yaw = d.y.atan2(d.x);
         }
+    } else if touch.is_some() {
+        // Nothing aimed at on a phone: the torch goes the way you face, and
+        // standing still does not swing you back to where it last pointed.
+        play.flashlight_yaw = play.sim.player_facing;
     }
 
     let selected = if map_open {
@@ -1414,7 +1435,10 @@ pub fn step_play(
         if let Some(sel) = selected {
             play.sim.selected_barricade = sel;
         }
-        if let Some(dest) = map_militia_cmd.or_else(|| if allow_mouse && mouse.just_pressed(MouseButton::Right) { aim } else { None }) {
+        if let Some(dest) = map_militia_cmd
+            .or(touch_militia_to)
+            .or_else(|| if allow_mouse && mouse.just_pressed(MouseButton::Right) { aim } else { None })
+        {
             play.sim.issue_militia_order(dest);
         }
         return;
@@ -1449,8 +1473,20 @@ pub fn step_play(
         build_barricade: build,
         build_at: if build { aim } else { None },
         toggle_militia_order: !map_open && keys.just_pressed(KeyCode::KeyG),
-        command_militia_to: map_militia_cmd.or_else(|| if allow_mouse && mouse.just_pressed(MouseButton::Right) { aim } else { None }),
-        fire_at: if allow_mouse && mouse.pressed(MouseButton::Left) { aim } else { None },
+        command_militia_to: map_militia_cmd
+            .or(touch_militia_to)
+            .or_else(|| if allow_mouse && mouse.just_pressed(MouseButton::Right) { aim } else { None }),
+        // 开火 with nothing aimed at shoots the way you face.
+        fire_at: if touch_fire && !map_open {
+            aim.or_else(|| {
+                let f = play.sim.player_facing;
+                Some(play.sim.player_at.add(P2::new(f.cos(), f.sin()).mul(12.0)))
+            })
+        } else if allow_mouse && mouse.pressed(MouseButton::Left) {
+            aim
+        } else {
+            None
+        },
         fire_rpg_at: if !map_open && keys.just_pressed(KeyCode::KeyF) { aim } else { None },
         throw_molotov_at: if !map_open && keys.just_pressed(KeyCode::KeyV) { aim } else { None },
         throw_grenade_at: if !map_open && keys.just_pressed(KeyCode::KeyY) { aim } else { None },
@@ -2956,9 +2992,16 @@ pub fn sync_hud(
                 };
                 let ill = if s.body.illness >= 5.0 { format!("   病 {:.0}", s.body.illness) } else { String::new() };
                 let cash = if s.purse.dealt { format!("   现金 ¥{:.0}", s.purse.cash) } else { String::new() };
+                let (b, m, f, w, h, v) = (s.inv.bandage, s.inv.medicine, s.inv.food, s.inv.water, s.inv.warmer, s.inv.molotov);
+                // On a phone the keys are on the buttons; only the counts are left.
+                let carried = if crate::touch_wanted() {
+                    format!("绷带{b}/药{m}   吃的{f}   水{w}   暖贴{h}   火瓶{v}")
+                } else {
+                    format!("Q绷带{b}/药{m} Z吃{f} X水{w} C暖{h} V火瓶{v}   N换枪 U换炮 F发射 Y雷 O烟 I放FPV R电台   1-8/B工事 T顶门/炉 K窗帘 L手电   J睡觉/过日子 退格删手机 0手机放家   P/空格暂停   Space/Ctrl上下楼   M地图 Esc菜单")
+                };
                 text.0 = format!(
-                    "伤势 {:.0}{bleed}   饱 {:.0}   水 {:.0}   困 {:.0}{ill}{cash}{coat}{gun}{at_tag}{gre_tag}{smk_tag}{fpv_tag}{rad}\nQ绷带{}/药{} Z吃{} X水{} C暖{} V火瓶{}   N换枪 U换炮 F发射 Y雷 O烟 I放FPV R电台   1-8/B工事 T顶门/炉 K窗帘 L手电   J睡觉/过日子 退格删手机 0手机放家   P/空格暂停   Space/Ctrl上下楼   M地图 Esc菜单",
-                    s.body.hp, s.body.hunger, s.body.thirst, s.body.fatigue, s.inv.bandage, s.inv.medicine, s.inv.food, s.inv.water, s.inv.warmer, s.inv.molotov
+                    "伤势 {:.0}{bleed}   饱 {:.0}   水 {:.0}   困 {:.0}{ill}{cash}{coat}{gun}{at_tag}{gre_tag}{smk_tag}{fpv_tag}{rad}\n{carried}",
+                    s.body.hp, s.body.hunger, s.body.thirst, s.body.fatigue
                 );
             }
             HudRole::Sms => {
@@ -3017,6 +3060,19 @@ pub fn sync_hud(
                 } else {
                     *vis = Visibility::Hidden;
                 }
+            }
+        }
+    }
+    // On a phone, words naming keys it has no button for name the buttons.
+    if crate::touch_wanted() {
+        for (_, mut text, _, _) in &mut q {
+            if let Some(said) = crate::touch::phone_words(&text.0) {
+                text.0 = said;
+            }
+        }
+        for mut pt in &mut pause_txt {
+            if let Some(said) = crate::touch::phone_words(&pt.0) {
+                pt.0 = said;
             }
         }
     }
