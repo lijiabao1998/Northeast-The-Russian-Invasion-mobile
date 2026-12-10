@@ -6,7 +6,9 @@
 //! goes to the log (logcat on Android), starting `NEPERF`, which the emulator
 //! check in CI looks for:
 //!
-//! `NEPERF median_ms=… p95_ms=… fps=… frames=… rss_mb=… started=… paused=… player=x,y`
+//! `NEPERF median_ms=… p95_ms=… fps=… frames=… rss_mb=… started=… paused=… player=x,y ammo=…`
+//!
+//! (`ammo` is the rounds left, so the check can tell that 开火 fired.)
 //!
 //! `rss_mb` is the memory the game holds (resident set, from /proc/self/status on
 //! Android and Linux; 0 where there is no /proc).
@@ -97,12 +99,12 @@ fn measure(
     text.0 = format!("每帧 {median:.1} ms · {fps:.0} fps · 慢帧 {p95:.0} ms");
     if log.since_logged >= 5.0 {
         log.since_logged = 0.0;
-        let (started, paused, x, y) = match play.as_deref() {
-            Some(p) => (p.started, p.paused, p.sim.player_at.x, p.sim.player_at.y),
-            None => (false, false, 0.0, 0.0),
+        let (started, paused, x, y, ammo) = match play.as_deref() {
+            Some(p) => (p.started, p.paused, p.sim.player_at.x, p.sim.player_at.y, p.sim.inv.ammo),
+            None => (false, false, 0.0, 0.0, 0),
         };
         info!(
-            "NEPERF median_ms={median:.1} p95_ms={p95:.1} fps={fps:.1} frames={} rss_mb={:.0} started={started} paused={paused} player={x:.1},{y:.1}",
+            "NEPERF median_ms={median:.1} p95_ms={p95:.1} fps={fps:.1} frames={} rss_mb={:.0} started={started} paused={paused} player={x:.1},{y:.1} ammo={ammo}",
             log.frames,
             rss_mb()
         );

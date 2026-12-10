@@ -103,23 +103,28 @@ On the phone the town is the desktop's town at the desktop's detail, except that
 | --- | --- |
 | Stick, lower left | Walks, eight ways (W A S D) |
 | 跑 | Runs while held (Shift); running is heard |
+| A tap on the ground | Aims there: a white ring on the ground, or a red one on a Russian soldier if the tap lands within 2.5 m of one, and then the ring follows him. The aim stays until the next tap; setting off with the stick takes away a ring on the ground (not one on a soldier) |
+| 开火 | Fires at the aim while held (the left mouse button); with nothing aimed at, the way you face. A tap on the ground never fires |
+| 民兵 | Sends a militiaman to the aim (the right mouse button) |
 | E 动作 | E: doors, searching, talking, picking up |
-| 吃, 喝, 绷带, 暖贴 | Z, X, Q, C |
-| 手电, 顶门 添火 | L, T |
-| 上楼, 下楼 | Page Up, Page Down |
-| 睡觉 | J: sleep, or pass days |
+| Q 绷带, Z 吃, X 喝, C 暖贴 | Q, Z, X, C |
+| L 手电, T 顶门 添火 | L, T |
+| 上楼, 下楼 | Page Up, Page Down; shown only in a building with more than one floor |
+| J 睡觉 | J: sleep, or pass days |
+| 更多 | Opens a drawer: N 换枪, U 换炮, F 发射, Y 手雷, V 火瓶, O 烟, I 放FPV, R 电台 (these go to the aim), 工事种类 (1 to 8 in turn) and B 修工事 (at the aim), K 窗帘, G 民兵令, H 召集, 删手机 (Backspace), 0 手机 |
 | 菜单, 地图, 快进 | Esc, M, Tab |
 | 放大, 缩小 | Zoom, like the mouse wheel |
+| Back (button or edge swipe) | Esc: opens and closes the pause menu |
 
-The menus and the pause and speed buttons at the top left take a tap. Not on the phone yet: shooting and ordering the militia (the left and right mouse buttons, at a point on the ground), and clicks on the tactical map. The phone's Back gesture is Android's, not Esc. Bevy runs once per process, so if Android rebuilds the game's activity (a theme change, such as a new wallpaper's colours), the app ends its process rather than hang, and the game starts again from the start menu (the morning autosave is under 继续). The launcher opens a blank landscape screen first (`StartActivity`), so the game is never made in the middle of the turn from an upright home screen.
+Each button shows its key, so the game's own words ("按 E", "按 T") point at it; the line of keys under the body's numbers is left out on the phone. The menus and the pause and speed buttons at the top left take a tap; on the tactical map a tap sends a militiaman there. When the app goes to the background (home, another app, the screen going off), the game saves to the "auto" slot and opens the pause menu, so a game Android ends in the background is under 继续, and one it keeps comes back paused. Bevy runs once per process, so if Android rebuilds the game's activity (a theme change, such as a new wallpaper's colours), the app ends its process rather than hang, and the game starts again from the start menu (继续 has the last save). The launcher opens a blank landscape screen first (`StartActivity`), so the game is never made in the middle of the turn from an upright home screen.
 
 Frame times: the middle of the top of the screen shows the median frame time of the last two seconds, the frames a second it comes to, and the slowest frame in twenty. Every five seconds a line goes to the log, which a computer can read over USB with `adb logcat | grep NEPERF`:
 
 ```
-NEPERF median_ms=… p95_ms=… fps=… frames=… rss_mb=… started=… paused=… player=x,y
+NEPERF median_ms=… p95_ms=… fps=… frames=… rss_mb=… started=… paused=… player=x,y ammo=…
 ```
 
-`NEPAD` lines give where each screen's buttons are, and `NESCALE` the scale. To try the phone's layout on a desktop, with the mouse as one finger:
+`NEPAD` lines give where each screen's buttons are, `NESCALE` the scale, `NEAIM` each new aim, `NELIFE` the saves on going to the background, and `NEBACK` each Back. To try the phone's layout on a desktop, with the mouse as one finger:
 
 ```bash
 NORTHEAST_TOUCH=1 cargo run -p northeast --release
@@ -135,7 +140,7 @@ bash scripts/stage-apk-assets.sh        # data, fonts and sounds into target/apk
 bash scripts/gradle-assemble.sh assembleDebug
 ```
 
-The APK carries `data/` (without the raw OpenStreetMap download) and `assets/`. On the first start after an install or an update, `crates/mobile` copies them into the app's own folder and points `NORTHEAST_DATA` there, so the game reads its files as it does on a desktop; saves go beside them in `saves/`. CI also starts an x86_64 APK on an emulator (`scripts/emulator-smoke.sh`): it taps 开始生存, walks with the stick, and checks for a crash and for the NEPERF lines. The emulator draws on the CPU, so its frame times say nothing about a phone's.
+The APK carries `data/` (without the raw OpenStreetMap download) and `assets/`. On the first start after an install or an update, `crates/mobile` copies them into the app's own folder and points `NORTHEAST_DATA` there, so the game reads its files as it does on a desktop; saves go beside them in `saves/`. CI also starts an x86_64 APK on an emulator (`scripts/emulator-smoke.sh`): it picks the armed 18:10 start and taps 开始生存, taps the ground and holds 开火 until the rounds go down, opens 更多, pauses and goes on with Back, walks with the stick, goes to the home screen and back (the game must save, come back paused in the same process and draw again), and checks for a crash and for the NEPERF lines. The emulator draws on the CPU, so its frame times say nothing about a phone's.
 
 ## Map data
 

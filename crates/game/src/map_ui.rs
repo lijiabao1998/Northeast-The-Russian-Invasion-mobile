@@ -597,7 +597,11 @@ pub fn setup_map(
                 ))
                 .with_children(|p| {
                     p.spawn((
-                        Text::new("黑河城区战术地图   [M关闭 · 滚轮/+-缩放 · WASD平移 · C居中 · 右键派民兵]"),
+                        Text::new(if crate::touch_wanted() {
+                            "黑河城区战术地图   [地图 关闭 · 放大/缩小 · 摇杆平移 · C 居中 · 点一下派民兵]"
+                        } else {
+                            "黑河城区战术地图   [M关闭 · 滚轮/+-缩放 · WASD平移 · C居中 · 右键派民兵]"
+                        }),
                         TextFont {
                             font: font.clone().into(),
                             font_size: bevy::text::FontSize::Px(16.0),
@@ -638,7 +642,11 @@ pub fn setup_map(
                         },
                     ))
                     .observe(|ev: On<PointerClick>, mut map: ResMut<TacticalMap>| {
-                        if ev.button == PointerButton::Secondary {
+                        // Right click sends a militiaman there; on a phone, which has
+                        // no right button, a tap does.
+                        let order = ev.button == PointerButton::Secondary
+                            || (crate::touch_wanted() && ev.button == PointerButton::Primary);
+                        if order {
                             if let Some(pos) = ev.hit.position {
                                 let u = (pos.x + 0.5).clamp(0.0, 1.0);
                                 let v = (pos.y + 0.5).clamp(0.0, 1.0);

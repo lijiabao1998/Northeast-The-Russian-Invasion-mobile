@@ -416,6 +416,8 @@ fn setup_menus(
     scenario: Res<StartScenario>,
 ) {
     let font: Handle<Font> = assets.load("fonts/NotoSansSC-VF.ttf");
+    // On a phone the controls page names the buttons.
+    let touch = crate::touch_wanted();
     let start_vis = if *screen == MenuScreen::Start {
         Visibility::Inherited
     } else {
@@ -616,12 +618,22 @@ fn setup_menus(
                             left,
                             &font,
                             "【基础移动与视角】",
-                            &[
-                                ("WASD / 方向键", "在黑河街巷中行走移动"),
-                                ("Shift + 移动", "加速奔跑（声响与暴露度大）"),
-                                ("鼠标滚轮", "拉近或拉远俯视视角"),
-                                ("Tab / +- / []", "切换时间流速（1x~16x），也可点左上角按钮"),
-                            ],
+                            if touch {
+                                &[
+                                    ("左下摇杆", "在黑河街巷中行走移动"),
+                                    ("按住 跑", "加速奔跑（声响与暴露度大）"),
+                                    ("放大 / 缩小", "拉近或拉远俯视视角"),
+                                    ("快进", "切换时间流速（1x~16x），也可点左上角按钮"),
+                                    ("返回键", "打开或关上暂停菜单"),
+                                ]
+                            } else {
+                                &[
+                                    ("WASD / 方向键", "在黑河街巷中行走移动"),
+                                    ("Shift + 移动", "加速奔跑（声响与暴露度大）"),
+                                    ("鼠标滚轮", "拉近或拉远俯视视角"),
+                                    ("Tab / +- / []", "切换时间流速（1x~16x），也可点左上角按钮"),
+                                ]
+                            },
                         );
                         spawn_column_section(
                             left,
@@ -630,13 +642,23 @@ fn setup_menus(
                             &[
                                 ("E", "推门、搜柜、救邻；在家里柜子旁藏起或取出武器和电台"),
                                 ("J", "在屋里：困了就睡；不困就照作息过日子（吃喝、添火、夜里睡），有事会停，再按 J 停"),
-                                ("Space / Ctrl", "在室内楼梯口上楼 / 下楼"),
+                                if touch {
+                                    ("上楼 / 下楼", "在有几层的楼里才出现")
+                                } else {
+                                    ("Space / Ctrl", "在室内楼梯口上楼 / 下楼")
+                                },
                                 ("Q", "用绷带止血；没在流血又生病时吃药"),
                                 ("Z  /  X", "食用干粮 / 饮水补充体力"),
                                 ("C", "捏热暖宝宝快速回暖抗寒"),
                                 ("L  /  K", "开关手电筒 / 拉开或合上室内窗帘"),
-                                ("Backspace", "删掉手机里的短信和聊天（被翻手机时，民兵的消息会让你被带走；删得太干净也可疑）"),
-                                ("0", "在家里：把手机留在家里，或者揣上（留在家里路上不怕翻，但收不到楼里群的提醒）"),
+                                (
+                                    if touch { "更多 › 删手机" } else { "Backspace" },
+                                    "删掉手机里的短信和聊天（被翻手机时，民兵的消息会让你被带走；删得太干净也可疑）",
+                                ),
+                                (
+                                    if touch { "更多 › 0 手机" } else { "0" },
+                                    "在家里：把手机留在家里，或者揣上（留在家里路上不怕翻，但收不到楼里群的提醒）",
+                                ),
                             ],
                         );
                     });
@@ -654,10 +676,14 @@ fn setup_menus(
                         spawn_column_section(
                             right,
                             &font,
-                            "【抵抗与作战】",
+                            if touch { "【抵抗与作战】 N U F Y O I V R 在「更多」里" } else { "【抵抗与作战】" },
                             &[
                                 ("H", "警报后集结本地市民组成民兵"),
-                                ("鼠标左键", "用当前主武器向窗外/街面开火射击"),
+                                if touch {
+                                    ("点地面 + 开火", "点一下地面定下目标（点在俄军身上就跟着他），按住开火射击；没定目标时朝面向开火")
+                                } else {
+                                    ("鼠标左键", "用当前主武器向窗外/街面开火射击")
+                                },
                                 ("N", "切换主武器（QBZ-191/QBU-191/PKM/Saiga-12/干扰枪）"),
                                 ("U  /  F", "切换重武器 / 发射 HJ-12·PF-98·RPG-7·温压筒"),
                                 ("Y  /  O  /  I", "投掷定时手雷 / 释放战术烟雾弹 / 放飞FPV"),
@@ -670,11 +696,27 @@ fn setup_menus(
                             &font,
                             "【工事、暂停与地图】",
                             &[
-                                ("1 – 8 / B", "选沙袋/野战战壕/伪装布掩体/刺猬拒马按 B 建造"),
-                                ("P / Space", "战术暂停（自由 WASD 移镜 + 右键指派民兵）"),
+                                if touch {
+                                    ("更多 › 工事种类 / B", "选沙袋/野战战壕/伪装布掩体/刺猬拒马，在目标处按 B 建造")
+                                } else {
+                                    ("1 – 8 / B", "选沙袋/野战战壕/伪装布掩体/刺猬拒马按 B 建造")
+                                },
+                                if touch {
+                                    ("左上角 暂停", "战术暂停（摇杆移镜 + 民兵按钮指派民兵）")
+                                } else {
+                                    ("P / Space", "战术暂停（自由 WASD 移镜 + 右键指派民兵）")
+                                },
                                 ("T", "顶门 / 封窗 / 添煤或柴；没燃料时砸家具当柴"),
-                                ("G / 右键", "切随行或指派民兵进屋架窗驻防（支持M地图与E急救）"),
-                                ("M / 滚轮 / C", "居中开关战术地图（+-/滚轮缩放 · C居中自己 · WASD平移）"),
+                                if touch {
+                                    ("G / 民兵", "G（在更多里）切随行或进屋架窗驻防；民兵按钮派一人去目标处（地图上点一下也行）")
+                                } else {
+                                    ("G / 右键", "切随行或指派民兵进屋架窗驻防（支持M地图与E急救）")
+                                },
+                                if touch {
+                                    ("地图", "开关战术地图（放大/缩小 · C 居中自己 · 摇杆平移）")
+                                } else {
+                                    ("M / 滚轮 / C", "居中开关战术地图（+-/滚轮缩放 · C居中自己 · WASD平移）")
+                                },
                             ],
                         );
                     });
@@ -924,7 +966,8 @@ fn drive_menus(
     if keys.just_pressed(KeyCode::Enter) && *screen == MenuScreen::Start {
         queue.0.push(MenuAction::StartGame);
     }
-    if keys.just_pressed(KeyCode::Escape) {
+    // A phone's Back comes as Escape (MainActivity), or as Back if it slips through.
+    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::BrowserBack) {
         match *screen {
             MenuScreen::Start => {}
             MenuScreen::Controls { .. } => queue.0.push(MenuAction::CloseControls),

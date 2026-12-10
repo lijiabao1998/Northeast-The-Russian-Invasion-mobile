@@ -1,8 +1,14 @@
 package uk.lijiabao.northeast;
 
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
+
+import androidx.activity.OnBackPressedCallback;
 
 import com.google.androidgamesdk.GameActivity;
 
@@ -18,6 +24,47 @@ public class MainActivity extends GameActivity {
         // The days can pass while nobody touches the screen; keep it on.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         hideSystemUi();
+        // Where Back is not sent as a key (newer Androids with predictive back),
+        // it comes here instead; either way the game gets Escape.
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                sendEscape("callback");
+            }
+        });
+    }
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+
+    /**
+     * Back (the button or the edge swipe) would close the game. Send the game
+     * Escape instead, which opens and closes the pause menu as it does on a
+     * desktop; the pause menu has the way out.
+     */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                sendEscape("key");
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private void sendEscape(String how) {
+        android.util.Log.i("northeast", "NEBACK as=escape via=" + how);
+        long now = SystemClock.uptimeMillis();
+        passKey(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ESCAPE, 0));
+        // Let go a little later, so the press and the release land in different frames.
+        handler.postDelayed(() -> {
+            long later = SystemClock.uptimeMillis();
+            passKey(new KeyEvent(now, later, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ESCAPE, 0));
+        }, 120);
+    }
+
+    private void passKey(KeyEvent event) {
+        super.dispatchKeyEvent(event);
     }
 
     /**
