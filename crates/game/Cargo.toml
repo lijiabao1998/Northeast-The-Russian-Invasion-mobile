@@ -6,5 +6,6 @@ publish.workspace = true
 
 [dependencies]
 sim = { path = "../sim" }
+net = { path = "../net" }
 bevy = { version = "0.20", features = ["jpeg"] }
 fontdue = "0.9"

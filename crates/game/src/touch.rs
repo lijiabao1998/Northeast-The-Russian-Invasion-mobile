@@ -1185,8 +1185,8 @@ fn save_when_hidden(
                 pad.fire_fingers.clear();
                 aim.fire = false;
                 let Some(play) = play.as_deref() else { continue };
-                if !play.started || play.sim.dead {
-                    info!("NELIFE suspended saved=none started={} dead={}", play.started, play.sim.dead);
+                if !play.started || play.sim.dead || crate::coop::is_guest() {
+                    info!("NELIFE suspended saved=none started={} dead={} guest={}", play.started, play.sim.dead, crate::coop::is_guest());
                     continue;
                 }
                 let t0 = std::time::Instant::now();
@@ -1454,10 +1454,15 @@ fn log_buttons(
     mut last: Local<Option<(String, f32)>>,
     mut changed_at: Local<f32>,
     mut logged: Local<bool>,
+    coop: Option<Res<crate::coop::Coop>>,
 ) {
     let Some(window) = window else { return };
     let map_open = map.is_some_and(|m| m.open);
-    let key = format!("{:?} {}x{} {} {map_open}", screen.as_deref(), window.width(), window.height(), pad.drawer_open);
+    let lobby = match (screen.as_deref(), coop.as_deref()) {
+        (Some(MenuScreen::Lobby), Some(c)) => c.layout_key(),
+        _ => String::new(),
+    };
+    let key = format!("{:?} {}x{} {} {map_open} {lobby}", screen.as_deref(), window.width(), window.height(), pad.drawer_open);
     let now = time.elapsed_secs();
     if last.as_ref().map(|(k, _)| k) != Some(&key) {
         *last = Some((key, now));
@@ -1480,6 +1485,7 @@ fn log_buttons(
         Some(MenuScreen::Playing) | None => "Playing",
         Some(MenuScreen::Paused) => "Paused",
         Some(MenuScreen::Controls { .. }) => "Controls",
+        Some(MenuScreen::Lobby) => "Lobby",
     };
     let head = format!("NEPAD screen={name} window={:.0}x{:.0}", window.width(), window.height());
     let mut said = 0;

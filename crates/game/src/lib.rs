@@ -9,6 +9,7 @@
 mod audio;
 mod bench;
 mod boards;
+mod coop;
 mod fit;
 mod graphics;
 mod map_ui;
@@ -280,6 +281,9 @@ pub fn run() {
     play::install(&mut app, interactive, combat_dir.is_some() || interior_dir.is_some());
     map_ui::install(&mut app, interactive || combat_dir.is_some() || interior_dir.is_some(), interactive);
     menu_ui::install(&mut app, interactive || menu_dir.is_some(), interactive || menu_dir.is_some());
+    if interactive {
+        coop::install(&mut app);
+    }
     if touch_wanted() {
         touch::install(&mut app);
         perf::install(&mut app);

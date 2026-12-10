@@ -360,6 +360,14 @@ impl TacticalMap {
             dot(&mut buf, px, py, 1, [240, 255, 255, 255]);
         }
 
+        // The others playing, in their colours.
+        for (at, c) in crate::coop::map_marks(sim) {
+            let (mx, my) = self.world_to_px(at);
+            ring(&mut buf, mx, my, 5, c);
+            ring(&mut buf, mx, my, 4, c);
+            dot(&mut buf, mx, my, 1, c);
+        }
+
         // 9. Player crosshair + facing notch.
         let (px, py) = self.world_to_px(sim.player_at);
         for d in -6..=6 {

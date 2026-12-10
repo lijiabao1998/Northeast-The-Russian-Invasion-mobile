@@ -31,6 +31,8 @@ pub enum MenuScreen {
     Playing,
     Paused,
     Controls { return_to: ReturnScreen },
+    /// 联机: rooms on the same Wi-Fi or hotspot (coop.rs).
+    Lobby,
 }
 
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -44,7 +46,7 @@ const SCENARIO_NAMES: [&str; 4] = [
 ];
 
 #[derive(Clone, Copy, Debug)]
-enum MenuAction {
+pub(crate) enum MenuAction {
     StartGame,
     Continue,
     SaveGame,
@@ -58,10 +60,14 @@ enum MenuAction {
     QuitGame,
     /// 界面大小, on a phone: the next size.
     CycleUiSize,
+    /// 联机: the page of rooms.
+    OpenLobby,
+    /// A button on the 联机 page.
+    Coop(crate::coop::CoopAction),
 }
 
 #[derive(Resource, Default)]
-struct MenuActionQueue(Vec<MenuAction>);
+pub(crate) struct MenuActionQueue(pub(crate) Vec<MenuAction>);
 
 /// The start menu's "continue" button.
 #[derive(Component)]
@@ -111,28 +117,28 @@ struct PauseClockLabel;
 struct UiSizeLabel;
 
 #[derive(Clone, Copy)]
-struct BtnPalette {
+pub(crate) struct BtnPalette {
     normal_bg: Color,
     hover_bg: Color,
     normal_border: Color,
     hover_border: Color,
 }
 
-const BTN_PRIMARY: BtnPalette = BtnPalette {
+pub(crate) const BTN_PRIMARY: BtnPalette = BtnPalette {
     normal_bg: Color::srgba(0.62, 0.17, 0.14, 0.94),
     hover_bg: Color::srgba(0.76, 0.22, 0.18, 0.98),
     normal_border: Color::srgba(0.95, 0.58, 0.45, 0.72),
     hover_border: Color::srgba(1.0, 0.80, 0.62, 0.95),
 };
 
-const BTN_SECONDARY: BtnPalette = BtnPalette {
+pub(crate) const BTN_SECONDARY: BtnPalette = BtnPalette {
     normal_bg: Color::srgba(0.09, 0.13, 0.20, 0.90),
     hover_bg: Color::srgba(0.16, 0.23, 0.34, 0.96),
     normal_border: Color::srgba(0.50, 0.66, 0.82, 0.34),
     hover_border: Color::srgba(0.84, 0.92, 1.0, 0.78),
 };
 
-const BTN_SUBTLE_DANGER: BtnPalette = BtnPalette {
+pub(crate) const BTN_SUBTLE_DANGER: BtnPalette = BtnPalette {
     normal_bg: Color::srgba(0.11, 0.10, 0.14, 0.86),
     hover_bg: Color::srgba(0.32, 0.12, 0.13, 0.94),
     normal_border: Color::srgba(0.62, 0.40, 0.42, 0.36),
@@ -152,7 +158,7 @@ pub fn install(app: &mut App, enable: bool, start_open: bool) {
     if enable {
         app.insert_resource(SaveInfo::read())
             .add_systems(Startup, setup_menus.after(crate::play::setup_play))
-            .add_systems(Update, drive_menus.before(crate::play::step_play))
+            .add_systems(Update, drive_menus.in_set(MenuDrive).before(crate::play::step_play))
             .add_systems(Update, save_labels.after(drive_menus));
         if crate::touch_wanted() {
             app.add_systems(Update, ui_size_labels.after(drive_menus));
@@ -271,7 +277,7 @@ pub fn apply_scenario(
     clock.flashlight_on = sim.flashlight_on;
 }
 
-fn spawn_menu_btn<M: Component>(
+pub(crate) fn spawn_menu_btn<M: Component>(
     parent: &mut ChildSpawnerCommands,
     font: &Handle<Font>,
     label: &str,
@@ -340,7 +346,7 @@ fn spawn_menu_btn<M: Component>(
 }
 
 #[derive(Component)]
-struct NoMarker;
+pub(crate) struct NoMarker;
 
 fn spawn_column_section(
     parent: &mut ChildSpawnerCommands,
@@ -566,6 +572,7 @@ fn setup_menus(
                 .with_children(|card| {
                 spawn_menu_btn::<NoMarker>(card, &font, "开始生存", BTN_PRIMARY, MenuAction::StartGame, false, None);
                 spawn_menu_btn(card, &font, "继续上次的进度", BTN_SECONDARY, MenuAction::Continue, false, Some(ContinueLabel));
+                spawn_menu_btn::<NoMarker>(card, &font, "联机（同一 Wi-Fi · 手机热点）", BTN_SECONDARY, MenuAction::OpenLobby, false, None);
                 spawn_menu_btn(
                     card,
                     &font,
@@ -1076,6 +1083,10 @@ fn ui_size_labels(
     }
 }
 
+/// The menus' system, for others to run before or after.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct MenuDrive;
+
 fn drive_menus(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
@@ -1084,12 +1095,13 @@ fn drive_menus(
     mut queue: ResMut<MenuActionQueue>,
     mut play: Option<ResMut<PlayState>>,
     mut map: Option<ResMut<TacticalMap>>,
-    (heihe, atlas, mut clock, mut audio_state, mut save_info): (
+    (heihe, atlas, mut clock, mut audio_state, mut save_info, mut coop): (
         Res<crate::Heihe>,
         Option<Res<FigureAtlas>>,
         ResMut<Clock>,
         ResMut<AudioState>,
         ResMut<SaveInfo>,
+        Option<ResMut<crate::coop::Coop>>,
     ),
     mut player: Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
     soot_q: Query<Entity, With<SootMark>>,
@@ -1114,6 +1126,7 @@ fn drive_menus(
     if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::BrowserBack) {
         match *screen {
             MenuScreen::Start => {}
+            MenuScreen::Lobby => queue.0.push(MenuAction::Coop(crate::coop::CoopAction::Back)),
             MenuScreen::Controls { .. } => queue.0.push(MenuAction::CloseControls),
             MenuScreen::Paused => queue.0.push(MenuAction::ResumeGame),
             MenuScreen::Playing => {
@@ -1134,9 +1147,88 @@ fn drive_menus(
         }
     }
 
+    // A join came through: the host's world, seen from this player's place.
+    if let Some(c) = coop.as_deref_mut() {
+        if let Some((guest, world)) = c.joined.take() {
+            if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
+                load_world_and_player(&mut commands, world, p, &mut clock, atl, &mut player, &soot_q);
+                p.started = true;
+                p.click_cooldown = 0.24;
+                c.begin_guest(guest);
+                if let Some(m) = map.as_deref_mut() {
+                    m.open = false;
+                }
+                *screen = MenuScreen::Playing;
+            }
+        }
+        // The game with others ended (the host left, the line dropped): back to
+        // the 联机 page, which says why.
+        if let Some(why) = c.ended.take() {
+            c.end(None, "", "");
+            if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
+                reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, atl, &mut player, &soot_q);
+                p.started = false;
+            }
+            if let Some(m) = map.as_deref_mut() {
+                m.open = false;
+            }
+            c.close_lobby();
+            c.status = why;
+            c.open_lobby();
+            *screen = MenuScreen::Lobby;
+        }
+    }
+
     let actions: Vec<MenuAction> = queue.0.drain(..).collect();
     for action in actions {
         match action {
+            MenuAction::OpenLobby => {
+                if let Some(c) = coop.as_deref_mut() {
+                    c.open_lobby();
+                    *screen = MenuScreen::Lobby;
+                }
+            }
+            MenuAction::Coop(crate::coop::CoopAction::Back) => {
+                if let Some(c) = coop.as_deref_mut() {
+                    c.close_lobby();
+                }
+                *screen = MenuScreen::Start;
+            }
+            MenuAction::Coop(a @ (crate::coop::CoopAction::HostNew | crate::coop::CoopAction::HostSave)) => {
+                let Some(c) = coop.as_deref_mut() else { continue };
+                let saved = if a == crate::coop::CoopAction::HostSave {
+                    match sim::save::latest().and_then(|s| sim::save::read(s).ok()) {
+                        Some(w) => Some(w),
+                        None => {
+                            c.status = "没有存档。".into();
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Err(e) = c.start_host() {
+                    c.status = e;
+                    continue;
+                }
+                if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
+                    match saved {
+                        Some(w) => load_world_and_player(&mut commands, w, p, &mut clock, atl, &mut player, &soot_q),
+                        None => reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, atl, &mut player, &soot_q),
+                    }
+                    p.started = true;
+                    p.click_cooldown = 0.24;
+                }
+                if let Some(m) = map.as_deref_mut() {
+                    m.open = false;
+                }
+                *screen = MenuScreen::Playing;
+            }
+            MenuAction::Coop(a) => {
+                if let Some(c) = coop.as_deref_mut() {
+                    crate::coop::act(c, a);
+                }
+            }
             MenuAction::StartGame => {
                 if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
                     reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, atl, &mut player, &soot_q);
@@ -1161,6 +1253,9 @@ fn drive_menus(
                 } else {
                     *save_info = SaveInfo::read();
                 }
+            }
+            MenuAction::SaveGame if crate::coop::is_guest() => {
+                save_info.save = "联机时由房主保存".into();
             }
             MenuAction::SaveGame => {
                 if let Some(p) = play.as_deref() {
@@ -1198,6 +1293,11 @@ fn drive_menus(
                 }
                 *screen = MenuScreen::Playing;
             }
+            MenuAction::RestartGame if crate::coop::active() => {
+                if let Some(c) = coop.as_deref_mut() {
+                    c.notice("联机时不能重新开始：要换一局，先返回开始菜单。".into());
+                }
+            }
             MenuAction::RestartGame => {
                 if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
                     reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, atl, &mut player, &soot_q);
@@ -1213,6 +1313,11 @@ fn drive_menus(
                 audio_state.muted = !audio_state.muted;
             }
             MenuAction::ReturnToStart => {
+                if let Some(c) = coop.as_deref_mut() {
+                    if crate::coop::active() {
+                        c.end(play.as_deref_mut().map(|p| &mut p.sim), "房主回到了开始菜单，房间关了。", "The host went back to the menu.");
+                    }
+                }
                 *save_info = SaveInfo::read();
                 if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
                     reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, atl, &mut player, &soot_q);
