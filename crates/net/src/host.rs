@@ -45,6 +45,8 @@ struct OutState {
     reliable: VecDeque<(u8, Vec<u8>)>,
     frame: Option<(Arc<Vec<u8>>, TickOutput)>,
     closed: bool,
+    /// The writer has stopped: everything before the close is sent.
+    finished: bool,
 }
 
 struct Outbox {
@@ -84,6 +86,16 @@ impl Outbox {
     fn is_closed(&self) -> bool {
         self.state.lock().unwrap().closed
     }
+
+    fn finish(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.closed = true;
+        st.finished = true;
+    }
+
+    fn is_finished(&self) -> bool {
+        self.state.lock().unwrap().finished
+    }
 }
 
 enum Next {
@@ -100,7 +112,9 @@ fn writer(mut stream: TcpStream, out: Arc<Outbox>) {
                     break Next::Reliable(k, b);
                 }
                 if st.closed {
+                    drop(st);
                     let _ = stream.shutdown(Shutdown::Write);
+                    out.finish();
                     return;
                 }
                 if let Some((shared, mine)) = st.frame.take() {
@@ -114,7 +128,7 @@ fn writer(mut stream: TcpStream, out: Arc<Outbox>) {
             Next::Frame(shared, mine) => wire::write_msg(&mut stream, wire::FRAME, &wire::frame_body(&shared, &mine)),
         };
         if sent.is_err() {
-            out.state.lock().unwrap().closed = true;
+            out.finish();
             return;
         }
     }
@@ -421,6 +435,12 @@ impl Host {
         for c in &self.conns {
             c.out.push(wire::BYE, bye.clone());
             c.out.close();
+        }
+        // Give the writers a moment to send it, so a guest hears why even when the
+        // host's program ends right after (net_bot does).
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until && !self.conns.iter().all(|c| c.out.is_finished()) {
+            thread::sleep(Duration::from_millis(10));
         }
         if let Some(sim) = sim {
             for c in &self.conns {

@@ -149,7 +149,7 @@ impl Coop {
     /// What the 联机 page shows that moves its buttons: the keypad, and how many
     /// rooms are listed (touch.rs logs the buttons again when it changes).
     pub fn layout_key(&self) -> String {
-        format!("keypad={} rooms={}", self.keypad, self.rooms.len())
+        format!("keypad={} rooms={}", self.keypad, if self.keypad { 0 } else { self.rooms.len() })
     }
 
     pub fn notice(&mut self, words: String) {
@@ -258,14 +258,19 @@ impl Coop {
                     self.join(r.addr, format!(" {} 的房间", r.info.host));
                 }
             }
-            CoopAction::Keypad => self.keypad = !self.keypad,
+            CoopAction::Keypad => {
+                self.keypad = !self.keypad;
+                info!("NECOOP keypad={}", self.keypad);
+            }
             CoopAction::Key(c) => {
                 if self.typed.len() < 21 {
                     self.typed.push(c);
                 }
+                info!("NECOOP typed={}", self.typed);
             }
             CoopAction::Delete => {
                 self.typed.pop();
+                info!("NECOOP typed={}", self.typed);
             }
             CoopAction::JoinTyped => match parse_addr(&self.typed) {
                 Some(addr) => self.join(addr, "房间".into()),
@@ -729,8 +734,10 @@ fn lobby(
             t.0.clone_from(&words);
         }
     }
+    // While the keypad is open the rooms found are put away, so a room turning
+    // up does not move the keys under a finger.
     for (slot, mut node) in &mut slots {
-        let want = if slot.0 < found { Display::Flex } else { Display::None };
+        let want = if slot.0 < found && !coop.keypad { Display::Flex } else { Display::None };
         if node.display != want {
             node.display = want;
         }

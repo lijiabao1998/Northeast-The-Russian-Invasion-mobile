@@ -1514,6 +1514,11 @@ fn log_buttons(
             continue;
         }
         let r = node_rect(node, at);
+        // Not laid out (inside a hidden part of the page, such as the 联机 keypad
+        // before it is opened): nothing to tap.
+        if r.width() < 1.0 || r.height() < 1.0 {
+            continue;
+        }
         info!("{head} label=\"{label}\" rect={:.0},{:.0},{:.0},{:.0}", r.min.x, r.min.y, r.max.x, r.max.y);
         said += 1;
     }

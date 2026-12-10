@@ -145,9 +145,14 @@ fn join(addr: std::net::SocketAddr, name: &str, secs: u64) -> bool {
     println!("NEBOT joined id={} host={} at={:.1},{:.1} rooms={}", guest.id, guest.host, from.x, from.y, sim.interiors.len());
     let start = Instant::now();
     let mut walked = false;
+    let t0 = sim.sim_time;
     while start.elapsed() < Duration::from_secs(secs) {
-        let t = start.elapsed().as_secs_f32();
-        let a = (t / 3.0).floor() * 1.3;
+        // A new way every four seconds of the host's world (`sim_time`, seconds of
+        // play; the hour runs 15 times faster), not this machine's: a host on the
+        // emulator draws a frame a second and its world runs at a tenth of the
+        // speed, so turning by the wall clock walks on the spot.
+        let t = sim.sim_time - t0;
+        let a = (t / 4.0).floor() * 1.3;
         guest.send(&SimInput { wish_move: P2::new(a.cos(), a.sin()), clock_running: true, ..Default::default() }, None);
         let p = guest.poll(&mut sim);
         if let Some((_, en)) = p.ended {

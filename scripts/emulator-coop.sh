@@ -89,6 +89,39 @@ to_lobby() {
   wait_for 'NEPAD screen=Lobby' 90 "$had" > /dev/null || { fail "联机 did not open the 联机 page"; return 1; }
 }
 
+# What the 联机 keypad holds, from the game's NECOOP typed= lines.
+typed_now() { lines 'NECOOP typed=' | tail -n 1 | sed 's/.*NECOOP typed=//'; }
+# Types $1 on the keypad a key at a time, waiting for the game to take each one;
+# if a tap was lost (SwiftShader draws a frame a second), clears it and types it
+# again, three times at most.
+type_addr() {
+  local want="$1" try i k pat had now n
+  for try in 1 2 3; do
+    now="$(typed_now)"
+    [[ "$now" == "$want" ]] && return 0
+    n=0
+    while [[ -n "$now" ]] && (( n < 30 )); do
+      had="$(count 'NECOOP typed=')"
+      tap Lobby '删' 30 > /dev/null || return 1
+      wait_for 'NECOOP typed=' 20 "$had" > /dev/null || true
+      now="$(typed_now)"
+      n=$((n + 1))
+    done
+    for ((i = 0; i < ${#want}; i++)); do
+      k="${want:i:1}"
+      pat="$k"
+      [[ "$k" == . ]] && pat='\.'
+      had="$(count 'NECOOP typed=')"
+      tap Lobby "$pat" 30 > /dev/null || return 1
+      wait_for 'NECOOP typed=' 20 "$had" > /dev/null || log "key $k: the game did not take it"
+    done
+    log "typed $(typed_now) (try $try)"
+  done
+  [[ "$(typed_now)" == "$want" ]]
+}
+# The screen the game last listed its buttons for.
+screen_now() { lines 'NEPAD screen=' | tail -n 1 | sed -n 's/.*NEPAD screen=\([A-Za-z]*\).*/\1/p'; }
+
 # Walk with the stick for $1 seconds.
 walk() {
   local xy cx cy push
@@ -145,13 +178,12 @@ NORTHEAST_NAME=机器人房主 NEBOT_STAY=1 "$NEBOT" host 900 > "$OUT/bot-host-2
 BOT=$!
 sleep 2
 if lines 'NEPAD screen=Lobby' > /dev/null && alive; then
-  had_lobby="$(count 'NEPAD screen=Lobby')"
+  had_keys="$(count 'NEPAD screen=Lobby .*label="删"')"
   if tap Lobby '输入房主的地址加入'; then
-    wait_for 'NEPAD screen=Lobby .*label="删"' 90 > /dev/null || fail "the keypad did not show"
-    for k in 1 0 '\.' 0 '\.' 2 '\.' 2; do
-      tap Lobby "$k" 30 || fail "no key $k"
-      sleep 2
-    done
+    # The keys are listed only once they are on show.
+    wait_for 'NEPAD screen=Lobby .*label="删"' 90 "$had_keys" > /dev/null || fail "the keypad did not show"
+    sleep 3
+    type_addr 10.0.2.2 || fail "could not type 10.0.2.2 (the keypad holds \"$(typed_now)\")"
     shot 2a-typed
     had="$(count 'NECOOP joined')"
     tap Lobby '连接这个地址' || fail "no 连接这个地址"
@@ -165,7 +197,9 @@ if lines 'NEPAD screen=Lobby' > /dev/null && alive; then
       had="$(count 'NEPAD screen=Paused')"
       adb shell input keyevent KEYCODE_BACK
       if wait_for 'NEPAD screen=Paused' 90 "$had" > /dev/null; then
+        had="$(count 'NEPAD screen=Start')"
         tap Paused '返回开始菜单' || fail "no 返回开始菜单"
+        wait_for 'NEPAD screen=Start' 90 "$had" > /dev/null || fail "返回开始菜单 did not go to the start menu"
         for _ in $(seq 40); do grep -q 'NEBOT left' "$OUT/bot-host-2.txt" && break; sleep 3; done
         grep -q 'NEBOT left' "$OUT/bot-host-2.txt" || fail "net_bot did not see the phone leave"
       else
@@ -186,10 +220,18 @@ log "net_bot (host 2): $(grep -E 'NEBOT (joined|walked|left|done|timeout)' "$OUT
 
 # 3. The phone hosts.
 log "3. the phone hosts, net_bot joins through adb forward"
-had="$(count 'NEPAD screen=Start')"
-wait_for 'NEPAD screen=Start' 90 > /dev/null || true
-had="$(count 'NEPAD screen=Lobby')"
-if tap Start '联机[^"]*' && wait_for 'NEPAD screen=Lobby' 90 "$had" > /dev/null; then
+# Step 2 leaves the game on the start menu, or on the 联机 page if it failed.
+on_lobby=0
+case "$(screen_now)" in
+  Lobby) on_lobby=1 ;;
+  Start)
+    had="$(count 'NEPAD screen=Lobby')"
+    tap Start '联机[^"]*' && wait_for 'NEPAD screen=Lobby' 90 "$had" > /dev/null && on_lobby=1
+    ;;
+  *) to_lobby && on_lobby=1 ;;
+esac
+if (( on_lobby )); then
+  sleep 3
   had="$(count 'NECOOP hosting')"
   if tap Lobby '建立房间（我当房主）' && wait_for 'NECOOP hosting' 120 "$had" > /dev/null; then
     adb forward tcp:47431 tcp:47431
