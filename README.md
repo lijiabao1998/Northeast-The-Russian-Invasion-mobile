@@ -97,7 +97,7 @@ This repository is the phone build: lijiabao1998/northeastwar's `main` (58755d2,
 
 Install: every green `main` here is published as a GitHub Release. The newest APK is always at `releases/latest/download/Northeast-arm64.apk`. It needs Android 12 or newer, an arm64 phone and Vulkan. It is signed with the public AOSP test key (`android/test-signing/README.md`), so it is a test build, not a store release, and the phone has to allow installing from unknown sources. A newer test APK installs over an older one and keeps the saves.
 
-On the phone the town is the desktop's town at the desktop's detail, except that shadows start hard (`NORTHEAST_SHADOWS=soft` is the desktop's). The screen is laid out as a 1600×720 window: the HUD is scaled to 720 logical pixels tall.
+On the phone the town is the desktop's town at the desktop's detail, except that shadows start hard (`NORTHEAST_SHADOWS=soft` is the desktop's). The words and buttons are sized for the phone in your hand: the start and pause menus have 界面大小 (自动, 小, 中, 大, 特大), which lays the screen out 720, 620, 540 or 480 logical pixels tall (and never narrower than 860). 自动 picks from the screen's real height in dp: under 352 dp 特大, up to 400 dp 大 (most phones, 360 to 393 dp), up to 462 dp 中, a tablet 小. The choice is kept in `saves/settings.txt`. On a phone the start menu has its words on the left and its buttons on the right, the pause menu two buttons to a row, and the 操作与按键说明 page scrolls with a finger when it is taller than the screen; the tactical map shrinks to fit, and the HUD's boxes move out of each other's way when their words wrap to more lines.
 
 | On the phone | Does |
 | --- | --- |
@@ -112,11 +112,13 @@ On the phone the town is the desktop's town at the desktop's detail, except that
 | 上楼, 下楼 | Page Up, Page Down; shown only in a building with more than one floor |
 | J 睡觉 | J: sleep, or pass days |
 | 更多 | Opens a drawer: N 换枪, U 换炮, F 发射, Y 手雷, V 火瓶, O 烟, I 放FPV, R 电台 (these go to the aim), 工事种类 (1 to 8 in turn) and B 修工事 (at the aim), K 窗帘, G 民兵令, H 召集, 删手机 (Backspace), 0 手机 |
-| 菜单, 地图, 快进 | Esc, M, Tab |
-| 放大, 缩小 | Zoom, like the mouse wheel |
+| 菜单, 地图, 快进 (a row at the top right) | Esc, M, Tab |
+| 放大, 缩小 (the same row) | Zoom, like the mouse wheel |
+| Two fingers spread or pinched, off the buttons | Zoom the street in or out, in step with the fingers. A pinch never aims: if the first finger set an aim, the pinch puts back the one before |
+| On the tactical map | Two fingers zoom about the point between them, one finger drags the map, a tap sends a militiaman there; 关闭地图 closes it (so do 地图 and Back) |
 | Back (button or edge swipe) | Esc: opens and closes the pause menu |
 
-Each button shows its key, so the game's own words ("按 E", "按 T") point at it; the line of keys under the body's numbers is left out on the phone. The menus and the pause and speed buttons at the top left take a tap; on the tactical map a tap sends a militiaman there. When the app goes to the background (home, another app, the screen going off), the game saves to the "auto" slot and opens the pause menu, so a game Android ends in the background is under 继续, and one it keeps comes back paused. Bevy runs once per process, so if Android rebuilds the game's activity (a theme change, such as a new wallpaper's colours), the app ends its process rather than hang, and the game starts again from the start menu (继续 has the last save). The launcher opens a blank landscape screen first (`StartActivity`), so the game is never made in the middle of the turn from an upright home screen.
+Each button shows its key, so the game's own words ("按 E", "按 T") point at it; the line of keys under the body's numbers is left out on the phone. The menus and the pause and speed buttons at the top left take a tap. When the app goes to the background (home, another app, the screen going off), the game saves to the "auto" slot and opens the pause menu, so a game Android ends in the background is under 继续, and one it keeps comes back paused. Bevy runs once per process, so if Android rebuilds the game's activity (a theme change, such as a new wallpaper's colours), the app ends its process rather than hang, and the game starts again from the start menu (继续 has the last save). The launcher opens a blank landscape screen first (`StartActivity`), so the game is never made in the middle of the turn from an upright home screen.
 
 Frame times: the middle of the top of the screen shows the median frame time of the last two seconds, the frames a second it comes to, and the slowest frame in twenty. Every five seconds a line goes to the log, which a computer can read over USB with `adb logcat | grep NEPERF`:
 
@@ -124,11 +126,13 @@ Frame times: the middle of the top of the screen shows the median frame time of 
 NEPERF median_ms=… p95_ms=… fps=… frames=… rss_mb=… started=… paused=… player=x,y ammo=…
 ```
 
-`NEPAD` lines give where each screen's buttons are, `NESCALE` the scale, `NEAIM` each new aim, `NELIFE` the saves on going to the background, and `NEBACK` each Back. To try the phone's layout on a desktop, with the mouse as one finger:
+`NEPAD` lines give where each screen's buttons are, `NESCALE` the screen, its density, the 界面大小 and the logical size it comes to, `NESIZE` each new 界面大小, `NEAIM` each new aim, `NEFINGER` each finger put down, `NEPINCH` each pinch on the street, `NEMAP` each zoom, drag and order on the tactical map, `NESCROLL` where a menu came to after a finger dragged it, `NELIFE` the saves on going to the background, and `NEBACK` each Back. To try the phone's layout on a desktop, with the mouse as one finger:
 
 ```bash
 NORTHEAST_TOUCH=1 cargo run -p northeast --release
 ```
+
+`NORTHEAST_WINDOW=1200x540` sets the window (in the desktop's own pixels, so on a 200 % display that is 2400×1080, a 20:9 phone), `NORTHEAST_DENSITY=2.625` the phone's density (pixels per dp ÷ 160) that 自动 reads, and `NORTHEAST_UI_SIZE=auto|small|medium|large|huge` the 界面大小 without the settings file. With `--menu-shots`, `--combat-shots` or `--interior-shots` they take the pictures a phone of that size would show.
 
 Building the APK (what CI does, `.github/workflows/ci.yml`): Rust 1.99.1 with the `aarch64-linux-android` target, `cargo-ndk`, the Android NDK and SDK, and JDK 17.
 
@@ -140,7 +144,7 @@ bash scripts/stage-apk-assets.sh        # data, fonts and sounds into target/apk
 bash scripts/gradle-assemble.sh assembleDebug
 ```
 
-The APK carries `data/` (without the raw OpenStreetMap download) and `assets/`. On the first start after an install or an update, `crates/mobile` copies them into the app's own folder and points `NORTHEAST_DATA` there, so the game reads its files as it does on a desktop; saves go beside them in `saves/`. CI also starts an x86_64 APK on an emulator (`scripts/emulator-smoke.sh`): it picks the armed 18:10 start and taps 开始生存, taps the ground and holds 开火 until the rounds go down, opens 更多, pauses and goes on with Back, walks with the stick, goes to the home screen and back (the game must save, come back paused in the same process and draw again), and checks for a crash and for the NEPERF lines. The emulator draws on the CPU, so its frame times say nothing about a phone's.
+The APK carries `data/` (without the raw OpenStreetMap download) and `assets/`. On the first start after an install or an update, `crates/mobile` copies them into the app's own folder and points `NORTHEAST_DATA` there, so the game reads its files as it does on a desktop; saves go beside them in `saves/`. CI also starts an x86_64 APK on an emulator (`scripts/emulator-smoke.sh`): it picks the armed 18:10 start and taps 开始生存, taps the ground and holds 开火 until the rounds go down, opens 更多, spreads and pinches two fingers on the street (sent as raw multi-touch events), opens the map and zooms it with two fingers, drags it with one, sends a militiaman with a tap and closes it, pauses, steps 界面大小 round all five sizes, opens 操作与按键说明 and drags it up (it is taller than the emulator's screen), and goes on with Back, walks with the stick, goes to the home screen and back (the game must save, come back paused in the same process and draw again), and checks for a crash and for the NEPERF lines. The emulator draws on the CPU, so its frame times say nothing about a phone's.
 
 ## Map data
 

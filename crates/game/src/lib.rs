@@ -9,6 +9,7 @@
 mod audio;
 mod bench;
 mod boards;
+mod fit;
 mod graphics;
 mod map_ui;
 mod menu_ui;
@@ -201,20 +202,18 @@ pub fn touch_wanted() -> bool {
     cfg!(target_os = "android") || std::env::var("NORTHEAST_TOUCH").is_ok_and(|v| v.trim() == "1")
 }
 
-/// The HUD and menus were laid out for a 1600×900 window. On a phone they are
-/// scaled so the screen comes to 720 logical pixels tall (and at least 1280 wide):
-/// 1600×720 on a 20:9 phone, the same layout a desktop shows with NORTHEAST_TOUCH=1.
-/// Text is smaller than Android's own, but nothing falls off the screen.
-#[cfg(target_os = "android")]
-fn phone_scale(mut window: Single<&mut Window, With<bevy::window::PrimaryWindow>>) {
-    let (w, h) = (window.physical_width() as f32, window.physical_height() as f32);
-    if w < 1.0 || h < 1.0 {
-        return;
-    }
-    let want = (h / 720.0).min(w / 1280.0);
-    if window.resolution.scale_factor_override().is_none_or(|f| (f - want).abs() > 0.01) {
-        info!("NESCALE physical={w:.0}x{h:.0} scale={want:.3}");
-        window.resolution.set_scale_factor_override(Some(want));
+/// The window on a desktop: 1600×900, or with NORTHEAST_TOUCH=1 a phone held
+/// sideways, about 20:9 (NORTHEAST_WINDOW=WxH for another, in the desktop's own
+/// logical pixels). On a phone the window is the screen.
+fn window_size() -> (u32, u32) {
+    let asked = std::env::var("NORTHEAST_WINDOW").ok().and_then(|v| {
+        let (w, h) = v.trim().split_once('x')?;
+        Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+    });
+    match asked {
+        Some((w, h)) if touch_wanted() && w >= 320 && h >= 240 => (w, h),
+        _ if touch_wanted() => (1600, 720),
+        _ => (1600, 900),
     }
 }
 
@@ -257,9 +256,7 @@ pub fn run() {
             .set(WindowPlugin {
                 primary_window: Some(Window {
                     title: "东北：俄罗斯入侵 — 黑河".into(),
-                    // NORTHEAST_TOUCH=1 on a desktop shows a phone's screen: a phone held
-                    // sideways is about 20:9, which phone_scale makes 1600×720.
-                    resolution: if touch_wanted() { (1600, 720).into() } else { (1600, 900).into() },
+                    resolution: window_size().into(),
                     visible: !unattended,
                     present_mode: if unattended { bevy::window::PresentMode::AutoNoVsync } else { bevy::window::PresentMode::Fifo },
                     ..default()
@@ -286,8 +283,7 @@ pub fn run() {
     if touch_wanted() {
         touch::install(&mut app);
         perf::install(&mut app);
-        #[cfg(target_os = "android")]
-        app.add_systems(PreUpdate, phone_scale);
+        fit::install(&mut app);
     }
     if let Some(dir) = shots_dir {
         shots::install(&mut app, dir);

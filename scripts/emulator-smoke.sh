@@ -5,13 +5,18 @@
 #   1. on the start menu, switch to the 18:10 start (armed, with militia) and tap 开始生存;
 #   2. tap the ground to aim, hold 开火, and see the rounds go down;
 #   3. open and close the 更多 drawer;
-#   4. press Back: the pause menu opens; Back again: the game goes on;
-#   5. walk with the stick;
-#   6. press Home: the game saves and pauses; open it again from the launcher:
+#   4. pinch the street view with two fingers, out and back in;
+#   5. open the tactical map: pinch it, drag it, tap it to send a militiaman,
+#      and close it;
+#   6. press Back: the pause menu opens; go through the five 界面大小 sizes there
+#      and see the screen's logical size follow; open 操作与按键说明 and drag it
+#      up with a finger (it scrolls); Back again: the game goes on;
+#   7. walk with the stick;
+#   8. press Home: the game saves and pauses; open it again from the launcher:
 #      the same process comes back to the pause menu and draws again.
 #
 # It checks that the game keeps running in one process throughout. Pictures, the
-# log and the NEPERF/NEPAD/NEAIM/NELIFE/NEBACK lines go to $SMOKE_OUT.
+# log and the game's NE… lines go to $SMOKE_OUT.
 #
 #   scripts/emulator-smoke.sh Northeast-x86_64-debug.apk
 #
@@ -64,10 +69,92 @@ centre() {
   awk -F, -v s="$SCALE" '{printf "%d %d\n", ($1+$3)/2*s, ($2+$4)/2*s}' <<< "$rect"
 }
 
-# A logical point (as the game lays out its 1600×720 screen) in screen pixels.
-px() { awk -v x="$1" -v y="$2" -v s="$SCALE" 'BEGIN{printf "%d %d\n", x*s, y*s}'; }
+# The game's logical screen (its layout units) and screen pixels per logical
+# pixel, from the newest NESCALE line. They change with 界面大小.
+LW=1600
+LH=720
+rescale() {
+  local l
+  l="$(lines 'NESCALE' | tail -n 1)"
+  if [[ "$l" =~ scale=([0-9.]+) ]]; then SCALE="${BASH_REMATCH[1]}"; fi
+  if [[ "$l" =~ logical=([0-9]+)x([0-9]+) ]]; then LW="${BASH_REMATCH[1]}"; LH="${BASH_REMATCH[2]}"; fi
+}
+
+# A point a share of the way across and down the screen, in screen pixels.
+at() { awk -v fx="$1" -v fy="$2" -v w="$LW" -v h="$LH" -v s="$SCALE" 'BEGIN{printf "%d %d\n", fx*w*s, fy*h*s}'; }
 
 field() { sed -n "s/.*$1=\([-0-9.,]*\).*/\1/p" <<< "$2"; }
+
+# Two fingers at once, which `adb shell input` cannot do: raw events written to
+# the emulator's touch screen (multi-touch protocol B). The touch screen counts
+# in its own numbers across the phone held upright, so a point on the sideways
+# screen is turned back first; which way the turn goes is found once, by placing
+# one finger and reading where the game says it landed (NEFINGER).
+TOUCH_DEV=""
+TMAX_X=0
+TMAX_Y=0
+ROT=""
+NAT_W=360
+NAT_H=800
+# Every multi-touch screen, one a line: "<device> <max x> <max y> <name>". The
+# emulator has one for each display it could have; the first display's (a name
+# ending in _1, or no number) comes first.
+list_touch() {
+  adb shell getevent -pl 2>/dev/null | tr -d '\r' | awk '
+    function flush() { if (dev != "" && mx > 0 && my > 0) { r = (name ~ /_1$/ || name !~ /_[0-9]+$/) ? 0 : 1; print r, dev, mx, my, name } }
+    /^add device/ { flush(); dev = $NF; mx = 0; my = 0; name = "" }
+    /^ *name:/ { name = $0; sub(/^ *name: *"?/, "", name); sub(/"$/, "", name); gsub(/ /, "_", name) }
+    /ABS_MT_POSITION_X/ { for (i = 1; i <= NF; i++) if ($i == "max") { mx = $(i + 1); sub(",", "", mx) } }
+    /ABS_MT_POSITION_Y/ { for (i = 1; i <= NF; i++) if ($i == "max") { my = $(i + 1); sub(",", "", my) } }
+    END { flush() }' | sort -s -k1,1n | cut -d' ' -f2- || true
+}
+# Writing to a touch screen needs root: the google_apis images give adb root
+# (`adb root` before the run); failing that, `su 0`.
+RAW_SU=0
+raw_ok() {
+  [[ "$(adb shell id -u 2>/dev/null | tr -d '\r')" == 0 ]] && return 0
+  if [[ "$(adb shell su 0 id -u 2>/dev/null | tr -d '\r')" == 0 ]]; then RAW_SU=1; return 0; fi
+  return 1
+}
+rawsh() {
+  if [[ "$RAW_SU" == 1 ]]; then adb shell "su 0 sh -c \"$1\"" || true; else adb shell "$1" || true; fi
+}
+# Sideways screen pixels to the touch screen's numbers, turned one way (a) or the other (b).
+dev_xy() {
+  awk -v x="$1" -v y="$2" -v r="$3" -v w="$NAT_W" -v h="$NAT_H" -v mx="$TMAX_X" -v my="$TMAX_Y" 'BEGIN{
+    if (r == "a") { nx = w - y; ny = x } else { nx = y; ny = h - x }
+    printf "%d %d\n", nx / w * mx, ny / h * my }'
+}
+ev() { printf 'sendevent %s %s %s %s; ' "$TOUCH_DEV" "$1" "$2" "$3"; }
+syn() { ev 0 0 0; }
+# Finger in slot $1 (tracking id $2) down at touch-screen numbers $3,$4.
+put() { ev 3 47 "$1"; ev 3 57 "$2"; ev 3 53 "$3"; ev 3 54 "$4"; ev 3 58 60; ev 3 48 6; }
+lift_all() { ev 3 47 0; ev 3 57 -1; ev 3 47 1; ev 3 57 -1; ev 1 330 0; syn; }
+# One finger down and up at screen pixels $1,$2, turned $3.
+raw_tap() {
+  local dx dy
+  read -r dx dy <<< "$(dev_xy "$1" "$2" "$3")"
+  rawsh "$(put 0 700 "$dx" "$dy")$(ev 1 330 1)$(syn) sleep 0.5; $(ev 3 47 0)$(ev 3 57 -1)$(ev 1 330 0)$(syn)"
+}
+# Two fingers: down at ($1,$2) and ($3,$4), moved in six steps to ($5,$6) and
+# ($7,$8), held a few seconds (the emulator draws a frame a second or two) and
+# lifted. Screen pixels.
+two_fingers() {
+  local cmd="" k ax ay bx by adx ady bdx bdy
+  read -r adx ady <<< "$(dev_xy "$1" "$2" "$ROT")"
+  read -r bdx bdy <<< "$(dev_xy "$3" "$4" "$ROT")"
+  cmd+="$(put 0 701 "$adx" "$ady")$(ev 1 330 1)$(syn) sleep 0.4; "
+  cmd+="$(put 1 702 "$bdx" "$bdy")$(syn) sleep 0.8; "
+  for k in 1 2 3 4 5 6; do
+    read -r ax ay bx by <<< "$(awk -v k="$k" -v a="$1" -v b="$2" -v c="$3" -v d="$4" -v e="$5" -v f="$6" -v g="$7" -v h="$8" \
+      'BEGIN{t = k / 6; printf "%d %d %d %d\n", a + (e - a) * t, b + (f - b) * t, c + (g - c) * t, d + (h - d) * t}')"
+    read -r adx ady <<< "$(dev_xy "$ax" "$ay" "$ROT")"
+    read -r bdx bdy <<< "$(dev_xy "$bx" "$by" "$ROT")"
+    cmd+="$(ev 3 47 0)$(ev 3 53 "$adx")$(ev 3 54 "$ady")$(ev 3 47 1)$(ev 3 53 "$bdx")$(ev 3 54 "$bdy")$(syn) sleep 0.6; "
+  done
+  cmd+="sleep 5; $(lift_all)"
+  rawsh "$cmd"
+}
 
 # A small phone held sideways keeps SwiftShader quick: 800×360 pixels, which the
 # game scales to 1600×720 logical pixels (half a pixel each). The density makes
@@ -75,6 +162,11 @@ field() { sed -n "s/.*$1=\([-0-9.,]*\).*/\1/p" <<< "$2"; }
 # 1200×540 the first frames took up to 7.6 s.
 adb wait-for-device
 adb shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done'
+# Raw touch events (two fingers, step 4) are written as root. adbd restarts.
+adb root > /dev/null 2>&1 || true
+sleep 3
+adb wait-for-device
+for _ in $(seq 30); do adb shell true > /dev/null 2>&1 && break; sleep 1; done
 adb shell wm size 360x800
 adb shell wm density 240
 adb shell settings put system accelerometer_rotation 0
@@ -110,7 +202,7 @@ fi
 pid0="$(adb shell pidof -s "$PKG" 2>/dev/null | tr -d '\r')"
 scale_line="$(lines 'NESCALE' | tail -n 1)"
 log "scale: ${scale_line##*NESCALE }"
-if [[ "$scale_line" =~ scale=([0-9.]+) ]]; then SCALE="${BASH_REMATCH[1]}"; fi
+rescale
 wait_for 'NEPAD screen=Start' 60 > /dev/null || true
 shot 1-start
 
@@ -138,7 +230,7 @@ shot 2-playing
 
 # 2. Tap the ground above the player (the camera keeps the player in the middle),
 # then hold 开火.
-read -r gx gy <<< "$(px 800 250)"
+read -r gx gy <<< "$(at 0.5 0.35)"
 log "tap the ground at $gx,$gy"
 adb shell input tap "$gx" "$gy"
 if aimed="$(wait_for 'NEAIM at=' 60)"; then
@@ -182,11 +274,202 @@ else
   fail "no NEPAD line for 更多"
 fi
 
-# 4. Back opens the pause menu, and Back again goes on playing.
+# 4. Two fingers on the street: spread apart, the view zooms in; together again,
+# out. First one finger, to learn which way the touch screen is turned.
+mapfile -t SCREENS < <(list_touch | head -n 4)
+if (( ${#SCREENS[@]} == 0 )); then
+  fail "no multi-touch screen in getevent"
+elif ! raw_ok; then
+  fail "no root to write raw touch events (adb root and su 0 both refused)"
+else
+  log "touch screens: ${SCREENS[*]} (su: $RAW_SU)"
+  read -r tx ty <<< "$(at 0.30 0.30)"
+  for screen in "${SCREENS[@]}"; do
+    read -r TOUCH_DEV TMAX_X TMAX_Y tname <<< "$screen"
+    for r in a b; do
+      had="$(count 'NEFINGER down')"
+      raw_tap "$tx" "$ty" "$r"
+      if got="$(wait_for 'NEFINGER down' 20 "$had")"; then
+        read -r lx ly <<< "$(sed -n 's/.*at=\([-0-9]*\),\([-0-9]*\).*/\1 \2/p' <<< "$got")"
+        if awk -v gx="$lx" -v gy="$ly" -v x="$tx" -v y="$ty" -v s="$SCALE" 'BEGIN{exit !((gx - x / s) ^ 2 + (gy - y / s) ^ 2 < 400)}'; then
+          ROT="$r"
+          log "a raw finger at $tx,$ty on $TOUCH_DEV ($tname) landed at logical $lx,$ly (turned $r)"
+          break
+        fi
+        log "$TOUCH_DEV ($tname) turned $r: a raw finger at $tx,$ty landed at logical $lx,$ly"
+      else
+        log "$TOUCH_DEV ($tname) turned $r: a raw finger at $tx,$ty was not seen"
+      fi
+      sleep 3
+    done
+    [[ -n "$ROT" ]] && break
+  done
+fi
+if [[ -n "$ROT" ]]; then
+  read -r a0x a0y <<< "$(at 0.36 0.42)"
+  read -r b0x b0y <<< "$(at 0.48 0.42)"
+  read -r a1x a1y <<< "$(at 0.28 0.42)"
+  read -r b1x b1y <<< "$(at 0.56 0.42)"
+  had="$(count 'NEPINCH ended on=street')"
+  two_fingers "$a0x" "$a0y" "$b0x" "$b0y" "$a1x" "$a1y" "$b1x" "$b1y"
+  if out="$(wait_for 'NEPINCH ended on=street' 60 "$had")"; then
+    zin="$(field zoom "$out")"
+    log "pinched out: street zoom ${zin:-?}"
+    awk -v z="${zin:-0}" 'BEGIN{exit !(z >= 1.5)}' || fail "spreading two fingers did not zoom the street in (zoom ${zin:-?})"
+    sleep 4
+    shot 4a-street-pinched
+  else
+    fail "two fingers on the street were not a pinch"
+  fi
+  had="$(count 'NEPINCH ended on=street')"
+  two_fingers "$a1x" "$a1y" "$b1x" "$b1y" "$a0x" "$a0y" "$b0x" "$b0y"
+  if out="$(wait_for 'NEPINCH ended on=street' 60 "$had")"; then
+    zout="$(field zoom "$out")"
+    log "pinched in: street zoom ${zout:-?}"
+    awk -v a="${zin:-0}" -v b="${zout:-9}" 'BEGIN{exit !(b < a * 0.7)}' || fail "bringing two fingers together did not zoom the street out (zoom ${zin:-?} then ${zout:-?})"
+  else
+    fail "the second pinch on the street was not seen"
+  fi
+else
+  fail "raw finger events never landed where they were meant to"
+fi
+
+# 5. The tactical map: pinch it in, drag it, tap it to send a militiaman, close it.
+if xy="$(centre Playing '地图')"; then
+  had="$(count 'NEPAD screen=Map .*label="map"')"
+  # shellcheck disable=SC2086
+  adb shell input tap $xy
+  if mline="$(wait_for 'NEPAD screen=Map .*label="map"' 60 "$had")"; then
+    shot 5a-map
+    read -r mx0 my0 mx1 my1 <<< "$(sed -n 's/.*rect=\([-0-9]*\),\([-0-9]*\),\([-0-9]*\),\([-0-9]*\).*/\1 \2 \3 \4/p' <<< "$mline")"
+    log "map at logical $mx0,$my0 to $mx1,$my1"
+    # Shares of the map to screen pixels.
+    mat() { awk -v fx="$1" -v fy="$2" -v a="$mx0" -v b="$my0" -v c="$mx1" -v d="$my1" -v s="$SCALE" 'BEGIN{printf "%d %d\n", (a + (c - a) * fx) * s, (b + (d - b) * fy) * s}'; }
+    if [[ -n "$ROT" ]]; then
+      read -r a0x a0y <<< "$(mat 0.42 0.5)"
+      read -r b0x b0y <<< "$(mat 0.58 0.5)"
+      read -r a1x a1y <<< "$(mat 0.22 0.5)"
+      read -r b1x b1y <<< "$(mat 0.78 0.5)"
+      had="$(count 'NEMAP zoom=.* by=map')"
+      two_fingers "$a0x" "$a0y" "$b0x" "$b0y" "$a1x" "$a1y" "$b1x" "$b1y"
+      if out="$(wait_for 'NEMAP zoom=.* by=map' 60 "$had")"; then
+        mz="$(field zoom "$out")"
+        log "pinched the map: ${out##*NEMAP }"
+        awk -v z="${mz:-0}" 'BEGIN{exit !(z >= 2.0)}' || fail "spreading two fingers did not zoom the map in (zoom ${mz:-?})"
+        sleep 4
+        shot 5b-map-pinched
+      else
+        fail "two fingers on the map were not a pinch"
+      fi
+    fi
+    before_drag="$(lines 'NEMAP zoom=' | tail -n 1)"
+    read -r dx0 dy0 <<< "$(mat 0.5 0.5)"
+    read -r dx1 dy1 <<< "$(mat 0.62 0.5)"
+    read -r dx2 dy2 <<< "$(mat 0.80 0.5)"
+    had="$(count 'NEMAP zoom=.* by=drag')"
+    adb shell input motionevent DOWN "$dx0" "$dy0"
+    sleep 1
+    adb shell input motionevent MOVE "$dx1" "$dy1"
+    sleep 1
+    adb shell input motionevent MOVE "$dx2" "$dy2"
+    sleep 4
+    adb shell input motionevent UP "$dx2" "$dy2"
+    if out="$(wait_for 'NEMAP zoom=.* by=drag' 60 "$had")"; then
+      log "dragged the map: ${out##*NEMAP }"
+      [[ "$(field center "$out")" != "$(field center "$before_drag")" ]] || fail "dragging the map did not move it"
+    else
+      fail "a finger dragged across the map did not move it"
+    fi
+    had="$(count 'NEMAP order')"
+    read -r ox oy <<< "$(mat 0.45 0.45)"
+    adb shell input tap "$ox" "$oy"
+    if out="$(wait_for 'NEMAP order' 60 "$had")"; then
+      log "tapped the map: ${out##*NEMAP }"
+    else
+      fail "a tap on the map sent no militiaman"
+    fi
+    sleep 4
+    shot 5c-map-ordered
+    if xy="$(centre Map '关闭地图')"; then
+      had="$(count 'NEPAD screen=Playing')"
+      # shellcheck disable=SC2086
+      adb shell input tap $xy
+      wait_for 'NEPAD screen=Playing' 60 "$had" > /dev/null || fail "关闭地图 did not close the map"
+    else
+      fail "no NEPAD line for 关闭地图"
+    fi
+  else
+    fail "地图 did not open the map"
+  fi
+else
+  fail "no NEPAD line for 地图"
+fi
+sleep 4
+
+# 6. Back opens the pause menu. 界面大小 there goes round the five sizes, and the
+# screen's logical size follows; then Back goes on playing.
 had="$(count 'NEPAD screen=Paused')"
 adb shell input keyevent KEYCODE_BACK
 if wait_for 'NEPAD screen=Paused' 60 "$had" > /dev/null; then
-  shot 5-back-paused
+  shot 6-back-paused
+  for want in small:720 medium:620 large:540 huge:480 auto:; do
+    name="${want%%:*}"
+    tall="${want##*:}"
+    xy="$(centre Paused '界面大小[^"]*')" || { fail "no NEPAD line for 界面大小"; break; }
+    had_size="$(count "NESIZE picked=$name")"
+    had_pad="$(count 'NEPAD screen=Paused')"
+    # shellcheck disable=SC2086
+    adb shell input tap $xy
+    wait_for "NESIZE picked=$name" 60 "$had_size" > /dev/null || { fail "界面大小 did not move on to $name"; break; }
+    if [[ -n "$tall" ]]; then
+      wait_for 'NEPAD screen=Paused' 60 "$had_pad" > /dev/null || fail "the pause menu was not laid out again at $name"
+      rescale
+      log "size $name: logical ${LW}x${LH}, scale $SCALE"
+      [[ "$LH" == "$tall" ]] || fail "size $name came to ${LW}x${LH}, not $tall tall"
+      if [[ "$name" == small || "$name" == huge ]]; then shot "6-size-$name"; fi
+    else
+      sleep 6
+      rescale
+      log "size auto: logical ${LW}x${LH}"
+    fi
+  done
+  # The controls page is taller than this screen: a finger drags it up, and
+  # Back goes back to the pause menu.
+  if xy="$(centre Paused '操作与按键说明')"; then
+    had="$(count 'NEPAD screen=Controls')"
+    # shellcheck disable=SC2086
+    adb shell input tap $xy
+    if wait_for 'NEPAD screen=Controls' 60 "$had" > /dev/null; then
+      sleep 3
+      shot 6-controls
+      read -r sx0 sy0 <<< "$(at 0.5 0.72)"
+      read -r sx1 sy1 <<< "$(at 0.5 0.55)"
+      read -r sx2 sy2 <<< "$(at 0.5 0.30)"
+      had="$(count 'NESCROLL')"
+      adb shell input motionevent DOWN "$sx0" "$sy0"
+      sleep 1
+      adb shell input motionevent MOVE "$sx1" "$sy1"
+      sleep 1
+      adb shell input motionevent MOVE "$sx2" "$sy2"
+      sleep 3
+      adb shell input motionevent UP "$sx2" "$sy2"
+      if out="$(wait_for 'NESCROLL' 60 "$had")"; then
+        log "dragged the controls page: ${out##*NESCROLL }"
+        [[ "$(field y "$out")" != "0" ]] || fail "dragging the controls page did not scroll it"
+        sleep 3
+        shot 6-controls-scrolled
+      else
+        fail "a finger dragged across the controls page did not scroll it"
+      fi
+      had="$(count 'NEPAD screen=Paused')"
+      adb shell input keyevent KEYCODE_BACK
+      wait_for 'NEPAD screen=Paused' 60 "$had" > /dev/null || fail "Back on the controls page did not go back to the pause menu"
+    else
+      fail "tapping 操作与按键说明 did not open it"
+    fi
+  else
+    fail "no NEPAD line for 操作与按键说明"
+  fi
   had="$(count 'NEPAD screen=Playing')"
   adb shell input keyevent KEYCODE_BACK
   wait_for 'NEPAD screen=Playing' 60 "$had" > /dev/null || fail "Back on the pause menu did not go back to the game"
@@ -196,7 +479,7 @@ fi
 sleep 6
 before="$(lines 'NEPERF' | tail -n 1)"
 
-# 5. Thumb on the stick: down in its middle, push up for 50 s, then right for 30 s.
+# 7. Thumb on the stick: down in its middle, push up for 50 s, then right for 30 s.
 if xy="$(centre Playing stick)"; then
   read -r cx cy <<< "$xy"
   push="$(awk -v s="$SCALE" 'BEGIN{printf "%d", 50*s}')"
@@ -205,7 +488,7 @@ if xy="$(centre Playing stick)"; then
   adb shell input motionevent MOVE "$cx" "$((cy - push / 2))"
   adb shell input motionevent MOVE "$cx" "$((cy - push))"
   sleep 50
-  shot 6-walking
+  shot 7-walking
   adb shell input motionevent MOVE "$((cx + push))" "$cy"
   sleep 30
   adb shell input motionevent UP "$((cx + push))" "$cy"
@@ -214,9 +497,9 @@ else
 fi
 sleep 10
 after="$(lines 'NEPERF' | tail -n 1)"
-shot 7-walked
+shot 7b-walked
 
-# 6. Home: the game saves and pauses. Open it again as the launcher does: the
+# 8. Home: the game saves and pauses. Open it again as the launcher does: the
 # same process, on the pause menu, still drawing.
 had_paused="$(count 'NEPAD screen=Paused')"
 adb shell input keyevent KEYCODE_HOME
@@ -252,7 +535,7 @@ sleep 6
 shot 10-playing-again
 
 adb logcat -d > "$OUT/logcat.txt" || true
-lines 'NEPERF|NEPAD|NESCALE|NEAIM|NELIFE|NEBACK' | grep -v RustStdoutStderr > "$OUT/northeast-lines.txt" || true
+lines 'NEPERF|NEPAD|NESCALE|NESIZE|NESCROLL|NEAIM|NEFINGER|NEPINCH|NEMAP|NELIFE|NEBACK' | grep -v RustStdoutStderr > "$OUT/northeast-lines.txt" || true
 log "before walking: ${before##*NEPERF }"
 log "after walking:  ${after##*NEPERF }"
 
