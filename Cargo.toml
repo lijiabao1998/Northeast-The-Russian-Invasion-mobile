@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/sim", "crates/game", "crates/mobile"]
+members = ["crates/sim", "crates/net", "crates/game", "crates/mobile"]
 # A plain cargo build is the desktop game. crates/mobile is built for Android only
 # (cargo ndk ... -p northeast_android); building it here too would turn on its
 # Android features in Bevy and rebuild all of Bevy for the desktop.
-default-members = ["crates/sim", "crates/game"]
+default-members = ["crates/sim", "crates/net", "crates/game"]
 resolver = "2"
 
 [workspace.package]
