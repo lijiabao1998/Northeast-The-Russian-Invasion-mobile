@@ -8,9 +8,9 @@
 #   4. pinch the street view with two fingers, out and back in;
 #   5. open the tactical map: pinch it, drag it, tap it to send a militiaman,
 #      and close it;
-#   6. press Back: the pause menu opens; go through the five 界面大小 sizes there,
-#      then open 操作与按键说明 and drag it up with a finger (it scrolls)
-#      and see the screen's logical size follow; Back again: the game goes on;
+#   6. press Back: the pause menu opens; go through the five 界面大小 sizes there
+#      and see the screen's logical size follow; open 操作与按键说明 and drag it
+#      up with a finger (it scrolls); Back again: the game goes on;
 #   7. walk with the stick;
 #   8. press Home: the game saves and pauses; open it again from the launcher:
 #      the same process comes back to the pause menu and draws again.
@@ -96,12 +96,28 @@ TMAX_Y=0
 ROT=""
 NAT_W=360
 NAT_H=800
-find_touch() {
-  read -r TOUCH_DEV TMAX_X TMAX_Y <<< "$(adb shell getevent -pl 2>/dev/null | tr -d '\r' | awk '
-    /^add device/ { dev = $NF }
-    /ABS_MT_POSITION_X/ && !done { for (i = 1; i <= NF; i++) if ($i == "max") { mx = $(i + 1); sub(",", "", mx) }; xdev = dev }
-    /ABS_MT_POSITION_Y/ && !done && dev == xdev { for (i = 1; i <= NF; i++) if ($i == "max") { my = $(i + 1); sub(",", "", my) }; print dev, mx, my; done = 1 }')"
-  [[ -n "$TOUCH_DEV" && "${TMAX_X:-0}" -gt 0 && "${TMAX_Y:-0}" -gt 0 ]]
+# Every multi-touch screen, one a line: "<device> <max x> <max y> <name>". The
+# emulator has one for each display it could have; the first display's (a name
+# ending in _1, or no number) comes first.
+list_touch() {
+  adb shell getevent -pl 2>/dev/null | tr -d '\r' | awk '
+    function flush() { if (dev != "" && mx > 0 && my > 0) { r = (name ~ /_1$/ || name !~ /_[0-9]+$/) ? 0 : 1; print r, dev, mx, my, name } }
+    /^add device/ { flush(); dev = $NF; mx = 0; my = 0; name = "" }
+    /^ *name:/ { name = $0; sub(/^ *name: *"?/, "", name); sub(/"$/, "", name); gsub(/ /, "_", name) }
+    /ABS_MT_POSITION_X/ { for (i = 1; i <= NF; i++) if ($i == "max") { mx = $(i + 1); sub(",", "", mx) } }
+    /ABS_MT_POSITION_Y/ { for (i = 1; i <= NF; i++) if ($i == "max") { my = $(i + 1); sub(",", "", my) } }
+    END { flush() }' | sort -s -k1,1n | cut -d' ' -f2- || true
+}
+# Writing to a touch screen needs root: the google_apis images give adb root
+# (`adb root` before the run); failing that, `su 0`.
+RAW_SU=0
+raw_ok() {
+  [[ "$(adb shell id -u 2>/dev/null | tr -d '\r')" == 0 ]] && return 0
+  if [[ "$(adb shell su 0 id -u 2>/dev/null | tr -d '\r')" == 0 ]]; then RAW_SU=1; return 0; fi
+  return 1
+}
+rawsh() {
+  if [[ "$RAW_SU" == 1 ]]; then adb shell "su 0 sh -c \"$1\"" || true; else adb shell "$1" || true; fi
 }
 # Sideways screen pixels to the touch screen's numbers, turned one way (a) or the other (b).
 dev_xy() {
@@ -118,7 +134,7 @@ lift_all() { ev 3 47 0; ev 3 57 -1; ev 3 47 1; ev 3 57 -1; ev 1 330 0; syn; }
 raw_tap() {
   local dx dy
   read -r dx dy <<< "$(dev_xy "$1" "$2" "$3")"
-  adb shell "$(put 0 700 "$dx" "$dy")$(ev 1 330 1)$(syn) sleep 0.5; $(ev 3 47 0)$(ev 3 57 -1)$(ev 1 330 0)$(syn)"
+  rawsh "$(put 0 700 "$dx" "$dy")$(ev 1 330 1)$(syn) sleep 0.5; $(ev 3 47 0)$(ev 3 57 -1)$(ev 1 330 0)$(syn)"
 }
 # Two fingers: down at ($1,$2) and ($3,$4), moved in six steps to ($5,$6) and
 # ($7,$8), held a few seconds (the emulator draws a frame a second or two) and
@@ -137,7 +153,7 @@ two_fingers() {
     cmd+="$(ev 3 47 0)$(ev 3 53 "$adx")$(ev 3 54 "$ady")$(ev 3 47 1)$(ev 3 53 "$bdx")$(ev 3 54 "$bdy")$(syn) sleep 0.6; "
   done
   cmd+="sleep 5; $(lift_all)"
-  adb shell "$cmd"
+  rawsh "$cmd"
 }
 
 # A small phone held sideways keeps SwiftShader quick: 800×360 pixels, which the
@@ -146,6 +162,11 @@ two_fingers() {
 # 1200×540 the first frames took up to 7.6 s.
 adb wait-for-device
 adb shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done'
+# Raw touch events (two fingers, step 4) are written as root. adbd restarts.
+adb root > /dev/null 2>&1 || true
+sleep 3
+adb wait-for-device
+for _ in $(seq 30); do adb shell true > /dev/null 2>&1 && break; sleep 1; done
 adb shell wm size 360x800
 adb shell wm density 240
 adb shell settings put system accelerometer_rotation 0
@@ -255,27 +276,34 @@ fi
 
 # 4. Two fingers on the street: spread apart, the view zooms in; together again,
 # out. First one finger, to learn which way the touch screen is turned.
-if find_touch; then
-  log "touch screen $TOUCH_DEV, 0..$TMAX_X by 0..$TMAX_Y"
-  read -r tx ty <<< "$(at 0.30 0.30)"
-  for r in a b; do
-    had="$(count 'NEFINGER down')"
-    raw_tap "$tx" "$ty" "$r"
-    if got="$(wait_for 'NEFINGER down' 40 "$had")"; then
-      read -r lx ly <<< "$(sed -n 's/.*at=\([-0-9]*\),\([-0-9]*\).*/\1 \2/p' <<< "$got")"
-      if awk -v gx="$lx" -v gy="$ly" -v x="$tx" -v y="$ty" -v s="$SCALE" 'BEGIN{exit !((gx - x / s) ^ 2 + (gy - y / s) ^ 2 < 400)}'; then
-        ROT="$r"
-        log "a raw finger at $tx,$ty landed at logical $lx,$ly (turned $r)"
-        break
-      fi
-      log "turned $r, a raw finger at $tx,$ty landed at logical $lx,$ly"
-    else
-      log "turned $r, a raw finger at $tx,$ty was not seen"
-    fi
-    sleep 4
-  done
-else
+mapfile -t SCREENS < <(list_touch | head -n 4)
+if (( ${#SCREENS[@]} == 0 )); then
   fail "no multi-touch screen in getevent"
+elif ! raw_ok; then
+  fail "no root to write raw touch events (adb root and su 0 both refused)"
+else
+  log "touch screens: ${SCREENS[*]} (su: $RAW_SU)"
+  read -r tx ty <<< "$(at 0.30 0.30)"
+  for screen in "${SCREENS[@]}"; do
+    read -r TOUCH_DEV TMAX_X TMAX_Y tname <<< "$screen"
+    for r in a b; do
+      had="$(count 'NEFINGER down')"
+      raw_tap "$tx" "$ty" "$r"
+      if got="$(wait_for 'NEFINGER down' 20 "$had")"; then
+        read -r lx ly <<< "$(sed -n 's/.*at=\([-0-9]*\),\([-0-9]*\).*/\1 \2/p' <<< "$got")"
+        if awk -v gx="$lx" -v gy="$ly" -v x="$tx" -v y="$ty" -v s="$SCALE" 'BEGIN{exit !((gx - x / s) ^ 2 + (gy - y / s) ^ 2 < 400)}'; then
+          ROT="$r"
+          log "a raw finger at $tx,$ty on $TOUCH_DEV ($tname) landed at logical $lx,$ly (turned $r)"
+          break
+        fi
+        log "$TOUCH_DEV ($tname) turned $r: a raw finger at $tx,$ty landed at logical $lx,$ly"
+      else
+        log "$TOUCH_DEV ($tname) turned $r: a raw finger at $tx,$ty was not seen"
+      fi
+      sleep 3
+    done
+    [[ -n "$ROT" ]] && break
+  done
 fi
 if [[ -n "$ROT" ]]; then
   read -r a0x a0y <<< "$(at 0.36 0.42)"
