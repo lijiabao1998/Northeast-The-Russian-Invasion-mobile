@@ -3063,4 +3063,17 @@ pub fn sync_hud(
             }
         }
     }
+    // On a phone, words naming keys it has no button for name the buttons.
+    if crate::touch_wanted() {
+        for (_, mut text, _, _) in &mut q {
+            if let Some(said) = crate::touch::phone_words(&text.0) {
+                text.0 = said;
+            }
+        }
+        for mut pt in &mut pause_txt {
+            if let Some(said) = crate::touch::phone_words(&pt.0) {
+                pt.0 = said;
+            }
+        }
+    }
 }

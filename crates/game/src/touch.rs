@@ -197,6 +197,46 @@ pub fn stick_keys(push: Vec2) -> Vec<KeyCode> {
     keys
 }
 
+/// Words for keys a phone has no button for, and what the HUD says instead on a
+/// phone. The rules (`crates/sim`) name the desktop's keys; the keys with a button
+/// of their own (E, J, T, V…) stay, since each button shows its key. Applied in
+/// order, so a longer phrase goes before a shorter one inside it.
+const PHONE_WORDS: &[(&str, &str)] = &[
+    ("按 Space 上楼 / Ctrl 下楼", "按上楼 / 下楼"),
+    ("Space 上楼 · Ctrl 下楼", "上楼 · 下楼"),
+    ("Space/Ctrl 切换楼层", "按上楼/下楼切换楼层"),
+    ("Space/Ctrl去楼梯换层", "去楼梯按上楼/下楼换层"),
+    ("沿楼梯 Space 上楼", "沿楼梯按上楼"),
+    ("Space上楼", "上楼"),
+    ("（按 Space）", "（按上楼）"),
+    ("⏸ 已暂停 | P/Space 继续", "⏸ 已暂停 | 点此继续"),
+    ("| 暂停 P", "| 暂停"),
+    ("WASD 移动视角", "摇杆移动视角"),
+    ("右键指挥民兵", "民兵键派民兵"),
+    (" · Home 复位", ""),
+    ("P/Space 继续", "点左上角继续"),
+    ("右键点击地面或地图指派民兵", "点地面再按民兵，或在地图上点一下，指派民兵"),
+    ("右键下达战术机动指令", "点地面再按民兵下达战术机动指令"),
+    ("Backspace 删掉", "更多里的删手机删掉"),
+    ("Backspace 删", "更多里删手机"),
+    ("（Backspace）", "（更多里的删手机）"),
+    ("Backspace", "删手机"),
+];
+
+/// `text` with the phone's words, if it names a key the phone has no button for.
+pub fn phone_words(text: &str) -> Option<String> {
+    if !PHONE_WORDS.iter().any(|(key, _)| text.contains(key)) {
+        return None;
+    }
+    let mut out = text.to_string();
+    for (key, say) in PHONE_WORDS {
+        if out.contains(key) {
+            out = out.replace(key, say);
+        }
+    }
+    Some(out)
+}
+
 /// The living soldier nearest `at`, within `reach` metres: (id, where he is).
 pub fn soldier_near(sim: &sim::survival::WorldSim, at: P2, reach: f32) -> Option<(u32, P2)> {
     sim.squads
@@ -1004,5 +1044,18 @@ mod tests {
         assert_eq!(stick_keys(Vec2::new(-r, r) * 0.7), vec![KeyCode::KeyS, KeyCode::KeyA]);
         // A little off straight up is still straight up.
         assert_eq!(stick_keys(Vec2::new(r * 0.3, -r)), vec![KeyCode::KeyW]);
+    }
+
+    #[test]
+    fn the_phone_names_its_buttons_and_says_it_once() {
+        assert_eq!(phone_words("按 E 开门"), None);
+        let said = phone_words("走到室内金色楼梯口再按 Space 上楼 / Ctrl 下楼。").unwrap();
+        assert_eq!(said, "走到室内金色楼梯口再按上楼 / 下楼。");
+        let said = phone_words("手机在身上（有民兵的消息，Backspace 删）").unwrap();
+        assert_eq!(said, "手机在身上（有民兵的消息，更多里删手机）");
+        // What it says names no key, so saying it again changes nothing.
+        for (_, say) in PHONE_WORDS {
+            assert_eq!(phone_words(say), None, "{say}");
+        }
     }
 }
