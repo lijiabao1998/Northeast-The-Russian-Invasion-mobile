@@ -25,9 +25,14 @@
 //! in CI, at a frame every two seconds). Only the pointer moves: the game's mouse
 //! buttons are not pressed.
 //!
+//! Two fingers off the pad pinch: the street view zooms, or the tactical map does
+//! when it is up. On the map one finger drags it and a tap sends a militiaman
+//! there. A pinch starting just after a tap takes back the aim that tap set.
+//!
 //! Every time the screen changes, the rectangles of the buttons on it go to the log
 //! as `NEPAD` lines, so the emulator check in CI knows where to tap; a new aim goes
-//! to the log as a `NEAIM` line.
+//! to the log as a `NEAIM` line, a pinch as `NEPINCH`, and what the fingers did to
+//! the map as `NEMAP`.
 
 use bevy::{
     camera::RenderTarget,
@@ -47,7 +52,12 @@ use bevy::{
 };
 use sim::{geom::P2, interior::FLOOR_H};
 
-use crate::{map_ui::TacticalMap, menu_ui::MenuScreen, play::PlayState, Eye};
+use crate::{
+    map_ui::{MapImage, TacticalMap},
+    menu_ui::MenuScreen,
+    play::PlayState,
+    Eye,
+};
 
 /// How far the stick's knob can travel from where the thumb came down, in logical pixels.
 pub const STICK_RADIUS: f32 = 56.0;
@@ -69,6 +79,28 @@ const GAP: f32 = 6.0;
 const ROWS: f32 = 4.0;
 const PAD_BOTTOM: f32 = 10.0;
 pub const ABOVE_PAD: f32 = PAD_BOTTOM + ROWS * BTN + (ROWS - 1.0) * GAP + 10.0;
+
+/// The game's own keys (菜单, 地图, 快进, 放大, 缩小): a row in the top right corner,
+/// under the temperature, this far from the top.
+const SIDE_TOP: f32 = 76.0;
+const SIDE_BTN: Vec2 = Vec2::new(52.0, 38.0);
+
+/// Where play.rs puts the HUD's boxes (logical pixels from the bottom, or from the
+/// top for the temperature); `stack_hud` moves them up from there as they need.
+const STATS_BOTTOM: f32 = 34.0;
+const RADIO_BOTTOM: f32 = 74.0;
+const PROMPT_BOTTOM: f32 = 124.0;
+const TOP_RIGHT_TOP: f32 = 20.0;
+
+/// Where the mouse pointer goes when a finger stops pressing and starts scrolling:
+/// nowhere on the screen, so it lifts over no button.
+const OFF_SCREEN: Vec2 = Vec2::new(-100.0, -100.0);
+
+/// A finger on the map that moves less than this (logical pixels) is a tap.
+const TAP_SLOP: f32 = 14.0;
+
+/// The street view's zoom, as the mouse wheel has it.
+const EYE_ZOOM: (f32, f32) = (0.12, 3.0);
 
 /// A tap this near a soldier (metres on the ground) aims at him, and keeps aiming
 /// at him as he moves.
@@ -92,6 +124,7 @@ const KINDS: [KeyCode; 8] = [
 
 pub fn install(app: &mut App) {
     app.init_resource::<TouchPad>()
+        .init_resource::<Gestures>()
         .init_resource::<TouchAim>()
         .insert_resource(PointerInputSettings { is_touch_enabled: false, is_mouse_enabled: true })
         .add_systems(Startup, spawn_pad)
@@ -102,8 +135,11 @@ pub fn install(app: &mut App) {
             (read_fingers, press_keys).chain().after(InputSystems).before(bevy::picking::PickingSystems::ProcessInput),
         )
         .add_systems(Update, resolve_aim.before(crate::play::step_play))
+        .add_systems(Update, apply_gestures.before(crate::map_ui::MapUpdate).after(crate::play::step_play))
         .add_systems(Update, save_when_hidden)
-        .add_systems(Update, (show_pad, show_context, move_knob, draw_aim, log_buttons).after(crate::play::step_play));
+        .add_systems(Update, scroll_menus)
+        .add_systems(Update, (show_pad, show_context, move_knob, draw_aim, log_buttons).after(crate::play::step_play))
+        .add_systems(PostUpdate, stack_hud.after(bevy::ui::UiSystems::Layout));
 }
 
 /// A finger on the screen, or the left mouse button standing in for one.
@@ -155,6 +191,92 @@ pub struct TouchPad {
     /// The pointer was pressed this frame; a lift in the same frame waits here.
     pressed_now: bool,
     release_next: bool,
+    /// The pointer finger came down since the last frame: the aim it sets can be
+    /// taken back by a pinch.
+    aim_began: bool,
+}
+
+/// Two fingers off the pad, and where they are.
+#[derive(Clone, Copy, Debug)]
+struct Pinch {
+    ids: [u64; 2],
+    at: [Vec2; 2],
+    on_map: bool,
+}
+
+impl Pinch {
+    fn spread(&self) -> f32 {
+        self.at[0].distance(self.at[1])
+    }
+    fn middle(&self) -> Vec2 {
+        (self.at[0] + self.at[1]) * 0.5
+    }
+}
+
+/// One finger on the map: it drags the map, or if it barely moves, it is a tap.
+#[derive(Clone, Copy, Debug)]
+struct MapFinger {
+    finger: Finger,
+    from: Vec2,
+    last: Vec2,
+    moved: bool,
+}
+
+/// What the fingers did to the views since the last frame, for `apply_gestures`.
+#[derive(Resource, Debug)]
+pub struct Gestures {
+    /// Off-pad fingers that are down, and where.
+    off_pad: Vec<(u64, Vec2)>,
+    pinch: Option<Pinch>,
+    /// Fingers left over from a pinch: ignored until they lift.
+    spent: Vec<u64>,
+    map_finger: Option<MapFinger>,
+    /// Zoom by this much about `zoom_at` (1: none).
+    zoom_by: f32,
+    zoom_at: Vec2,
+    /// Drag the map this far (screen, logical pixels).
+    drag: Vec2,
+    /// A tap on the map, to send a militiaman.
+    map_tap: Option<Vec2>,
+    /// A pinch began: take back the aim the first finger set.
+    undo_aim: bool,
+    /// A pinch or a drag ended: log where the view came to.
+    ended: Option<&'static str>,
+    /// In a menu: the finger that may drag a card that scrolls.
+    menu_finger: Option<MapFinger>,
+    /// Scroll the open menu this far down the screen (logical pixels).
+    menu_scroll: f32,
+    /// A finger that scrolled a menu lifted: log where the menu came to.
+    scrolled: bool,
+}
+
+impl Default for Gestures {
+    fn default() -> Self {
+        Gestures {
+            off_pad: Vec::new(),
+            pinch: None,
+            spent: Vec::new(),
+            map_finger: None,
+            zoom_by: 1.0,
+            zoom_at: Vec2::ZERO,
+            drag: Vec2::ZERO,
+            map_tap: None,
+            menu_finger: None,
+            menu_scroll: 0.0,
+            scrolled: false,
+            undo_aim: false,
+            ended: None,
+        }
+    }
+}
+
+/// How much two fingers that went from `before` to `now` apart zoom.
+pub fn pinch_zoom(before: f32, now: f32) -> f32 {
+    if before < 1.0 || now < 1.0 {
+        1.0
+    } else {
+        now / before
+    }
 }
 
 /// Where the guns, throws and orders go when the fingers are doing the work.
@@ -169,6 +291,8 @@ pub struct TouchAim {
     pub fire: bool,
     /// 民兵 was tapped: send one of them to the aim. `play.rs` clears it.
     pub militia: bool,
+    /// The aim before the finger now down set it, in case a pinch takes it back.
+    before: Option<(Option<P2>, Option<u32>)>,
 }
 
 /// The keys the stick presses: up, down, left and right of the screen, the way
@@ -215,7 +339,7 @@ const PHONE_WORDS: &[(&str, &str)] = &[
     ("右键指挥民兵", "民兵键派民兵"),
     (" · Home 复位", ""),
     ("P/Space 继续", "点左上角继续"),
-    ("右键点击地面或地图指派民兵", "点地面再按民兵，或在地图上点一下，指派民兵"),
+    ("右键点击地面或地图指派民兵", "点地面再按民兵派人"),
     ("右键下达战术机动指令", "点地面再按民兵下达战术机动指令"),
     ("Backspace 删掉", "更多里的删手机删掉"),
     ("Backspace 删", "更多里删手机"),
@@ -272,6 +396,10 @@ struct InDrawer;
 /// The ring on the ground where the aim is.
 #[derive(Component)]
 struct AimRing;
+
+/// The row of the game's own keys in the top right corner.
+#[derive(Component)]
+struct SideRow;
 
 /// One button.
 #[derive(Component, Clone, Copy)]
@@ -459,8 +587,8 @@ fn spawn_pad(mut commands: Commands, assets: Res<AssetServer>) {
     }
     commands.entity(root).add_child(drawer);
 
-    // The game's own keys in a column on the right edge, under the clock and above
-    // the big buttons.
+    // The game's own keys in a row in the top right corner, under the temperature,
+    // clear of the big buttons however short the screen.
     let side: [(&str, PadButton); 5] = [
         ("菜单", PadButton::Key(KeyCode::Escape)),
         ("地图", PadButton::Key(KeyCode::KeyM)),
@@ -468,24 +596,25 @@ fn spawn_pad(mut commands: Commands, assets: Res<AssetServer>) {
         ("放大", PadButton::Zoom(1.0)),
         ("缩小", PadButton::Zoom(-1.0)),
     ];
-    let column = commands
+    let row = commands
         .spawn((
+            SideRow,
             Node {
                 position_type: PositionType::Absolute,
                 right: Val::Px(10.0),
-                top: Val::Px(130.0),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(GAP),
+                top: Val::Px(SIDE_TOP),
+                flex_direction: FlexDirection::Row,
+                column_gap: Val::Px(GAP),
                 ..default()
             },
             Pickable::IGNORE,
         ))
         .id();
     for (label, what) in side {
-        let b = spawn_button(&mut commands, &font, label, what, Vec2::new(54.0, 36.0), Look::Plain);
-        commands.entity(column).add_child(b);
+        let b = spawn_button(&mut commands, &font, label, what, SIDE_BTN, Look::Plain);
+        commands.entity(row).add_child(b);
     }
-    commands.entity(root).add_child(column);
+    commands.entity(root).add_child(row);
 }
 
 fn spawn_button(commands: &mut Commands, font: &Handle<Font>, label: &str, what: PadButton, size: Vec2, look: Look) -> Entity {
@@ -523,10 +652,14 @@ fn spawn_button(commands: &mut Commands, font: &Handle<Font>, label: &str, what:
         .id()
 }
 
-/// A node's rectangle on screen, in logical pixels (the units touches come in).
+/// A node's rectangle on screen, in logical pixels (the units touches come in),
+/// shrunk as its panel is (`fit::FitToScreen`).
 fn node_rect(node: &ComputedNode, at: &UiGlobalTransform) -> Rect {
     let inv = node.inverse_scale_factor();
-    Rect::from_center_size(at.translation * inv, node.size() * inv)
+    let half = node.size() * 0.5;
+    let a = at.transform_point2(-half) * inv;
+    let b = at.transform_point2(half) * inv;
+    Rect::from_corners(a, b)
 }
 
 /// What a finger coming down, moving or lifting does.
@@ -548,7 +681,23 @@ fn read_fingers(
     live: Res<Touches>,
     mut pointer: MessageWriter<PointerInput>,
     mut pad: ResMut<TouchPad>,
+    mut gest: ResMut<Gestures>,
+    views: (
+        Option<Res<MenuScreen>>,
+        Option<Res<TacticalMap>>,
+        Option<Single<(&ComputedNode, &UiGlobalTransform, &InheritedVisibility), With<MapImage>>>,
+    ),
 ) {
+    let (screen, map, map_img) = views;
+    let playing = screen.as_deref().is_none_or(|s| *s == MenuScreen::Playing);
+    let map_open = playing && map.as_ref().is_some_and(|m| m.open);
+    let map_rect = map_img.as_ref().filter(|m| m.2.get()).map(|m| node_rect(m.0, m.1));
+    if !playing {
+        gest.pinch = None;
+        gest.map_finger = None;
+    } else {
+        gest.menu_finger = None;
+    }
     // The mouse pointer, moved by a finger that is not on the pad.
     let target = window.as_ref().and_then(|w| RenderTarget::Window(WindowRef::Primary).normalize(Some(w.0)));
     let mut send = |action: PointerAction, at: Vec2| {
@@ -624,6 +773,47 @@ fn read_fingers(
                         }
                     }
                 }
+                // A second finger off the pad, while the first is still down: a pinch.
+                if let Finger::Touch(id) = finger {
+                    // Where each finger lands: the emulator check places its fingers
+                    // with raw events and makes sure they land where it meant.
+                    info!("NEFINGER down id={id} at={:.0},{:.0} pad={on_pad}", at.x, at.y);
+                    if !on_pad {
+                        gest.off_pad.retain(|(f, _)| *f != id);
+                        gest.off_pad.push((id, at));
+                        let other = gest
+                            .off_pad
+                            .iter()
+                            .find(|(f, _)| *f != id && !gest.spent.contains(f))
+                            .copied();
+                        if playing && gest.pinch.is_none() {
+                            if let Some((first, first_at)) = other {
+                                let on_map = map_open;
+                                gest.pinch = Some(Pinch { ids: [first, id], at: [first_at, at], on_map });
+                                gest.map_finger = None;
+                                if !on_map {
+                                    gest.undo_aim = true;
+                                    pad.aim_screen = None;
+                                }
+                                info!("NEPINCH began on={}", if on_map { "map" } else { "street" });
+                                continue;
+                            }
+                        }
+                        if gest.pinch.is_some_and(|p| !p.ids.contains(&id)) {
+                            // A third finger: left out.
+                            gest.spent.push(id);
+                            continue;
+                        }
+                    }
+                }
+                // On the map, one finger drags it or taps it.
+                if map_open && !on_pad && gest.map_finger.is_none() && map_rect.is_some_and(|r| r.contains(at)) {
+                    gest.map_finger = Some(MapFinger { finger, from: at, last: at, moved: false });
+                }
+                // In a menu, the finger also drags a card that scrolls.
+                if !playing && gest.menu_finger.is_none() && matches!(finger, Finger::Touch(_)) {
+                    gest.menu_finger = Some(MapFinger { finger, from: at, last: at, moved: false });
+                }
                 match finger {
                     Finger::Mouse => {
                         pad.mouse_on_pad = on_pad;
@@ -639,6 +829,7 @@ fn read_fingers(
                             pad.pointer_at = at;
                             pad.pressed_now = true;
                             pad.aim_screen = Some(at);
+                            pad.aim_began = true;
                             send(PointerAction::Move { delta }, at);
                             send(PointerAction::Press(PointerButton::Primary), at);
                         }
@@ -648,6 +839,66 @@ fn read_fingers(
             Phase::Move => {
                 if pad.stick_finger == Some(finger) {
                     pad.stick = (at - pad.stick_origin).clamp_length_max(STICK_RADIUS);
+                }
+                let mut gesture = false;
+                if let Finger::Touch(id) = finger {
+                    if let Some(f) = gest.off_pad.iter_mut().find(|(f, _)| *f == id) {
+                        f.1 = at;
+                    }
+                    if let Some(mut p) = gest.pinch.filter(|p| p.ids.contains(&id)) {
+                        let (spread, middle) = (p.spread(), p.middle());
+                        p.at[usize::from(p.ids[1] == id)] = at;
+                        gest.zoom_by *= pinch_zoom(spread, p.spread());
+                        gest.zoom_at = p.middle();
+                        if p.on_map {
+                            gest.drag += p.middle() - middle;
+                        }
+                        gest.pinch = Some(p);
+                        gesture = true;
+                    }
+                    if gest.spent.contains(&id) {
+                        gesture = true;
+                    }
+                }
+                let g = &mut *gest;
+                if let Some(m) = g.map_finger.as_mut().filter(|m| m.finger == finger) {
+                    if !m.moved && at.distance(m.from) > TAP_SLOP {
+                        m.moved = true;
+                        g.drag += at - m.from;
+                        m.last = at;
+                    } else if m.moved {
+                        g.drag += at - m.last;
+                        m.last = at;
+                    }
+                }
+                let mut began_scroll = false;
+                if let Some(m) = g.menu_finger.as_mut().filter(|m| m.finger == finger) {
+                    if !m.moved && at.distance(m.from) > TAP_SLOP {
+                        m.moved = true;
+                        began_scroll = true;
+                        g.menu_scroll += at.y - m.from.y;
+                        m.last = at;
+                    } else if m.moved {
+                        g.menu_scroll += at.y - m.last.y;
+                        m.last = at;
+                    }
+                    gesture |= m.moved;
+                }
+                // A finger that scrolls a menu presses nothing: its press is taken off
+                // every button, so lifting it does not click the one under it.
+                if began_scroll && matches!(finger, Finger::Touch(id) if pad.pointer_finger == Some(id)) {
+                    pad.pointer_finger = None;
+                    let delta = OFF_SCREEN - pad.pointer_at;
+                    pad.pointer_at = OFF_SCREEN;
+                    send(PointerAction::Move { delta }, OFF_SCREEN);
+                    if pad.pressed_now {
+                        pad.release_next = true;
+                    } else {
+                        send(PointerAction::Release(PointerButton::Primary), OFF_SCREEN);
+                    }
+                }
+                if gesture {
+                    continue;
                 }
                 if finger == Finger::Mouse && pad.mouse_aiming {
                     pad.aim_screen = Some(at);
@@ -663,6 +914,21 @@ fn read_fingers(
                 if pad.stick_finger == Some(finger) {
                     pad.stick_finger = None;
                     pad.stick = Vec2::ZERO;
+                }
+                if let Finger::Touch(id) = finger {
+                    lift(&mut gest, id);
+                }
+                if let Some(m) = gest.menu_finger.filter(|m| m.finger == finger) {
+                    gest.menu_finger = None;
+                    gest.scrolled |= m.moved;
+                }
+                if let Some(m) = gest.map_finger.filter(|m| m.finger == finger) {
+                    gest.map_finger = None;
+                    if m.moved {
+                        gest.ended = Some("drag");
+                    } else if map_open {
+                        gest.map_tap = Some(m.from);
+                    }
                 }
                 pad.held.retain(|(f, _)| *f != finger);
                 pad.fire_fingers.retain(|f| *f != finger);
@@ -691,6 +957,16 @@ fn read_fingers(
     }
     pad.held.retain(|(f, _)| !gone(f));
     pad.fire_fingers.retain(|f| !gone(f));
+    let lost: Vec<u64> = gest.off_pad.iter().map(|(f, _)| *f).filter(|f| !down.contains(f)).collect();
+    for id in lost {
+        lift(&mut gest, id);
+    }
+    if gest.map_finger.as_ref().is_some_and(|m| gone(&m.finger)) {
+        gest.map_finger = None;
+    }
+    if gest.menu_finger.as_ref().is_some_and(|m| gone(&m.finger)) {
+        gest.menu_finger = None;
+    }
     if pad.pointer_finger.is_some_and(|id| gone(&Finger::Touch(id))) {
         pad.pointer_finger = None;
         if pad.pressed_now {
@@ -703,6 +979,79 @@ fn read_fingers(
     // With touch on, the left mouse button is a finger: it aims and presses the
     // pad's buttons, and never fires by itself.
     mouse.reset(MouseButton::Left);
+}
+
+/// A finger off the pad lifted: it leaves a pinch (the other finger is left over
+/// until it lifts too).
+fn lift(gest: &mut Gestures, id: u64) {
+    gest.off_pad.retain(|(f, _)| *f != id);
+    gest.spent.retain(|f| *f != id);
+    if let Some(p) = gest.pinch.filter(|p| p.ids.contains(&id)) {
+        gest.pinch = None;
+        let other = if p.ids[0] == id { p.ids[1] } else { p.ids[0] };
+        if gest.off_pad.iter().any(|(f, _)| *f == other) {
+            gest.spent.push(other);
+        }
+        gest.ended = Some(if p.on_map { "map" } else { "street" });
+    }
+}
+
+/// Zoom and drag the view the fingers are on, and send the militia where a tap on
+/// the map says. Logs `NEPINCH ended on=street zoom=1.62` and
+/// `NEMAP zoom=2.31 center=-210.4,-330.0`, and `NEMAP order at=…` for a tap.
+#[allow(clippy::too_many_arguments)]
+fn apply_gestures(
+    mut gest: ResMut<Gestures>,
+    mut aim: ResMut<TouchAim>,
+    play: Option<Res<PlayState>>,
+    screen: Option<Res<MenuScreen>>,
+    mut map: Option<ResMut<TacticalMap>>,
+    picture: Option<Single<(&ComputedNode, &UiGlobalTransform), With<MapImage>>>,
+    mut eye: Option<Single<(&mut Eye, &mut Projection)>>,
+) {
+    let zoom_by = std::mem::replace(&mut gest.zoom_by, 1.0);
+    let zoom_at = gest.zoom_at;
+    let drag = std::mem::take(&mut gest.drag);
+    let tap = gest.map_tap.take();
+    let ended = gest.ended.take();
+    if std::mem::take(&mut gest.undo_aim) {
+        if let Some((world, lock)) = aim.before.take() {
+            aim.world = world;
+            aim.lock = lock;
+            info!("NEAIM undone by a pinch");
+        }
+    }
+    let playing = screen.as_deref().is_none_or(|s| *s == MenuScreen::Playing);
+    if !playing || !play.as_deref().is_some_and(|p| p.started) {
+        return;
+    }
+    let rect = picture.map(|p| node_rect(p.0, p.1));
+    if let (Some(map), Some(rect)) = (map.as_deref_mut().filter(|m| m.open), rect) {
+        if (zoom_by - 1.0).abs() > 1e-4 {
+            map.zoom_about(rect, zoom_at, zoom_by);
+        }
+        if drag != Vec2::ZERO {
+            map.drag(rect, drag);
+        }
+        if let Some(at) = tap.filter(|at| rect.contains(*at)) {
+            let w = map.world_at(rect, at);
+            map.pending_militia_order = Some(w);
+            info!("NEMAP order at={:.1},{:.1}", w.x, w.y);
+        }
+        if ended.is_some() {
+            info!("NEMAP zoom={:.2} center={:.1},{:.1} by={}", map.zoom, map.center.x, map.center.y, ended.unwrap_or(""));
+        }
+        return;
+    }
+    let Some(eye) = eye.as_deref_mut() else { return };
+    let (eye, projection) = (&mut eye.0, &mut eye.1);
+    if (zoom_by - 1.0).abs() > 1e-4 {
+        eye.zoom = (eye.zoom * zoom_by).clamp(EYE_ZOOM.0, EYE_ZOOM.1);
+        crate::set_zoom(projection, eye.zoom);
+    }
+    if ended == Some("street") {
+        info!("NEPINCH ended on=street zoom={:.2}", eye.zoom);
+    }
 }
 
 /// Turn what the fingers ask for into key presses, after Bevy has read the real
@@ -753,6 +1102,9 @@ fn resolve_aim(
 ) {
     let tap = pad.aim_screen.take();
     let stick_began = std::mem::take(&mut pad.stick_began);
+    if std::mem::take(&mut pad.aim_began) {
+        aim.before = Some((aim.world, aim.lock));
+    }
     aim.fire = !pad.fire_fingers.is_empty() || std::mem::take(&mut pad.fire_tap);
     if std::mem::take(&mut pad.militia_tap) {
         aim.militia = true;
@@ -858,14 +1210,16 @@ fn save_when_hidden(
     }
 }
 
-/// The pad shows only while playing; the menus have their own buttons.
+/// The pad shows only while playing, and not over the tactical map, which has its
+/// own buttons and takes the fingers; the menus have their own buttons too.
 fn show_pad(
     screen: Option<Res<MenuScreen>>,
+    map: Option<Res<TacticalMap>>,
     mut root: Single<&mut Visibility, (With<PadRoot>, Without<Drawer>)>,
     mut drawer: Single<&mut Visibility, (With<Drawer>, Without<PadRoot>)>,
     mut pad: ResMut<TouchPad>,
 ) {
-    let playing = screen.is_none_or(|s| *s == MenuScreen::Playing);
+    let playing = screen.is_none_or(|s| *s == MenuScreen::Playing) && !map.is_some_and(|m| m.open);
     let want = if playing { Visibility::Inherited } else { Visibility::Hidden };
     if **root != want {
         **root = want;
@@ -914,6 +1268,117 @@ fn show_context(
                     }
                 }
             }
+        }
+    }
+}
+
+/// The HUD's boxes keep clear of each other on a small screen, where their words
+/// wrap to more lines: along the bottom, the radio box sits on the body's numbers
+/// and the prompt on the radio box; in the top right corner, the game's own keys
+/// sit under the temperature, which can run to several lines, and text messages
+/// under the keys. Moved a frame after their words change.
+///
+/// The boxes' widths are set here too, as a share of the screen's logical width
+/// in pixels: a `Val::Percent` max width on a text box wraps the words at that
+/// share divided by the scale factor once more, so with the screen scaled for a
+/// phone they wrapped at about half the width they were given.
+fn stack_hud(
+    mut roles: Query<(&crate::play::HudRole, &mut Node, &ComputedNode, &InheritedVisibility), Without<SideRow>>,
+    side: Option<Single<&mut Node, With<SideRow>>>,
+    window: Option<Single<&Window, With<PrimaryWindow>>>,
+) {
+    use crate::play::HudRole;
+    let Some(window) = window else { return };
+    let (w, h) = (window.width(), window.height());
+    let tall = |c: &ComputedNode| c.size().y * c.inverse_scale_factor();
+    let mut stats_top = STATS_BOTTOM;
+    let mut radio = None;
+    let mut corner = 0.0;
+    for (role, _, computed, vis) in &roles {
+        match role {
+            HudRole::Stats if vis.get() => stats_top = STATS_BOTTOM + tall(computed),
+            HudRole::RadioFeed if vis.get() => radio = Some(tall(computed)),
+            HudRole::TopRight => corner = TOP_RIGHT_TOP + tall(computed),
+            _ => {}
+        }
+    }
+    let radio_bottom = (stats_top + 8.0).max(RADIO_BOTTOM);
+    let prompt_bottom = match radio {
+        Some(h) => radio_bottom + h + 8.0,
+        None => radio_bottom,
+    }
+    .max(PROMPT_BOTTOM);
+    // The keys go under the corner's words, but never down onto the buttons.
+    let side_top = (corner + 8.0).max(SIDE_TOP).min(h - ABOVE_PAD - SIDE_BTN.y).round();
+    let px = |v: f32| Val::Px(v.round());
+    let share = |frac: f32| px(w * frac);
+    // Reads through `Mut` leave the box unchanged; only a new value marks it.
+    macro_rules! keep {
+        ($node:ident . $field:ident = $want:expr) => {{
+            let want = $want;
+            if $node.$field != want {
+                $node.$field = want;
+            }
+        }};
+    }
+    for (role, mut node, _, _) in &mut roles {
+        match role {
+            HudRole::Objective => keep!(node.max_width = share(0.46)),
+            HudRole::TopRight => keep!(node.max_width = share(0.44)),
+            HudRole::Notice => {
+                keep!(node.width = share(0.5));
+                keep!(node.left = share(0.25));
+            }
+            HudRole::RadioFeed => {
+                keep!(node.max_width = share(0.44));
+                keep!(node.bottom = px(radio_bottom));
+            }
+            HudRole::Prompt => {
+                keep!(node.max_width = share(0.46));
+                keep!(node.bottom = px(prompt_bottom));
+            }
+            HudRole::Stats => keep!(node.max_width = share(0.64)),
+            HudRole::Sms => keep!(node.top = px(side_top + SIDE_BTN.y + 8.0)),
+            _ => {}
+        }
+    }
+    if let Some(mut side) = side {
+        keep!(side.top = px(side_top));
+    }
+}
+/// Scroll the open menu's card by what a finger dragged, or by the mouse wheel
+/// when trying the phone's layout on a desktop.
+fn scroll_menus(
+    mut gest: ResMut<Gestures>,
+    mut wheel: MessageReader<MouseWheel>,
+    screen: Option<Res<MenuScreen>>,
+    mut bodies: Query<(&mut ScrollPosition, &ComputedNode, &InheritedVisibility), With<crate::fit::ScrollBody>>,
+) {
+    let mut dy = std::mem::take(&mut gest.menu_scroll);
+    let ended = std::mem::take(&mut gest.scrolled);
+    let in_menu = screen.is_some_and(|s| *s != MenuScreen::Playing);
+    for w in wheel.read() {
+        if in_menu {
+            dy += match w.unit {
+                MouseScrollUnit::Line => w.y * 40.0,
+                MouseScrollUnit::Pixel => w.y,
+            };
+        }
+    }
+    if dy == 0.0 && !ended {
+        return;
+    }
+    for (mut pos, node, vis) in &mut bodies {
+        if !vis.get() {
+            continue;
+        }
+        let room = ((node.content_size.y - node.size().y) * node.inverse_scale_factor()).max(0.0);
+        let y = (pos.y - dy).clamp(0.0, room);
+        if y != pos.y {
+            pos.y = y;
+        }
+        if ended {
+            info!("NESCROLL y={y:.0} room={room:.0}");
         }
     }
 }
@@ -980,16 +1445,19 @@ fn log_buttons(
     time: Res<Time<Real>>,
     screen: Option<Res<MenuScreen>>,
     pad: Res<TouchPad>,
+    map: Option<Res<TacticalMap>>,
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     nodes: Query<(&ComputedNode, &UiGlobalTransform, &InheritedVisibility, &Children), With<BackgroundColor>>,
     texts: Query<&Text>,
     stick: Option<Single<(&ComputedNode, &UiGlobalTransform), With<StickZone>>>,
+    picture: Option<Single<(&ComputedNode, &UiGlobalTransform), With<MapImage>>>,
     mut last: Local<Option<(String, f32)>>,
     mut changed_at: Local<f32>,
     mut logged: Local<bool>,
 ) {
     let Some(window) = window else { return };
-    let key = format!("{:?} {}x{} {}", screen.as_deref(), window.width(), window.height(), pad.drawer_open);
+    let map_open = map.is_some_and(|m| m.open);
+    let key = format!("{:?} {}x{} {} {map_open}", screen.as_deref(), window.width(), window.height(), pad.drawer_open);
     let now = time.elapsed_secs();
     if last.as_ref().map(|(k, _)| k) != Some(&key) {
         *last = Some((key, now));
@@ -1003,6 +1471,7 @@ fn log_buttons(
     *logged = true;
     let name = match screen.as_deref() {
         Some(MenuScreen::Start) => "Start",
+        Some(MenuScreen::Playing) | None if map_open => "Map",
         Some(MenuScreen::Playing) | None => "Playing",
         Some(MenuScreen::Paused) => "Paused",
         Some(MenuScreen::Controls { .. }) => "Controls",
@@ -1012,6 +1481,12 @@ fn log_buttons(
         if let Some(s) = stick {
             let r = node_rect(s.0, s.1);
             info!("{head} label=\"stick\" rect={:.0},{:.0},{:.0},{:.0}", r.min.x, r.min.y, r.max.x, r.max.y);
+        }
+    }
+    if name == "Map" {
+        if let Some(m) = picture {
+            let r = node_rect(m.0, m.1);
+            info!("{head} label=\"map\" rect={:.0},{:.0},{:.0},{:.0}", r.min.x, r.min.y, r.max.x, r.max.y);
         }
     }
     for (node, at, vis, children) in &nodes {
@@ -1046,6 +1521,33 @@ mod tests {
         assert_eq!(stick_keys(Vec2::new(-r, r) * 0.7), vec![KeyCode::KeyS, KeyCode::KeyA]);
         // A little off straight up is still straight up.
         assert_eq!(stick_keys(Vec2::new(r * 0.3, -r)), vec![KeyCode::KeyW]);
+    }
+
+    #[test]
+    fn fingers_spreading_apart_zoom_in() {
+        assert_eq!(pinch_zoom(100.0, 200.0), 2.0);
+        assert_eq!(pinch_zoom(200.0, 100.0), 0.5);
+        // Fingers on top of each other zoom nothing.
+        assert_eq!(pinch_zoom(0.0, 100.0), 1.0);
+        // Step by step comes to the same as all at once.
+        let steps = [100.0, 120.0, 150.0, 180.0];
+        let by: f32 = steps.windows(2).map(|w| pinch_zoom(w[0], w[1])).product();
+        assert!((by - 1.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_second_finger_makes_a_pinch_and_the_first_one_lifting_ends_it() {
+        let mut g = Gestures::default();
+        g.off_pad.push((1, Vec2::ZERO));
+        g.off_pad.push((2, Vec2::new(100.0, 0.0)));
+        g.pinch = Some(Pinch { ids: [1, 2], at: [Vec2::ZERO, Vec2::new(100.0, 0.0)], on_map: false });
+        lift(&mut g, 1);
+        assert!(g.pinch.is_none());
+        assert_eq!(g.ended, Some("street"));
+        // The other finger is left over: it does not aim when it moves on.
+        assert_eq!(g.spent, vec![2]);
+        lift(&mut g, 2);
+        assert!(g.spent.is_empty() && g.off_pad.is_empty());
     }
 
     #[test]

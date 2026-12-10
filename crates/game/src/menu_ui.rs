@@ -56,6 +56,8 @@ enum MenuAction {
     ToggleMute,
     ReturnToStart,
     QuitGame,
+    /// 界面大小, on a phone: the next size.
+    CycleUiSize,
 }
 
 #[derive(Resource, Default)]
@@ -104,6 +106,10 @@ struct MuteLabel;
 #[derive(Component)]
 struct PauseClockLabel;
 
+/// The 界面大小 button's words (on a phone only).
+#[derive(Component)]
+struct UiSizeLabel;
+
 #[derive(Clone, Copy)]
 struct BtnPalette {
     normal_bg: Color,
@@ -148,6 +154,9 @@ pub fn install(app: &mut App, enable: bool, start_open: bool) {
             .add_systems(Startup, setup_menus.after(crate::play::setup_play))
             .add_systems(Update, drive_menus.before(crate::play::step_play))
             .add_systems(Update, save_labels.after(drive_menus));
+        if crate::touch_wanted() {
+            app.add_systems(Update, ui_size_labels.after(drive_menus));
+        }
     }
 }
 
@@ -432,8 +441,8 @@ fn setup_menus(
                 width: Val::Percent(100.0),
                 height: Val::Percent(100.0),
                 align_items: AlignItems::Center,
-                justify_content: JustifyContent::FlexStart,
-                padding: UiRect::left(Val::Percent(6.5)),
+                justify_content: if touch { JustifyContent::Center } else { JustifyContent::FlexStart },
+                padding: if touch { UiRect::ZERO } else { UiRect::left(Val::Percent(6.5)) },
                 ..default()
             },
             BackgroundColor(Color::srgba(0.015, 0.025, 0.045, 0.50)),
@@ -442,12 +451,17 @@ fn setup_menus(
             StartMenuRoot,
         ))
         .with_children(|root| {
+            // On a phone held sideways the card is wide: the words on the left, the
+            // buttons on the right, which scroll if the screen is still too short.
             root.spawn((
+                crate::fit::FitToScreen,
+                crate::fit::FitTall,
                 Node {
-                    width: Val::Px(470.0),
-                    flex_direction: FlexDirection::Column,
+                    width: Val::Px(if touch { 820.0 } else { 470.0 }),
+                    flex_direction: if touch { FlexDirection::Row } else { FlexDirection::Column },
                     padding: UiRect::all(Val::Px(26.0)),
                     row_gap: Val::Px(12.0),
+                    column_gap: Val::Px(28.0),
                     border: UiRect::all(Val::Px(1.5)),
                     ..default()
                 },
@@ -457,8 +471,20 @@ fn setup_menus(
             .with_children(|card| {
                 card.spawn((
                     Node {
+                        width: Val::Percent(if touch { 46.0 } else { 100.0 }),
+                        flex_shrink: 0.0,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(12.0),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ))
+                .with_children(|card| {
+                card.spawn((
+                    Node {
                         width: Val::Percent(100.0),
                         height: Val::Px(3.0),
+                        flex_shrink: 0.0,
                         ..default()
                     },
                     BackgroundColor(Color::srgb(0.82, 0.22, 0.18)),
@@ -510,7 +536,34 @@ fn setup_menus(
                     },
                     Pickable::IGNORE,
                 ));
+                if touch {
+                    card.spawn((
+                        Text::new("提示：游戏中按返回键暂停 · 按钮放不下时可上下拖动"),
+                        TextFont {
+                            font: font.clone().into(),
+                            font_size: bevy::text::FontSize::Px(12.5),
+                            ..default()
+                        },
+                        TextColor(Color::srgb(0.58, 0.67, 0.78)),
+                        Pickable::IGNORE,
+                    ));
+                }
+                });
 
+                card.spawn((
+                    crate::fit::ScrollBody,
+                    ScrollPosition::default(),
+                    Node {
+                        flex_grow: 1.0,
+                        min_height: Val::Px(0.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(12.0),
+                        overflow: Overflow::scroll_y(),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ))
+                .with_children(|card| {
                 spawn_menu_btn::<NoMarker>(card, &font, "开始生存", BTN_PRIMARY, MenuAction::StartGame, false, None);
                 spawn_menu_btn(card, &font, "继续上次的进度", BTN_SECONDARY, MenuAction::Continue, false, Some(ContinueLabel));
                 spawn_menu_btn(
@@ -524,8 +577,13 @@ fn setup_menus(
                 );
                 spawn_menu_btn::<NoMarker>(card, &font, "操作与按键说明", BTN_SECONDARY, MenuAction::OpenControls, false, None);
                 spawn_menu_btn(card, &font, "音效：开启", BTN_SECONDARY, MenuAction::ToggleMute, false, Some(MuteLabel));
+                if touch {
+                    spawn_menu_btn(card, &font, "界面大小：自动", BTN_SECONDARY, MenuAction::CycleUiSize, false, Some(UiSizeLabel));
+                }
                 spawn_menu_btn::<NoMarker>(card, &font, "退出游戏", BTN_SUBTLE_DANGER, MenuAction::QuitGame, false, None);
+                });
 
+                if !touch {
                 card.spawn((
                     Text::new("提示：按 Enter 直接进入黑河 · 游戏中按 Esc 随时呼出暂停与操作菜单"),
                     TextFont {
@@ -540,6 +598,7 @@ fn setup_menus(
                     },
                     Pickable::IGNORE,
                 ));
+                }
             });
         });
 
@@ -561,6 +620,8 @@ fn setup_menus(
         ))
         .with_children(|root| {
             root.spawn((
+                crate::fit::FitToScreen,
+                crate::fit::FitTall,
                 Node {
                     width: Val::Px(860.0),
                     max_width: Val::Percent(92.0),
@@ -578,6 +639,7 @@ fn setup_menus(
                     Node {
                         width: Val::Percent(100.0),
                         height: Val::Px(3.0),
+                        flex_shrink: 0.0,
                         ..default()
                     },
                     BackgroundColor(Color::srgb(0.82, 0.22, 0.18)),
@@ -593,12 +655,28 @@ fn setup_menus(
                     TextColor(Color::WHITE),
                     Pickable::IGNORE,
                 ));
+                // The two columns and the tip scroll when the card is cut short.
+                card.spawn((
+                    crate::fit::ScrollBody,
+                    ScrollPosition::default(),
+                    Node {
+                        width: Val::Percent(100.0),
+                        min_height: Val::Px(0.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(16.0),
+                        overflow: Overflow::scroll_y(),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ))
+                .with_children(|card| {
                 card.spawn((
                     Node {
                         width: Val::Percent(100.0),
                         flex_direction: FlexDirection::Row,
                         justify_content: JustifyContent::SpaceBetween,
                         column_gap: Val::Px(28.0),
+                        flex_shrink: 0.0,
                         ..default()
                     },
                     Pickable::IGNORE,
@@ -622,7 +700,7 @@ fn setup_menus(
                                 &[
                                     ("左下摇杆", "在黑河街巷中行走移动"),
                                     ("按住 跑", "加速奔跑（声响与暴露度大）"),
-                                    ("放大 / 缩小", "拉近或拉远俯视视角"),
+                                    ("放大 / 缩小", "拉近或拉远俯视视角；两指张开或捏拢也行"),
                                     ("快进", "切换时间流速（1x~16x），也可点左上角按钮"),
                                     ("返回键", "打开或关上暂停菜单"),
                                 ]
@@ -713,7 +791,7 @@ fn setup_menus(
                                     ("G / 右键", "切随行或指派民兵进屋架窗驻防（支持M地图与E急救）")
                                 },
                                 if touch {
-                                    ("地图", "开关战术地图（放大/缩小 · C 居中自己 · 摇杆平移）")
+                                    ("地图", "开关战术地图（两指缩放 · 一指拖动 · 点一下派民兵）")
                                 } else {
                                     ("M / 滚轮 / C", "居中开关战术地图（+-/滚轮缩放 · C居中自己 · WASD平移）")
                                 },
@@ -748,6 +826,8 @@ fn setup_menus(
                     ));
                 });
 
+                });
+
                 cols_footer_btn(card, &font);
             });
         });
@@ -770,8 +850,9 @@ fn setup_menus(
         ))
         .with_children(|root| {
             root.spawn((
+                crate::fit::FitToScreen,
                 Node {
-                    width: Val::Px(390.0),
+                    width: Val::Px(if touch { 600.0 } else { 390.0 }),
                     flex_direction: FlexDirection::Column,
                     padding: UiRect::all(Val::Px(24.0)),
                     row_gap: Val::Px(10.0),
@@ -786,6 +867,7 @@ fn setup_menus(
                     Node {
                         width: Val::Percent(100.0),
                         height: Val::Px(3.0),
+                        flex_shrink: 0.0,
                         ..default()
                     },
                     BackgroundColor(Color::srgb(0.82, 0.22, 0.18)),
@@ -817,15 +899,61 @@ fn setup_menus(
                     PauseClockLabel,
                 ));
 
-                spawn_menu_btn::<NoMarker>(card, &font, "继续游戏  [Esc]", BTN_PRIMARY, MenuAction::ResumeGame, false, None);
-                spawn_menu_btn(card, &font, "保存进度", BTN_SECONDARY, MenuAction::SaveGame, false, Some(SaveLabel));
-                spawn_menu_btn::<NoMarker>(card, &font, "操作与按键说明", BTN_SECONDARY, MenuAction::OpenControls, false, None);
-                spawn_menu_btn(card, &font, "音效：开启", BTN_SECONDARY, MenuAction::ToggleMute, false, Some(MuteLabel));
-                spawn_menu_btn::<NoMarker>(card, &font, "重新开始本局", BTN_SECONDARY, MenuAction::RestartGame, false, None);
-                spawn_menu_btn::<NoMarker>(card, &font, "返回开始菜单", BTN_SECONDARY, MenuAction::ReturnToStart, false, None);
-                spawn_menu_btn::<NoMarker>(card, &font, "退出游戏", BTN_SUBTLE_DANGER, MenuAction::QuitGame, false, None);
+                // On a phone the buttons go two to a row, so the card is short enough
+                // for any screen.
+                card.spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        flex_direction: if touch { FlexDirection::Row } else { FlexDirection::Column },
+                        flex_wrap: FlexWrap::Wrap,
+                        justify_content: JustifyContent::SpaceBetween,
+                        row_gap: Val::Px(10.0),
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ))
+                .with_children(|grid| {
+                    pause_cell(grid, touch, |c| {
+                        spawn_menu_btn::<NoMarker>(c, &font, if touch { "继续游戏" } else { "继续游戏  [Esc]" }, BTN_PRIMARY, MenuAction::ResumeGame, false, None);
+                    });
+                    pause_cell(grid, touch, |c| {
+                        spawn_menu_btn(c, &font, "保存进度", BTN_SECONDARY, MenuAction::SaveGame, false, Some(SaveLabel));
+                    });
+                    pause_cell(grid, touch, |c| {
+                        spawn_menu_btn::<NoMarker>(c, &font, "操作与按键说明", BTN_SECONDARY, MenuAction::OpenControls, false, None);
+                    });
+                    pause_cell(grid, touch, |c| {
+                        spawn_menu_btn(c, &font, "音效：开启", BTN_SECONDARY, MenuAction::ToggleMute, false, Some(MuteLabel));
+                    });
+                    if touch {
+                        pause_cell(grid, touch, |c| {
+                            spawn_menu_btn(c, &font, "界面大小：自动", BTN_SECONDARY, MenuAction::CycleUiSize, false, Some(UiSizeLabel));
+                        });
+                    }
+                    pause_cell(grid, touch, |c| {
+                        spawn_menu_btn::<NoMarker>(c, &font, "重新开始本局", BTN_SECONDARY, MenuAction::RestartGame, false, None);
+                    });
+                    pause_cell(grid, touch, |c| {
+                        spawn_menu_btn::<NoMarker>(c, &font, "返回开始菜单", BTN_SECONDARY, MenuAction::ReturnToStart, false, None);
+                    });
+                    pause_cell(grid, touch, |c| {
+                        spawn_menu_btn::<NoMarker>(c, &font, "退出游戏", BTN_SUBTLE_DANGER, MenuAction::QuitGame, false, None);
+                    });
+                });
             });
         });
+}
+
+/// One of the pause menu's buttons: a whole row on a desktop, half of one on a phone.
+fn pause_cell(grid: &mut ChildSpawnerCommands, touch: bool, add: impl FnOnce(&mut ChildSpawnerCommands)) {
+    grid.spawn((
+        Node {
+            width: Val::Percent(if touch { 48.5 } else { 100.0 }),
+            ..default()
+        },
+        Pickable::IGNORE,
+    ))
+    .with_children(add);
 }
 
 fn cols_footer_btn(card: &mut ChildSpawnerCommands, font: &Handle<Font>) {
@@ -838,7 +966,7 @@ fn cols_footer_btn(card: &mut ChildSpawnerCommands, font: &Handle<Font>) {
         Pickable::IGNORE,
     ))
     .with_children(|wrap| {
-        spawn_menu_btn::<NoMarker>(wrap, font, "返回菜单  [Esc]", BTN_PRIMARY, MenuAction::CloseControls, true, None);
+        spawn_menu_btn::<NoMarker>(wrap, font, if crate::touch_wanted() { "返回菜单" } else { "返回菜单  [Esc]" }, BTN_PRIMARY, MenuAction::CloseControls, true, None);
     });
 }
 
@@ -933,6 +1061,21 @@ fn reset_world_and_player(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The 界面大小 button says the size picked, and what 自动 comes to on this screen.
+fn ui_size_labels(
+    size: Option<Res<crate::fit::UiSize>>,
+    screen: Option<Res<crate::fit::Screen>>,
+    mut labels: Query<&mut Text, With<UiSizeLabel>>,
+) {
+    let (Some(size), Some(screen)) = (size, screen) else { return };
+    let want = size.label(screen.dp_tall);
+    for mut t in &mut labels {
+        if t.0 != want {
+            t.0.clone_from(&want);
+        }
+    }
+}
+
 fn drive_menus(
     mut commands: Commands,
     keys: Res<ButtonInput<KeyCode>>,
@@ -951,6 +1094,7 @@ fn drive_menus(
     mut player: Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
     soot_q: Query<Entity, With<SootMark>>,
     mut exit: MessageWriter<AppExit>,
+    mut ui_size: Option<ResMut<crate::fit::UiSize>>,
     mut roots: (
         Query<&mut Visibility, (With<StartMenuRoot>, Without<PauseMenuRoot>, Without<ControlsMenuRoot>)>,
         Query<&mut Visibility, (With<PauseMenuRoot>, Without<StartMenuRoot>, Without<ControlsMenuRoot>)>,
@@ -1081,6 +1225,13 @@ fn drive_menus(
             }
             MenuAction::QuitGame => {
                 exit.write(AppExit::Success);
+            }
+            MenuAction::CycleUiSize => {
+                if let Some(size) = ui_size.as_deref_mut() {
+                    *size = size.next();
+                    crate::fit::store(*size);
+                    info!("NESIZE picked={}", size.word());
+                }
             }
         }
     }

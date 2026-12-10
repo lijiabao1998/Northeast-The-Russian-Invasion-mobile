@@ -24,6 +24,7 @@ enum MapAction {
     ZoomOut,
     CenterPlayer,
     ResetFull,
+    Close,
 }
 
 #[derive(Resource, Default)]
@@ -34,6 +35,19 @@ struct MapOverlay;
 
 #[derive(Component)]
 struct MapZoomLabel;
+
+/// The map picture. On a phone a finger on it drags the map, two pinch it, and a
+/// tap sends a militiaman there (`touch.rs`).
+#[derive(Component)]
+pub struct MapImage;
+
+/// The map's own update, so the fingers' drag and pinch can come just before it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MapUpdate;
+
+/// Words on the map's panel that wrap to the picture's width on a phone.
+#[derive(Component)]
+struct MapWords;
 
 #[derive(Resource)]
 pub struct TacticalMap {
@@ -47,9 +61,45 @@ pub struct TacticalMap {
     pub pending_militia_order: Option<P2>,
     was_open: bool,
     refresh_timer: f32,
+    /// Moved by a finger since the last drawing: draw it again now.
+    pub dirty: bool,
 }
 
 impl TacticalMap {
+    /// The point on the ground under `at`, a point on the screen inside `rect`,
+    /// where the map picture is (logical pixels).
+    pub fn world_at(&self, rect: Rect, at: Vec2) -> P2 {
+        let [x0, x1, y0, y1] = self.view_bounds();
+        let u = ((at.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        let v = ((at.y - rect.min.y) / rect.height().max(1.0)).clamp(0.0, 1.0);
+        P2::new(x0 + u * (x1 - x0), y1 - v * (y1 - y0))
+    }
+
+    /// Zoom by `by`, keeping the ground under `at` (a point in `rect`) where it is.
+    pub fn zoom_about(&mut self, rect: Rect, at: Vec2, by: f32) {
+        let before = self.world_at(rect, at);
+        let c = self.center;
+        self.set_view(c, self.zoom * by);
+        let after = self.world_at(rect, at);
+        let c = P2::new(self.center.x + before.x - after.x, self.center.y + before.y - after.y);
+        let z = self.zoom;
+        self.set_view(c, z);
+        self.follow_player = false;
+        self.dirty = true;
+    }
+
+    /// Move the map with a finger that moved `by` on the screen over `rect`.
+    pub fn drag(&mut self, rect: Rect, by: Vec2) {
+        let [x0, x1, y0, y1] = self.view_bounds();
+        let per_x = (x1 - x0) / rect.width().max(1.0);
+        let per_y = (y1 - y0) / rect.height().max(1.0);
+        let c = P2::new(self.center.x - by.x * per_x, self.center.y + by.y * per_y);
+        let z = self.zoom;
+        self.set_view(c, z);
+        self.follow_player = false;
+        self.dirty = true;
+    }
+
     pub fn set_view(&mut self, center: P2, zoom: f32) {
         self.zoom = zoom.clamp(1.0, 6.0);
         let [fx0, fx1, fy0, fy1] = self.full_bounds;
@@ -369,9 +419,12 @@ pub fn install(app: &mut App, enable: bool, interactive: bool) {
         app.init_resource::<MapActionQueue>()
             .add_systems(Startup, setup_map.after(crate::play::setup_play));
         if interactive {
-            app.add_systems(Update, update_map.after(crate::play::step_play));
+            app.add_systems(Update, update_map.in_set(MapUpdate).after(crate::play::step_play));
         } else {
-            app.add_systems(Update, update_map);
+            app.add_systems(Update, update_map.in_set(MapUpdate));
+        }
+        if crate::touch_wanted() {
+            app.add_systems(Update, size_for_phone);
         }
     }
 }
@@ -501,7 +554,7 @@ fn spawn_map_btn(parent: &mut ChildSpawnerCommands, font: &Handle<Font>, label: 
     let hover_bd = Color::srgba(0.88, 0.94, 1.0, 0.88);
     let mut ec = parent.spawn((
         Node {
-            height: Val::Px(28.0),
+            height: Val::Px(if crate::touch_wanted() { 34.0 } else { 28.0 }),
             padding: UiRect::horizontal(Val::Px(10.0)),
             border: UiRect::all(Val::Px(1.0)),
             align_items: AlignItems::Center,
@@ -563,6 +616,7 @@ pub fn setup_map(
     );
     let handle = images.add(image);
     let font: Handle<Font> = assets.load("fonts/NotoSansSC-VF.ttf");
+    let touch = crate::touch_wanted();
 
     // Full-screen flexbox centering container ensures TacticalMap sits dead center at any window size.
     commands
@@ -578,12 +632,15 @@ pub fn setup_map(
                 ..default()
             },
             BackgroundColor(Color::srgba(0.01, 0.02, 0.04, 0.48)),
+            // Over the HUD's words, the warning box among them; under the menus.
+            GlobalZIndex(8),
             Visibility::Hidden,
             MapOverlay,
         ))
         .with_children(|overlay| {
             overlay
                 .spawn((
+                    crate::fit::FitToScreen,
                     BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.95)),
                     BorderColor::all(Color::srgba(0.45, 0.62, 0.80, 0.45)),
                     Node {
@@ -596,9 +653,9 @@ pub fn setup_map(
                     },
                 ))
                 .with_children(|p| {
-                    p.spawn((
-                        Text::new(if crate::touch_wanted() {
-                            "黑河城区战术地图   [地图 关闭 · 放大/缩小 · 摇杆平移 · C 居中 · 点一下派民兵]"
+                    let mut head = p.spawn((
+                        Text::new(if touch {
+                            "黑河城区战术地图 · 双指缩放 · 拖动平移 · 点一下派民兵"
                         } else {
                             "黑河城区战术地图   [M关闭 · 滚轮/+-缩放 · WASD平移 · C居中 · 右键派民兵]"
                         }),
@@ -609,6 +666,9 @@ pub fn setup_map(
                         },
                         TextColor(Color::srgb(0.92, 0.96, 1.0)),
                     ));
+                    if touch {
+                        head.insert((MapWords, Node::default()));
+                    }
                     p.spawn((
                         Node {
                             flex_direction: FlexDirection::Row,
@@ -618,10 +678,15 @@ pub fn setup_map(
                         },
                     ))
                     .with_children(|bar| {
+                        // On a phone the pad is hidden while the map is up, so the map has
+                        // its own way out.
+                        if touch {
+                            spawn_map_btn(bar, &font, "关闭地图", MapAction::Close);
+                        }
                         spawn_map_btn(bar, &font, "放大 +", MapAction::ZoomIn);
                         spawn_map_btn(bar, &font, "缩小 -", MapAction::ZoomOut);
-                        spawn_map_btn(bar, &font, "居中自己 (C)", MapAction::CenterPlayer);
-                        spawn_map_btn(bar, &font, "全城 (0)", MapAction::ResetFull);
+                        spawn_map_btn(bar, &font, if touch { "居中自己" } else { "居中自己 (C)" }, MapAction::CenterPlayer);
+                        spawn_map_btn(bar, &font, if touch { "全城" } else { "全城 (0)" }, MapAction::ResetFull);
                         bar.spawn((
                             Text::new("缩放 1.0x"),
                             TextFont {
@@ -640,13 +705,12 @@ pub fn setup_map(
                             height: Val::Px(520.0),
                             ..default()
                         },
+                        MapImage,
                     ))
                     .observe(|ev: On<PointerClick>, mut map: ResMut<TacticalMap>| {
-                        // Right click sends a militiaman there; on a phone, which has
-                        // no right button, a tap does.
-                        let order = ev.button == PointerButton::Secondary
-                            || (crate::touch_wanted() && ev.button == PointerButton::Primary);
-                        if order {
+                        // Right click sends a militiaman there. On a phone, which has
+                        // no right button, a tap does; touch.rs tells a tap from a drag.
+                        if ev.button == PointerButton::Secondary {
                             if let Some(pos) = ev.hit.position {
                                 let u = (pos.x + 0.5).clamp(0.0, 1.0);
                                 let v = (pos.y + 0.5).clamp(0.0, 1.0);
@@ -655,7 +719,7 @@ pub fn setup_map(
                             }
                         }
                     });
-                    p.spawn((
+                    let mut legend = p.spawn((
                         Text::new(
                             "十字:自己  亮绿方:解放军坦克  红菱:俄军战车  蓝:民兵  红点:俄步兵  紫:无人机  青:全城可进屋",
                         ),
@@ -666,6 +730,9 @@ pub fn setup_map(
                         },
                         TextColor(Color::srgb(0.78, 0.86, 0.94)),
                     ));
+                    if touch {
+                        legend.insert((MapWords, Node::default()));
+                    }
                 });
         });
 
@@ -681,8 +748,31 @@ pub fn setup_map(
         pending_militia_order: None,
         was_open: false,
         refresh_timer: 0.0,
+        dirty: false,
     };
     commands.insert_resource(map_res);
+}
+
+/// On a phone the map is as big as the screen leaves room for: the panel's words
+/// and buttons take about 150 logical pixels of its height.
+fn size_for_phone(
+    window: Option<Single<&Window, With<bevy::window::PrimaryWindow>>>,
+    mut picture: Query<&mut Node, (With<MapImage>, Without<MapWords>)>,
+    mut words: Query<&mut Node, (With<MapWords>, Without<MapImage>)>,
+) {
+    let Some(window) = window else { return };
+    let side = (window.height() - 150.0).min(window.width() - 60.0).clamp(240.0, 900.0).round();
+    for mut n in &mut picture {
+        if n.width != Val::Px(side) {
+            n.width = Val::Px(side);
+            n.height = Val::Px(side);
+        }
+    }
+    for mut n in &mut words {
+        if n.max_width != Val::Px(side) {
+            n.max_width = Val::Px(side);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -761,7 +851,14 @@ fn update_map(
                 );
                 map.set_view(c, 1.0);
             }
+            MapAction::Close => map.open = false,
         }
+        force_redraw = true;
+    }
+    if !map.open {
+        return;
+    }
+    if std::mem::take(&mut map.dirty) {
         force_redraw = true;
     }
 

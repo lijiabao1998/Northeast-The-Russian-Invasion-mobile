@@ -1022,6 +1022,10 @@ fn spawn_speed_btn(
 
 fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
     let tf = |px: f32| TextFont { font: font.clone().into(), font_size: bevy::text::FontSize::Px(px), ..default() };
+    // On a phone the screen may be as narrow as 860 logical pixels, with the stick
+    // on the left and the buttons on the right: the text boxes wrap short of them.
+    let touch = crate::touch_wanted();
+    let narrow = |desk: f32, phone: f32| Val::Percent(if touch { phone } else { desk });
     commands
         .spawn((
             Node {
@@ -1042,14 +1046,23 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
                 let lbl = format!("{}x", spd as u32);
                 spawn_speed_btn(bar, &font, &lbl, SpeedAction::Set(spd), spd);
             }
-            spawn_speed_btn(bar, &font, "手电 L: 关", SpeedAction::ToggleFlashlight, -2.0);
+            // On a phone the torch has its own button (L 手电).
+            if !touch {
+                spawn_speed_btn(bar, &font, "手电 L: 关", SpeedAction::ToggleFlashlight, -2.0);
+            }
         });
     commands.spawn((
         Text::new(""),
         tf(15.0),
         TextColor(Color::srgb(0.86, 0.91, 0.96)),
         TextShadow::default(),
-        Node { position_type: PositionType::Absolute, top: Val::Px(112.0), left: Val::Px(26.0), max_width: Val::Px(520.0), ..default() },
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(112.0),
+            left: Val::Px(26.0),
+            max_width: if touch { Val::Percent(46.0) } else { Val::Px(520.0) },
+            ..default()
+        },
         HudRole::Objective,
     ));
     commands.spawn((
@@ -1057,23 +1070,47 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
         tf(19.0),
         TextColor(Color::WHITE),
         TextShadow::default(),
-        Node { position_type: PositionType::Absolute, top: Val::Px(20.0), right: Val::Px(26.0), ..default() },
+        Node { position_type: PositionType::Absolute, top: Val::Px(20.0), right: Val::Px(26.0), max_width: narrow(100.0, 46.0), ..default() },
         HudRole::TopRight,
     ));
-    commands.spawn((
-        Text::new(""),
-        tf(21.0),
-        TextColor(Color::srgb(1.0, 0.82, 0.45)),
-        TextShadow::default(),
-        Node { position_type: PositionType::Absolute, top: Val::Px(22.0), left: Val::Percent(33.0), ..default() },
-        HudRole::Notice,
-    ));
+    if touch {
+        // On a phone the top of the screen is full on a small one: the warning is a
+        // dark box in the middle, above you, drawn over the other words.
+        commands.spawn((
+            Text::new(""),
+            tf(21.0),
+            TextColor(Color::srgb(1.0, 0.82, 0.45)),
+            TextShadow::default(),
+            TextLayout::justify(Justify::Center),
+            BackgroundColor(Color::srgba(0.03, 0.03, 0.04, 0.80)),
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Percent(30.0),
+                left: Val::Percent(25.0),
+                width: Val::Percent(50.0),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
+                ..default()
+            },
+            GlobalZIndex(5),
+            Visibility::Hidden,
+            HudRole::Notice,
+        ));
+    } else {
+        commands.spawn((
+            Text::new(""),
+            tf(21.0),
+            TextColor(Color::srgb(1.0, 0.82, 0.45)),
+            TextShadow::default(),
+            Node { position_type: PositionType::Absolute, top: Val::Px(22.0), left: Val::Percent(33.0), ..default() },
+            HudRole::Notice,
+        ));
+    }
     commands.spawn((
         Text::new(""),
         tf(20.0),
         TextColor(Color::srgb(1.0, 0.92, 0.58)),
         TextShadow::default(),
-        Node { position_type: PositionType::Absolute, bottom: Val::Px(124.0), left: Val::Percent(22.0), max_width: Val::Percent(56.0), ..default() },
+        Node { position_type: PositionType::Absolute, bottom: Val::Px(124.0), left: Val::Percent(22.0), max_width: narrow(56.0, 46.0), ..default() },
         HudRole::Prompt,
     ));
     commands.spawn((
@@ -1089,7 +1126,7 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
             left: Val::Percent(24.0),
             padding: UiRect::axes(Val::Px(14.0), Val::Px(7.0)),
             border: UiRect::all(Val::Px(1.2)),
-            max_width: Val::Percent(52.0),
+            max_width: narrow(52.0, 44.0),
             ..default()
         },
         Visibility::Hidden,
@@ -1100,7 +1137,7 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
         tf(15.0),
         TextColor(Color::srgb(0.92, 0.94, 0.90)),
         TextShadow::default(),
-        Node { position_type: PositionType::Absolute, bottom: Val::Px(34.0), left: Val::Px(18.0), ..default() },
+        Node { position_type: PositionType::Absolute, bottom: Val::Px(34.0), left: Val::Px(18.0), max_width: narrow(96.0, 64.0), ..default() },
         HudRole::Stats,
     ));
     commands.spawn((
@@ -1109,10 +1146,12 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
         TextColor(Color::srgb(0.94, 0.97, 0.92)),
         TextShadow::default(),
         BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.78)),
-        // With the touch buttons in the lower right, text messages sit above them.
+        // On a phone the buttons fill the lower right: text messages hang under the
+        // game's own keys in the top right corner (touch.rs moves them there).
         Node {
             position_type: PositionType::Absolute,
-            bottom: Val::Px(if crate::touch_wanted() { crate::touch::ABOVE_PAD } else { 96.0 }),
+            top: if touch { Val::Px(130.0) } else { Val::Auto },
+            bottom: if touch { Val::Auto } else { Val::Px(96.0) },
             right: Val::Px(24.0),
             padding: UiRect::all(Val::Px(12.0)),
             max_width: Val::Px(340.0),
