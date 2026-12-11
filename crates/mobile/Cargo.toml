@@ -11,5 +11,6 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
-northeast = { path = "../game" }
+# No desktop physics on the phone (crates/game's "physics" feature).
+northeast = { path = "../game", default-features = false }
 bevy = { version = "0.20", features = ["android-game-activity"] }
