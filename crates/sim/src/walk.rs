@@ -115,20 +115,30 @@ impl Ground {
         for _ in 0..4 {
             let mut moved = false;
             let Some(ids) = self.grid.get(&(cell(p.x), cell(p.y))) else { break };
-            let active_intr_ring: Option<(u32, usize)> = ids.iter().find_map(|&id| {
-                self.enterable.get(&id).and_then(|list| {
-                    list.iter().copied().find_map(|idx| {
-                        interiors.get(idx).and_then(|intr| {
-                            let ok = if floor == 0 {
-                                intr.contains(p) || intr.door_passage(p, radius, false)
-                            } else {
-                                intr.num_floors > floor && intr.contains_padded(p, 0.55)
-                            };
-                            ok.then_some((id, idx))
-                        })
+            // The room you are in comes before a doorway or a hole you are going
+            // through (two rooms knocked through to each other both claim the hole).
+            let inside = |intr: &Interior| {
+                if floor == 0 {
+                    intr.contains(p)
+                } else {
+                    intr.num_floors > floor && intr.contains_padded(p, 0.55)
+                }
+            };
+            let passing = |intr: &Interior| {
+                if floor == 0 {
+                    intr.door_passage(p, radius, false) || intr.hole_passage(p, radius, 0)
+                } else {
+                    intr.num_floors > floor && intr.hole_passage(p, radius, floor)
+                }
+            };
+            let find = |test: &dyn Fn(&Interior) -> bool| -> Option<(u32, usize)> {
+                ids.iter().find_map(|&id| {
+                    self.enterable.get(&id).and_then(|list| {
+                        list.iter().copied().find(|&idx| interiors.get(idx).is_some_and(test)).map(|idx| (id, idx))
                     })
                 })
-            });
+            };
+            let active_intr_ring: Option<(u32, usize)> = find(&inside).or_else(|| find(&passing));
             for &id in ids {
                 if active_intr_ring.is_some_and(|(aid, _)| aid != id) {
                     // Do not let adjacent row-house footprints overlap/block an enterable room or doorway.
@@ -142,14 +152,16 @@ impl Ground {
                                 interiors.get(idx).is_some_and(|intr| {
                                     intr.contains(p)
                                         || intr.door_passage(p, radius, false)
+                                        || intr.hole_passage(p, radius, 0)
                                         || (point_in_ring(p, ring) && intr.contains_padded(p, 0.45))
                                 })
                             })
                         } else {
                             list.iter().copied().find(|&idx| {
-                                interiors
-                                    .get(idx)
-                                    .is_some_and(|intr| intr.num_floors > floor && intr.contains_padded(p, 0.55))
+                                interiors.get(idx).is_some_and(|intr| {
+                                    intr.num_floors > floor
+                                        && (intr.contains_padded(p, 0.55) || intr.hole_passage(p, radius, floor))
+                                })
                             })
                         }
                     });

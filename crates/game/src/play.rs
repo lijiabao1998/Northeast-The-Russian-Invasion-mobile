@@ -1282,7 +1282,7 @@ pub fn step_play(
     mut clock: ResMut<Clock>,
     mut player: Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
     soot_q: Query<Entity, With<SootMark>>,
-    (menu, mut audio_q, mut audio_state, mut speed_q, mut map, scenario, mut touch, mut coop): (
+    (menu, mut audio_q, mut audio_state, mut speed_q, mut map, scenario, mut touch, mut coop, mut breaks): (
         Res<MenuScreen>,
         ResMut<AudioQueue>,
         ResMut<AudioState>,
@@ -1291,6 +1291,7 @@ pub fn step_play(
         Option<Res<crate::menu_ui::StartScenario>>,
         Option<ResMut<crate::touch::TouchAim>>,
         Option<ResMut<crate::coop::Coop>>,
+        Option<ResMut<crate::debris::Breaks>>,
     ),
 ) {
     if *menu != MenuScreen::Playing || !play.started {
@@ -1648,6 +1649,8 @@ pub fn step_play(
     };
     if let Some(g) = guest_fx {
         fx = g;
+        // What is past the walls, worked out once from the map (not sent).
+        play.sim.know_walls(&heihe.ground);
     } else {
         let state = &mut *play;
         let mut host = coop.as_deref_mut().and_then(|c| c.host_mut());
@@ -1677,6 +1680,7 @@ pub fn step_play(
             }
             fx.tracers.extend(out.tracers);
             fx.explosions.extend(out.explosions);
+            fx.breaks.extend(out.breaks);
             fx.footstep |= out.footstep;
             fx.mortar_whistle |= out.mortar_whistle;
             fx.sms_arrived |= out.sms_arrived;
@@ -1800,6 +1804,9 @@ pub fn step_play(
     }
 
     spawn_fx(&mut commands, &atlas, &fx.tracers, &fx.explosions);
+    if let Some(b) = breaks.as_deref_mut() {
+        b.0.append(&mut fx.breaks);
+    }
 }
 
 pub(crate) fn vault_hop_y(vault_t: f32) -> f32 {

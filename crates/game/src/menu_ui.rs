@@ -1201,7 +1201,10 @@ fn drive_menus(
                 let Some(c) = coop.as_deref_mut() else { continue };
                 let saved = if a == crate::coop::CoopAction::HostSave {
                     match sim::save::latest().and_then(|s| sim::save::read(s).ok()) {
-                        Some(w) => Some(w),
+                        Some(mut w) => {
+                            w.add_rooms_since(&heihe.city);
+                            Some(w)
+                        }
                         None => {
                             c.status = "没有存档。".into();
                             continue;
@@ -1245,7 +1248,8 @@ fn drive_menus(
             }
             MenuAction::Continue => {
                 let loaded = sim::save::latest().and_then(|s| sim::save::read(s).ok());
-                if let (Some(world), Some(p), Some(atl)) = (loaded, play.as_deref_mut(), atlas.as_deref()) {
+                if let (Some(mut world), Some(p), Some(atl)) = (loaded, play.as_deref_mut(), atlas.as_deref()) {
+                    world.add_rooms_since(&heihe.city);
                     load_world_and_player(&mut commands, world, p, &mut clock, atl, &mut player, &soot_q);
                     p.started = true;
                     p.click_cooldown = 0.24;

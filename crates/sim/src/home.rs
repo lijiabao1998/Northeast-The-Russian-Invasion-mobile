@@ -10,7 +10,7 @@
 //! the flat, so anyone in it can finish it.
 
 use crate::geom::P2;
-use crate::interior::{HomeStash, Interior, InteriorKind};
+use crate::interior::{HomeStash, Interior};
 use crate::forces::TIME_SCALE;
 use crate::survival::{Inventory, TickOutput, WorldSim};
 use serde_json::Value;
@@ -54,6 +54,10 @@ impl Table {
 /// Tool bits, in `Inventory::tools` and `HomeStash::tools`.
 pub const HAMMER: u8 = 1;
 pub const SAW: u8 = 2;
+/// For taking doors off and prying bricks out (crate::walls).
+pub const CROWBAR: u8 = 4;
+/// For knocking through walls (crate::walls).
+pub const SLEDGE: u8 = 8;
 
 /// What can be carried and kept in the cupboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -74,10 +78,12 @@ pub enum Good {
     Tins,
     Hammer,
     Saw,
+    Crowbar,
+    Sledge,
 }
 
 impl Good {
-    pub const ALL: [Good; 16] = [
+    pub const ALL: [Good; 18] = [
         Good::Food,
         Good::Water,
         Good::Bandage,
@@ -94,7 +100,11 @@ impl Good {
         Good::Tins,
         Good::Hammer,
         Good::Saw,
+        Good::Crowbar,
+        Good::Sledge,
     ];
+
+    pub const TOOLS: [Good; 4] = [Good::Hammer, Good::Saw, Good::Crowbar, Good::Sledge];
 
     /// What you live on: "带上吃的喝的和药" takes these.
     pub fn is_supply(self) -> bool {
@@ -105,6 +115,8 @@ impl Good {
         match self {
             Good::Hammer => Some(HAMMER),
             Good::Saw => Some(SAW),
+            Good::Crowbar => Some(CROWBAR),
+            Good::Sledge => Some(SLEDGE),
             _ => None,
         }
     }
@@ -127,6 +139,8 @@ impl Good {
             Good::Tins => "空罐头",
             Good::Hammer => "锤子",
             Good::Saw => "锯子",
+            Good::Crowbar => "撬棍",
+            Good::Sledge => "大锤",
         }
     }
 
@@ -141,7 +155,7 @@ impl Good {
             Good::Tape => "卷",
             Good::Quilts => "床",
             Good::Tins => "个",
-            Good::Hammer | Good::Saw => "把",
+            Good::Hammer | Good::Saw | Good::Crowbar | Good::Sledge => "把",
         }
     }
 }
@@ -173,7 +187,7 @@ macro_rules! holds_counts {
                     Good::Tape => &mut self.tape,
                     Good::Quilts => &mut self.quilts,
                     Good::Tins => &mut self.tins,
-                    Good::Hammer | Good::Saw => return None,
+                    Good::Hammer | Good::Saw | Good::Crowbar | Good::Sledge => return None,
                 })
             }
         }
@@ -198,7 +212,7 @@ macro_rules! holds_counts {
                     Good::Tape => self.tape,
                     Good::Quilts => self.quilts,
                     Good::Tins => self.tins,
-                    Good::Hammer | Good::Saw => 0,
+                    Good::Hammer | Good::Saw | Good::Crowbar | Good::Sledge => 0,
                 }
             }
 
@@ -248,6 +262,17 @@ pub enum Job {
     FloorCache,
     Alarm,
     SawUp,
+    /// Take a door off its hinges for the boards (target 0 the inner door, 1
+    /// the back door). In any room (crate::walls).
+    TakeDoor,
+    /// Break a piece of furniture up for the stove (target: its index in the
+    /// room's `colliders`). In any room.
+    Smash,
+    /// Knock a hole through a wall, or make one bigger (target:
+    /// `walls::target`). In any room, on any floor.
+    Hole,
+    /// Board a hole over (target: `walls::target`).
+    Plug,
 }
 
 /// What the work sounds like.
@@ -256,6 +281,8 @@ pub enum Noise {
     Quiet,
     Saw,
     Hammer,
+    /// A hammer and chisel or a sledgehammer on brick.
+    Breach,
 }
 
 impl Job {
@@ -272,7 +299,16 @@ impl Job {
             Job::FloorCache => "撬开地板做夹层",
             Job::Alarm => "门后挂罐头铃",
             Job::SawUp => "锯一件家具取木板",
+            Job::TakeDoor => "拆下门板",
+            Job::Smash => "劈家具当柴",
+            Job::Hole => "凿墙",
+            Job::Plug => "钉木板封洞",
         }
+    }
+
+    /// Jobs that can be done in any room, not only your own (crate::walls).
+    pub fn anywhere(self) -> bool {
+        matches!(self, Job::TakeDoor | Job::Smash | Job::Hole | Job::Plug)
     }
 
     /// One line on what it does, for the panel.
@@ -287,6 +323,10 @@ impl Job {
             Job::FloorCache => "藏枪和电台的地方，搜查时被找到的机会减半。",
             Job::Alarm => "有人进楼道你会先听见：搜查时来得及把东西藏好，睡着也会被吵醒。",
             Job::SawUp => "用锯子把一件家具锯成两块木板（钉窗、门闩、修门要用）。",
+            Job::TakeDoor => "把门从合页上卸下来，拆成木板。门洞从此关不上。",
+            Job::Smash => "用锤子把家具砸开，劈成能烧的柴。",
+            Job::Hole => "在墙上掏个洞：先能爬过去，再凿一次能走过去。动静很大。",
+            Job::Plug => "用木板把墙上的洞钉死：挡人、挡视线、少漏点风。",
         }
     }
 
@@ -307,6 +347,10 @@ impl Job {
             Job::FloorCache => "cache_min",
             Job::Alarm => "alarm_min",
             Job::SawUp => "saw_min",
+            Job::TakeDoor => return crate::walls::get().num("hand", "take_door_min"),
+            Job::Smash => return crate::walls::get().num("hand", "smash_min"),
+            Job::Hole => return crate::walls::get().num("hand", "hole_party_min"),
+            Job::Plug => return crate::walls::get().num("hand", "plug_min"),
         };
         t.num("jobs", key)
     }
@@ -324,6 +368,11 @@ impl Job {
             Job::FixDoor => vec![(Good::Boards, n("fix_boards")), (Good::Nails, n("fix_nails"))],
             Job::FloorCache => vec![(Good::Nails, n("cache_nails"))],
             Job::Alarm => vec![(Good::Tins, n("alarm_tins"))],
+            Job::TakeDoor | Job::Smash | Job::Hole => vec![],
+            Job::Plug => {
+                let w = crate::walls::get();
+                vec![(Good::Boards, w.num("hand", "plug_boards") as u32), (Good::Nails, w.num("hand", "plug_nails") as u32)]
+            }
         }
     }
 
@@ -333,14 +382,29 @@ impl Job {
             Job::Board | Job::Bar | Job::FixDoor => HAMMER,
             Job::FloorCache => HAMMER | SAW,
             Job::SawUp => SAW,
+            Job::TakeDoor | Job::Smash | Job::Hole | Job::Plug => HAMMER,
             _ => 0,
+        }
+    }
+
+    /// A tool that is not needed but makes the job quicker, and by how much
+    /// (the time is multiplied by it).
+    pub fn quicker_with(self) -> Option<(Good, f32)> {
+        let w = crate::walls::get();
+        match self {
+            Job::TakeDoor => Some((Good::Crowbar, w.num("hand", "take_door_crowbar_mul"))),
+            Job::Smash => Some((Good::Sledge, w.num("hand", "smash_sledge_mul"))),
+            Job::Hole => Some((Good::Sledge, w.num("hand", "hole_sledge_mul"))),
+            _ => None,
         }
     }
 
     /// What it sounds like `done` (0..1) of the way through.
     pub fn noise(self, done: f32) -> Noise {
         match self {
-            Job::Board | Job::Bar | Job::FixDoor => Noise::Hammer,
+            Job::Board | Job::Bar | Job::FixDoor | Job::Smash | Job::Plug => Noise::Hammer,
+            Job::TakeDoor => Noise::Hammer,
+            Job::Hole => Noise::Breach,
             Job::SawUp => Noise::Saw,
             // Cut the boards first, then nail them back down.
             Job::FloorCache => {
@@ -363,11 +427,25 @@ pub struct Work {
     pub target: u8,
     pub done_min: f32,
     pub paid: Vec<(Good, u32)>,
+    /// The floor it is on (jobs on the walls can be on any floor).
+    #[serde(default)]
+    pub floor: u8,
+    /// How long it takes, worked out when it started (0: `Job::minutes`).
+    #[serde(default)]
+    pub total_min: f32,
 }
 
 impl Work {
+    pub fn total(&self) -> f32 {
+        if self.total_min > 0.0 {
+            self.total_min
+        } else {
+            self.job.minutes()
+        }
+    }
+
     pub fn share_done(&self) -> f32 {
-        (self.done_min / self.job.minutes().max(0.01)).clamp(0.0, 1.0)
+        (self.done_min / self.total().max(0.01)).clamp(0.0, 1.0)
     }
 }
 
@@ -443,7 +521,16 @@ pub fn cover(intr: &Interior) -> Cover {
 /// True if no light inside shows from the street: every window has a quilt over
 /// it or is boarded.
 pub fn blacked_out(intr: &Interior) -> bool {
-    !intr.windows.is_empty() && intr.windows.iter().all(|w| w.quilt || w.boarded)
+    !intr.windows.is_empty() && intr.windows.iter().all(|w| w.quilt || w.boarded) && !outer_hole(intr)
+}
+
+/// A hole in an outside wall you can see through (crate::walls): light gets out
+/// of it, and sound, as from a broken window.
+pub fn outer_hole(intr: &Interior) -> bool {
+    use crate::walls::Side;
+    // `through` is someone getting through; upstairs on the street side there is
+    // nowhere to go, but the light and the noise still get out.
+    intr.scars.iter().any(|s| s.side != Side::Split && (s.through || s.side == Side::Front) && s.see_through())
 }
 
 /// Where you stand for a job.
@@ -456,6 +543,27 @@ pub fn spot(intr: &Interior, job: Job, target: u8) -> P2 {
         Job::Bar | Job::FixDoor | Job::Alarm => intr.front_door.inside,
         Job::FloorCache => floor_spot(intr),
         Job::SawUp => intr.locker_at.unwrap_or(intr.front_door.inside),
+        Job::TakeDoor => {
+            let d = if target == 0 { intr.inner_door.as_ref() } else { intr.back_door.as_ref() };
+            d.map_or(intr.front_door.inside, |d| d.at.lerp(d.inside, 0.75))
+        }
+        Job::Smash => match intr.colliders.get(target as usize) {
+            Some(c) => {
+                // Stand at the side of it that faces the middle of the room.
+                let (mu, mv) = (0.0, intr.depth * 0.5);
+                let (du, dv) = (mu - c.cx, mv - c.cy);
+                if du.abs() * c.hd > dv.abs() * c.hw {
+                    intr.to_world(c.cx + du.signum() * (c.hw + 0.45), c.cy)
+                } else {
+                    intr.to_world(c.cx, c.cy + dv.signum() * (c.hd + 0.45))
+                }
+            }
+            None => intr.front_door.inside,
+        },
+        Job::Hole | Job::Plug => match crate::walls::untarget(target).and_then(|(side, i)| crate::walls::cell(intr, side, i)) {
+            Some(c) => crate::walls::cell_point(intr, &c, -0.7),
+            None => intr.front_door.inside,
+        },
     }
 }
 
@@ -483,6 +591,72 @@ pub fn floor_spot(intr: &Interior) -> P2 {
     intr.to_world(u, v)
 }
 
+/// Can `job` be done to `target` in this room, on `floor`, now? `beyond` is
+/// what is past its walls (`WorldSim::beyond`). `Err` says why not.
+pub fn possible_at(
+    intr: &Interior,
+    beyond: Option<&crate::walls::RoomBeyond>,
+    floor: u8,
+    job: Job,
+    target: u8,
+) -> Result<(), &'static str> {
+    use crate::walls::{Beyond, Side};
+    match job {
+        Job::TakeDoor => {
+            if floor != 0 {
+                return Err("楼上没有能拆的门");
+            }
+            let d = if target == 0 { intr.inner_door.as_ref() } else { intr.back_door.as_ref() };
+            match d {
+                None => Err("这里没有这扇门"),
+                Some(d) if d.removed => Err("门板已经拆走了"),
+                Some(d) if d.destroyed => Err("门已经被砸烂了，拆不出整块的木板"),
+                Some(d) if d.barricade_hp > 0.0 => Err("门顶着，先把东西挪开"),
+                Some(_) => Ok(()),
+            }
+        }
+        Job::Smash => {
+            if floor != 0 {
+                return Err("楼上没有能劈的家具");
+            }
+            if target as usize >= intr.colliders.len() || intr.gone.contains(&target) {
+                return Err("这件家具已经劈了");
+            }
+            Ok(())
+        }
+        Job::Hole => {
+            let Some((side, i)) = crate::walls::untarget(target) else { return Err("没有这面墙") };
+            let Some(c) = crate::walls::cell(intr, side, i) else { return Err("没有这面墙") };
+            if !crate::walls::cell_clear(intr, &c, floor) {
+                return Err("墙前有家具挡着，先把它劈了");
+            }
+            let scar = intr.scars.iter().find(|s| s.floor == floor && s.side == side && s.cell == i);
+            if scar.is_some_and(|s| s.open >= 2) {
+                return Err("洞已经够大了");
+            }
+            if scar.is_some_and(|s| s.plugged) {
+                return Err("洞钉着木板，先拆掉");
+            }
+            match beyond.map(|b| b.at(side, i)) {
+                Some(Beyond::Solid) | None => Err("墙后是实心的楼体，凿穿了也过不去"),
+                Some(Beyond::Street) if floor > 0 => Err("楼上凿到街上，只能往下跳"),
+                Some(Beyond::Inside) if side != Side::Split => Err("没有这面墙"),
+                _ => Ok(()),
+            }
+        }
+        Job::Plug => {
+            let Some((side, i)) = crate::walls::untarget(target) else { return Err("没有这面墙") };
+            match intr.scars.iter().find(|s| s.floor == floor && s.side == side && s.cell == i) {
+                Some(s) if s.open > 0 && !s.plugged => Ok(()),
+                Some(s) if s.plugged => Err("已经钉上了"),
+                _ => Err("这里没有洞"),
+            }
+        }
+        _ if floor != 0 => Err("要在一楼做"),
+        _ => possible(intr, job, target),
+    }
+}
+
 /// Can `job` be done to `target` in this flat now? `Err` says why not.
 pub fn possible(intr: &Interior, job: Job, target: u8) -> Result<(), &'static str> {
     if job.per_window() {
@@ -503,6 +677,7 @@ pub fn possible(intr: &Interior, job: Job, target: u8) -> Result<(), &'static st
         Job::FloorCache if intr.cache_floor => Err("夹层已经做好了"),
         Job::Alarm if intr.alarm => Err("罐头铃已经挂上了"),
         Job::SawUp if intr.furniture == 0 => Err("屋里没有能锯的家具了"),
+        Job::TakeDoor | Job::Smash | Job::Hole | Job::Plug => possible_at(intr, None, 0, job, target),
         _ => Ok(()),
     }
 }
@@ -516,6 +691,7 @@ pub fn heard_m(intr: &Interior, noise: Noise, night: bool) -> f32 {
         Noise::Quiet => return 0.0,
         Noise::Hammer => (t.num("noise", "hammer_db"), false),
         Noise::Saw => (t.num("noise", "saw_db"), true),
+        Noise::Breach => (crate::walls::get().num("noise", "breach_db"), false),
     };
     let mut keep_in = t.num("noise", "wall_db");
     for w in &intr.windows {
@@ -528,8 +704,10 @@ pub fn heard_m(intr: &Interior, noise: Noise, night: bool) -> f32 {
         };
         keep_in = keep_in.min(f);
     }
-    if intr.front_door.open || intr.front_door.destroyed {
+    if intr.front_door.open || intr.front_door.destroyed || outer_hole(intr) {
         keep_in = keep_in.min(t.num("noise", "open_db"));
+    } else if intr.scars.iter().any(|s| s.side != crate::walls::Side::Split && s.open > 0 && s.plugged) {
+        keep_in = keep_in.min(t.num("noise", "covered_db"));
     }
     let bg = if night { t.num("noise", "night_bg_db") } else { t.num("noise", "day_bg_db") };
     let threshold = bg + if steady { t.num("noise", "steady_over_db") } else { 0.0 };
@@ -559,22 +737,93 @@ impl WorldSim {
         (self.active_interior == Some(home) && self.player_floor == 0).then_some(home)
     }
 
-    /// How many of `g` you have to hand: on you and in the cupboard here.
-    pub fn have_here(&self, home: usize, g: Good) -> u32 {
-        self.inv.count(g) + self.interiors[home].stash.count(g)
+    /// How many of `g` you have to hand in `room`: on you, and in your own flat
+    /// in the cupboard too.
+    pub fn have_here(&self, room: usize, g: Good) -> u32 {
+        let stash = if self.home_index() == Some(room) { self.interiors[room].stash.count(g) } else { 0 };
+        self.inv.count(g) + stash
+    }
+
+    /// The tools to hand in `room`.
+    pub fn tools_here(&self, room: usize) -> u8 {
+        let stash = if self.home_index() == Some(room) { self.interiors[room].stash.tools } else { 0 };
+        self.inv.tools | stash
+    }
+
+    /// The room you stand in, if any (the jobs on walls, doors and furniture
+    /// are done in any room).
+    pub fn work_room(&self) -> Option<usize> {
+        self.active_interior.filter(|&i| i < self.interiors.len())
+    }
+
+    /// How long `job` takes here: a wall by what it is made of and whether the
+    /// hole is being made or widened, less with the tool that makes it quicker.
+    pub fn minutes_for(&self, room: usize, job: Job, target: u8) -> f32 {
+        let w = crate::walls::get();
+        let mut m = match job {
+            Job::Hole => match crate::walls::untarget(target) {
+                Some((side, i)) => {
+                    let past = self.beyond.get(room).map_or(crate::walls::Beyond::Solid, |b| b.at(side, i));
+                    let mat = crate::walls::mat_of(side, past);
+                    let base = w.num("hand", &format!("hole_{}_min", mat.key()));
+                    let open = self.hole_here(room, target).map_or(0, |s| s.open);
+                    if open >= 1 {
+                        base * w.num("hand", "widen_mul")
+                    } else {
+                        base
+                    }
+                }
+                None => job.minutes(),
+            },
+            Job::Plug if self.hole_here(room, target).is_some_and(|s| s.open >= 2) => job.minutes() * 2.0,
+            _ => job.minutes(),
+        };
+        if let Some((g, mul)) = job.quicker_with() {
+            if self.tools_here(room) & g.tool_bit().unwrap_or(0) != 0 {
+                m *= mul;
+            }
+        }
+        m
+    }
+
+    /// Can `job` be done here now (`Err` says why not)?
+    pub fn job_possible(&self, room: usize, job: Job, target: u8) -> Result<(), &'static str> {
+        if !job.anywhere() && self.home_index() != Some(room) {
+            return Err("这活只在自己家做");
+        }
+        possible_at(&self.interiors[room], self.beyond.get(room), self.player_floor, job, target)
+    }
+
+    /// What `job` on `target` takes from the stores: as `Job::uses`, except
+    /// that boarding over a hole you can walk through takes twice what a crawl
+    /// hole does (data/walls.json hand/plug_*).
+    pub fn uses_for(&self, room: usize, job: Job, target: u8) -> Vec<(Good, u32)> {
+        let mut uses = job.uses();
+        if job == Job::Plug && self.hole_here(room, target).is_some_and(|s| s.open >= 2) {
+            for (_, n) in uses.iter_mut() {
+                *n *= 2;
+            }
+        }
+        uses
+    }
+
+    /// The hole at `target` on the floor you stand on, if there is one.
+    pub fn hole_here(&self, room: usize, target: u8) -> Option<&crate::walls::Scar> {
+        let (side, i) = crate::walls::untarget(target)?;
+        self.interiors.get(room)?.scars.iter().find(|s| s.floor == self.player_floor && s.side == side && s.cell == i)
     }
 
     /// What is missing for `job`, said as a list ("还缺 木板 2 块、锯子").
-    pub fn missing_for(&self, home: usize, job: Job) -> Option<String> {
+    pub fn missing_for(&self, home: usize, job: Job, target: u8) -> Option<String> {
         let mut miss = Vec::new();
-        for (g, n) in job.uses() {
+        for (g, n) in self.uses_for(home, job, target) {
             let have = self.have_here(home, g);
             if have < n {
                 miss.push(format!("{} {} {}", g.zh(), n - have, g.unit_zh()));
             }
         }
-        let tools = self.inv.tools | self.interiors[home].stash.tools;
-        for g in [Good::Hammer, Good::Saw] {
+        let tools = self.tools_here(home);
+        for g in Good::TOOLS {
             if job.tools() & g.tool_bit().unwrap_or(0) != 0 && tools & g.tool_bit().unwrap_or(0) == 0 {
                 miss.push(g.zh().to_string());
             }
@@ -582,10 +831,26 @@ impl WorldSim {
         (!miss.is_empty()).then(|| format!("还缺 {}", miss.join("、")))
     }
 
-    /// A command from the 「家」 panel. Only in your own flat.
+    /// A command from the 「家」 panel: the cupboard in your own flat; the jobs
+    /// on walls, doors and furniture in whatever room you stand in.
     pub fn home_cmd(&mut self, cmd: &HomeCmd) {
+        if self.dead {
+            return;
+        }
+        let Some(room) = self.work_room() else { return };
+        match cmd {
+            HomeCmd::Start(job, target) => {
+                self.start_job(room, *job, *target);
+                return;
+            }
+            HomeCmd::PutDown => {
+                self.put_down(room);
+                return;
+            }
+            _ => {}
+        }
         let Some(home) = self.home_index() else { return };
-        if self.active_interior != Some(home) || self.dead {
+        if room != home {
             return;
         }
         match cmd {
@@ -617,20 +882,7 @@ impl WorldSim {
                 self.inv.ammo += ammo;
                 self.say("从柜子里拿上了吃的、水和药。", "You take the food, water and medicine from the cupboard.");
             }
-            HomeCmd::Start(job, target) => {
-                self.start_job(home, *job, *target);
-            }
-            HomeCmd::PutDown => {
-                if let Some(w) = self.interiors[home].work.take() {
-                    for (g, n) in w.paid {
-                        self.interiors[home].stash.put(g, n);
-                    }
-                    if w.job == Job::SawUp {
-                        self.interiors[home].furniture += 1;
-                    }
-                    self.say(&format!("{}先放下了，用的东西放回柜子。", w.job.zh()), "You put the job down; what it used is back in the cupboard.");
-                }
-            }
+            HomeCmd::Start(..) | HomeCmd::PutDown => {}
             HomeCmd::Hide => {
                 if self.carried_contraband().is_empty() {
                     return;
@@ -664,55 +916,84 @@ impl WorldSim {
         }
     }
 
+    /// Put the job under way in `room` down: what it used goes back (to the
+    /// cupboard at home, to you elsewhere).
+    fn put_down(&mut self, room: usize) {
+        let Some(w) = self.interiors[room].work.take() else { return };
+        let at_home = self.home_index() == Some(room);
+        for (g, n) in w.paid {
+            if at_home {
+                self.interiors[room].stash.put(g, n);
+            } else {
+                self.inv.put(g, n);
+            }
+        }
+        if w.job == Job::SawUp {
+            self.interiors[room].furniture += 1;
+        }
+        if at_home {
+            self.say(&format!("{}先放下了，用的东西放回柜子。", w.job.zh()), "You put the job down; what it used is back in the cupboard.");
+        } else {
+            self.say(&format!("{}先放下了。", w.job.zh()), "You put the job down.");
+        }
+    }
+
     /// Start `job`, or go back to it if it is the one under way here.
     fn start_job(&mut self, home: usize, job: Job, target: u8) {
         if let Some(w) = &self.interiors[home].work {
-            if w.job == job && w.target == target {
+            if w.job == job && w.target == target && w.floor == self.player_floor {
                 self.say(&format!("接着{}：走到地方站着别动就开工。", job.zh()), "Back to the job: stand still at it.");
             } else {
                 self.say(&format!("手上还有活：{}。先做完，或者在「家」里先放下它。", w.job.zh()), "There is a job under way; finish it or put it down first.");
             }
             return;
         }
-        if let Err(why) = possible(&self.interiors[home], job, target) {
+        if let Err(why) = self.job_possible(home, job, target) {
             self.say(why, why);
             return;
         }
-        if let Some(miss) = self.missing_for(home, job) {
+        if let Some(miss) = self.missing_for(home, job, target) {
             self.say(&format!("{}：{miss}。", job.zh()), "Something is missing for that job.");
             return;
         }
+        let at_home = self.home_index() == Some(home);
         let mut paid = Vec::new();
-        for (g, n) in job.uses() {
+        for (g, n) in self.uses_for(home, job, target) {
             let from_inv = self.inv.take(g, n);
-            let from_stash = self.interiors[home].stash.take(g, n - from_inv);
+            let from_stash = if at_home { self.interiors[home].stash.take(g, n - from_inv) } else { 0 };
             paid.push((g, from_inv + from_stash));
         }
         if job == Job::SawUp {
             self.interiors[home].furniture -= 1;
         }
-        self.interiors[home].work = Some(Work { job, target, done_min: 0.0, paid });
+        let total = self.minutes_for(home, job, target);
+        self.interiors[home].work = Some(Work { job, target, done_min: 0.0, paid, floor: self.player_floor, total_min: total });
         let where_zh = match job {
             Job::Film | Job::Quilt | Job::Unquilt | Job::Board => "走到窗前",
             Job::Bar | Job::FixDoor | Job::Alarm => "走到大门里面",
             Job::FloorCache => "走到里屋地上的记号那里",
             Job::SawUp => "在柜子前",
+            Job::TakeDoor => "走到门边",
+            Job::Smash => "走到那件家具旁边",
+            Job::Hole | Job::Plug => "走到墙上的记号那里",
         };
-        self.say(&format!("开始{}：{where_zh}站着别动，约 {:.0} 分钟。走开就停。", job.zh(), job.minutes()), "Job started: stand still at it. Step away to stop.");
+        self.say(&format!("开始{}：{where_zh}站着别动，约 {total:.0} 分钟。走开就停。", job.zh()), "Job started: stand still at it. Step away to stop.");
     }
 
     /// A step of whoever is in turn now (the host, or a mate in their turn): if
     /// they stand still at the job's spot, the job goes on and is heard.
     pub(crate) fn step_home_work(&mut self, wish_moving: bool, dt: f32, out: &mut TickOutput) {
-        let Some(home) = self.at_home_floor() else { return };
+        let Some(home) = self.work_room() else { return };
         let Some(w) = &self.interiors[home].work else { return };
-        let (job, target) = (w.job, w.target);
+        let (job, target, total) = (w.job, w.target, w.total());
+        if w.floor != self.player_floor {
+            return;
+        }
         let reach = get().num("jobs", "reach_m");
         let at = spot(&self.interiors[home], job, target);
         if self.player_at.dist(at) > reach || self.dead || self.body.asleep {
             return;
         }
-        let total = job.minutes();
         if wish_moving {
             self.prompt = format!("{}：{:.0}/{total:.0} 分钟（站着别动才干活）", job.zh(), w.done_min);
             return;
@@ -744,6 +1025,81 @@ impl WorldSim {
         }
     }
 
+    /// A job on a wall, a door or the furniture is done (crate::walls).
+    fn finish_room_job(&mut self, room: usize, w: &Work, out: &mut TickOutput) {
+        use crate::walls::{BreakFx, BreakKind};
+        let s = crate::walls::get();
+        let floor = w.floor;
+        let (zh, en): (String, &str) = match w.job {
+            Job::TakeDoor => {
+                let intr = &mut self.interiors[room];
+                let Some(d) = (if w.target == 0 { intr.inner_door.as_mut() } else { intr.back_door.as_mut() }) else { return };
+                d.removed = true;
+                d.destroyed = true;
+                d.open = true;
+                d.hp = 0.0;
+                d.barricade_hp = 0.0;
+                d.barred = false;
+                let fx = BreakFx { at: d.at, y: 1.0, out: d.inside.sub(d.at).norm(), kind: BreakKind::Door, size: d.width, by_hand: true };
+                out.breaks.push(fx);
+                let boards = s.num("salvage", "door_boards") as u32;
+                let wood = s.num("salvage", "door_wood") as u32;
+                self.inv.boards += boards;
+                self.inv.wood += wood;
+                (format!("门从合页上卸了下来，拆出 {boards} 块木板、{wood} 块柴。"), "The door is off its hinges and broken into boards.")
+            }
+            Job::Smash => {
+                let intr = &mut self.interiors[room];
+                let k = w.target;
+                if intr.gone.contains(&k) {
+                    return;
+                }
+                intr.gone.push(k);
+                intr.furniture = intr.furniture.saturating_sub(1);
+                if let Some(c) = intr.colliders.get(k as usize).copied() {
+                    let at = intr.to_world(c.cx, c.cy);
+                    out.breaks.push(BreakFx { at, y: c.h * 0.5, out: intr.v, kind: BreakKind::Wood, size: (c.hw.max(c.hd) * 2.0).min(2.0), by_hand: true });
+                }
+                let wood = s.num("salvage", "smash_wood") as u32;
+                self.inv.wood += wood;
+                (format!("家具砸开了，劈出 {wood} 块柴。"), "The furniture is broken up for the stove.")
+            }
+            Job::Hole => {
+                let Some((side, i)) = crate::walls::untarget(w.target) else { return };
+                let beyond = self.beyond.get(room).cloned();
+                let Some(o) = crate::walls::knock(&mut self.interiors[room], beyond.as_ref(), floor, side, i) else { return };
+                out.breaks.push(o.fx(true));
+                if let Some(crate::walls::Beyond::Room(j, js)) = beyond.as_ref().map(|b| b.at(side, i)) {
+                    if let Some(other) = self.interiors.get_mut(j) {
+                        crate::walls::open_twin(other, js, floor, o.at, o.open, true);
+                    }
+                }
+                let past = match beyond.as_ref().map(|b| b.at(side, i)) {
+                    Some(crate::walls::Beyond::Room(j, _)) => self.interiors.get(j).map_or("隔壁".to_string(), |r| r.name.clone()),
+                    Some(crate::walls::Beyond::Street) => "外面".to_string(),
+                    _ => "那边".to_string(),
+                };
+                if o.open >= 2 {
+                    (format!("洞凿大了，能弯腰走过去，通到{past}。"), "The hole is big enough to walk through.")
+                } else {
+                    (format!("墙凿穿了，能爬过去，通到{past}。再凿一次能走过去。"), "You are through the wall; the hole is big enough to crawl through.")
+                }
+            }
+            Job::Plug => {
+                let Some((side, i)) = crate::walls::untarget(w.target) else { return };
+                let intr = &mut self.interiors[room];
+                if let Some(sc) = intr.scars.iter_mut().find(|sc| sc.floor == floor && sc.side == side && sc.cell == i) {
+                    sc.plugged = true;
+                }
+                ("洞用木板钉死了。".into(), "The hole is boarded over.")
+            }
+            _ => return,
+        };
+        self.interiors[room].revision += 1;
+        out.door_action = true;
+        self.say(&zh, en);
+    }
+
     /// In the curfew a patrol within earshot of the work comes to the door.
     fn night_work_heard(&mut self, home: usize, heard: f32) {
         if self.visit_at.is_some() || !self.assault_over {
@@ -764,6 +1120,10 @@ impl WorldSim {
     /// The job is done: it changes the flat.
     fn finish_job(&mut self, home: usize, out: &mut TickOutput) {
         let Some(w) = self.interiors[home].work.take() else { return };
+        if w.job.anywhere() {
+            self.finish_room_job(home, &w, out);
+            return;
+        }
         let t = get();
         let i = w.target as usize;
         let intr = &mut self.interiors[home];
@@ -813,6 +1173,7 @@ impl WorldSim {
                 self.inv.boards += n;
                 (format!("锯出了 {n} 块木板。"), "You saw it into boards.")
             }
+            Job::TakeDoor | Job::Smash | Job::Hole | Job::Plug => unreachable!("finish_room_job"),
         };
         self.interiors[home].revision += 1;
         out.door_action = true;
@@ -908,7 +1269,7 @@ impl WorldSim {
 /// Kept for the screen: is `p` standing at the job in `intr`, and how far along.
 pub fn working_at(intr: &Interior, p: P2) -> Option<(Job, f32)> {
     let w = intr.work.as_ref()?;
-    (intr.kind == InteriorKind::PlayerHome && p.dist(spot(intr, w.job, w.target)) <= get().num("jobs", "reach_m")).then(|| (w.job, w.share_done()))
+    (p.dist(spot(intr, w.job, w.target)) <= get().num("jobs", "reach_m")).then(|| (w.job, w.share_done()))
 }
 
 /// Materials and tools found in a search.
@@ -932,7 +1293,7 @@ impl Kit {
                 parts.push(format!("{}×{n}", g.zh()));
             }
         }
-        for g in [Good::Hammer, Good::Saw] {
+        for g in Good::TOOLS {
             let bit = g.tool_bit().unwrap_or(0);
             if self.tools & bit != 0 {
                 if inv.tools & bit == 0 {
@@ -1145,8 +1506,8 @@ mod tests {
     #[test]
     fn a_job_says_what_is_missing_and_does_not_start() {
         let (mut sim, home) = at_home(|i| i.locker_at.unwrap());
-        assert_eq!(sim.missing_for(home, Job::SawUp).as_deref(), Some("还缺 锯子"));
-        assert!(sim.missing_for(home, Job::Board).unwrap().contains("木板 4 块"));
+        assert_eq!(sim.missing_for(home, Job::SawUp, 0).as_deref(), Some("还缺 锯子"));
+        assert!(sim.missing_for(home, Job::Board, 0).unwrap().contains("木板 4 块"));
         cmd(&mut sim, HomeCmd::Start(Job::Board, 0));
         assert!(sim.interiors[home].work.is_none());
     }
@@ -1332,7 +1693,7 @@ mod tests {
             stuck_t: 0.0,
             last_lead_at: from,
         });
-        sim.interiors[home].work = Some(Work { job: Job::Bar, target: 0, done_min: 0.0, paid: vec![] });
+        sim.interiors[home].work = Some(Work { job: Job::Bar, target: 0, done_min: 0.0, paid: vec![], floor: 0, total_min: 0.0 });
         sim.player_at = spot(&sim.interiors[home], Job::Bar, 0);
         let suspicion = sim.suspicion;
         sim.step_home_work(false, 0.1, &mut TickOutput::default());

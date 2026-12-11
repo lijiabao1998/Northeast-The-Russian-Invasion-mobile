@@ -885,7 +885,7 @@ struct InteriorPlan {
     frames: u32,
 }
 
-const INTERIOR_NAMES: [&str; 19] = [
+const INTERIOR_NAMES: [&str; 22] = [
     "01_shop_interior_lit",
     "02_blackout_ambush_indoor",
     "03_player_home_stove",
@@ -905,13 +905,18 @@ const INTERIOR_NAMES: [&str; 19] = [
     "17_neighbours",
     "18_home_made",
     "19_home_panel",
+    "20_knocked_through",
+    "21_shelled_front",
+    "22_room_panel",
 ];
 
 fn retarget_interior(mut commands: Commands, seed: Option<Res<InteriorPlanSeed>>) {
     let Some(seed) = seed else { return };
+    // NORTHEAST_INTERIOR_FROM=<n> starts at the n-th picture (counted from 1).
+    let from = std::env::var("NORTHEAST_INTERIOR_FROM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
     commands.insert_resource(InteriorPlan {
         dir: seed.dir.clone(),
-        index: 0,
+        index: from.clamp(1, INTERIOR_NAMES.len()) - 1,
         frames: 0,
     });
     commands.remove_resource::<InteriorPlanSeed>();
@@ -923,6 +928,7 @@ fn configure_interior_scene(
     forces: &sim::forces::Forces,
     sim: &mut WorldSim,
     clock: &mut Clock,
+    breaks: &mut Vec<sim::walls::BreakFx>,
 ) -> (P2, f32, Vec<TracerFx>) {
     use sim::interior::InteriorKind;
     *sim = WorldSim::new(&heihe.city);
@@ -1229,7 +1235,7 @@ fn configure_interior_scene(
                 intr.cache_floor = true;
                 intr.stove_fuel_s = 400.0;
                 intr.room_temp_c = 9.5;
-                intr.work = Some(sim::home::Work { job: sim::home::Job::Board, target: 0, done_min: 21.0, paid: vec![] });
+                intr.work = Some(sim::home::Work { job: sim::home::Job::Board, target: 0, done_min: 21.0, paid: vec![], floor: 0, total_min: 0.0 });
                 intr.windows[0].quilt = false;
                 intr.revision = intr.revision.wrapping_add(1);
             }
@@ -1265,6 +1271,238 @@ fn configure_interior_scene(
             clock.fog = 0.0;
             clock.flashlight_on = sim.flashlight_on;
             (pat, if idx == 17 { 2.6 } else { 1.45 }, Vec::new())
+        }
+        19..=21 => {
+            // 20: 13:10 on 20 January in your own flat after knocking through to
+            // the flat next door (sim::walls): a hole you walk through in the party
+            // wall, you standing in it; a crawl hole boarded over beside it; the
+            // door between the rooms taken off for boards; a cupboard broken up
+            // for the stove; a third hole half knocked through (the yellow ring).
+            // 21: 11:30 the same day on the street in front: a T-72's round and a
+            // second one upstairs went off on the front wall (crate::walls::first_wall),
+            // holes and soot on the shell and brick in the street.
+            // 22: 13:10, in front of the party wall with the 动手 panel open.
+            use sim::walls::{self as w, Beyond, Side};
+            let still = sim::survival::SimInput { clock_running: true, ..Default::default() };
+            sim.hour = sim::survival::DAWN_HOUR + 0.001;
+            sim.tick(&heihe.city, &heihe.ground, forces, &still, 0.05);
+            let home = sim.interiors.iter().position(|it| it.kind == InteriorKind::PlayerHome).unwrap_or(0);
+            sim.assault_over = true;
+            sim.order_posted = true;
+            sim.dawn_survived = true;
+            for i in 0..sim.interiors.len() {
+                sim.mark_swept(i);
+            }
+            sim.hour = 24.0 * 3.0
+                + match idx {
+                    19 => hm(16, 40),
+                    20 => hm(11, 30),
+                    _ => hm(13, 10),
+                };
+            sim.mornings = 4;
+            sim.squads.clear();
+            sim.weather_override = Some(Weather::Clear);
+            sim.weather = Weather::Clear;
+            sim.fog_density = 0.0;
+            sim.know_walls(&heihe.ground);
+            let past = sim.beyond[home].clone();
+            // The party wall's cells you can reach (no furniture in front), on the
+            // side away from the camera (the near walls are cut down).
+            let toward_eye = P2::new(sim::cutaway::EYE_OFFSET[0], -sim::cutaway::EYE_OFFSET[2]).norm();
+            let far = Side::ALL
+                .iter()
+                .copied()
+                .filter(|&s| s != Side::Split && w::cells(&sim.interiors[home], s).iter().any(|c| matches!(past.at(c.side, c.i), Beyond::Room(..))))
+                .max_by(|a, b| {
+                    // How far from the camera the wall stands, on average.
+                    let view = sim::cutaway::View::from_offset(sim::cutaway::EYE_OFFSET);
+                    let d = |s: Side| {
+                        let cs = w::cells(&sim.interiors[home], s);
+                        cs.iter().map(|c| sim::cutaway::depth_of(w::cell_point(&sim.interiors[home], c, 0.0), &view)).sum::<f32>() / cs.len().max(1) as f32
+                    };
+                    d(*a).total_cmp(&d(*b))
+                });
+            let party: Vec<w::Cell> = w::cells(&sim.interiors[home], far.unwrap_or(Side::Left))
+                .into_iter()
+                .filter(|c| matches!(past.at(c.side, c.i), Beyond::Room(..)) && w::cell_clear(&sim.interiors[home], c, 0))
+                .collect();
+            let mut pat = sim.interiors[home].front_door.inside;
+            let mut face = sim.interiors[home].v;
+            // The room the camera cuts open: your own, unless the knocked-through
+            // wall is on the side the cutaway cuts down; then the flat next door,
+            // where the same wall is a far one.
+            let mut seen_from = home;
+            if idx == 19 && party.len() >= 3 {
+                // The middle of the wall to walk through, two cells along for the
+                // boarded one, the first for the one under way.
+                let mid = party.len() / 2;
+                let (c0, c1, c2) = (party[mid], party[(mid + 2) % party.len()], party[0]);
+                let mut next_door = None;
+                for (c, times, plug) in [(c0, 2, false), (c1, 1, true)] {
+                    for _ in 0..times {
+                        if let Some(o) = w::knock(&mut sim.interiors[home], Some(&past), 0, c.side, c.i) {
+                            breaks.push(o.fx(true));
+                            if let Beyond::Room(j, js) = past.at(c.side, c.i) {
+                                w::open_twin(&mut sim.interiors[j], js, 0, o.at, o.open, true);
+                                if !plug {
+                                    next_door = Some((j, js, o.at));
+                                }
+                            }
+                        }
+                    }
+                    if plug {
+                        if let Some(sc) = sim.interiors[home].scars.iter_mut().find(|s| s.side == c.side && s.cell == c.i) {
+                            sc.plugged = true;
+                        }
+                    }
+                }
+                let intr = &mut sim.interiors[home];
+                if let Some(d) = intr.inner_door.as_mut() {
+                    d.removed = true;
+                    d.destroyed = true;
+                    d.open = true;
+                    d.hp = 0.0;
+                }
+                if !intr.colliders.is_empty() {
+                    let k = (intr.colliders.len() - 1) as u8;
+                    intr.gone.push(k);
+                    intr.furniture = intr.furniture.saturating_sub(1);
+                }
+                if c2.i != c0.i && c2.i != c1.i {
+                    intr.work = Some(sim::home::Work {
+                        job: sim::home::Job::Hole,
+                        target: w::target(c2.side, c2.i),
+                        done_min: 40.0,
+                        paid: vec![],
+                        floor: 0,
+                        total_min: 120.0,
+                    });
+                }
+                intr.curtains_closed = false;
+                intr.stove_fuel_s = 400.0;
+                intr.room_temp_c = 9.5;
+                intr.revision = intr.revision.wrapping_add(1);
+                pat = w::cell_point(&sim.interiors[home], &c0, -1.1);
+                face = w::outward(&sim.interiors[home], c0.side);
+                let view = sim::cutaway::View::from_offset(sim::cutaway::EYE_OFFSET);
+                let centre = sim.interiors[home].origin;
+                let near_side = sim::cutaway::depth_of(w::cell_point(&sim.interiors[home], &c0, 0.0), &view) < sim::cutaway::depth_of(centre, &view);
+                if let (true, Some((j, js, at))) = (near_side, next_door) {
+                    let them = &mut sim.interiors[j];
+                    them.curtains_closed = false;
+                    them.room_temp_c = 3.0;
+                    them.revision = them.revision.wrapping_add(1);
+                    let out = w::outward(&sim.interiors[j], js);
+                    seen_from = j;
+                    pat = at.sub(out.mul(1.6));
+                    face = out;
+                    // No stove next door: the last of the light, and a torch on the hole.
+                    sim.hour = 24.0 * 3.0 + hm(15, 50);
+                    sim.flashlight_on = true;
+                }
+            } else if idx == 21 && !party.is_empty() {
+                // The party-wall cell farthest from the partition between the two
+                // rooms, so the wall in front of you is the one to next door.
+                let intr = &sim.interiors[home];
+                let split: Vec<P2> = w::cells(intr, Side::Split).iter().map(|c| w::cell_point(intr, c, 0.0)).collect();
+                let clear_of = |c: &w::Cell| {
+                    let p = w::cell_point(intr, c, 0.0);
+                    split.iter().map(|s| s.dist(p)).fold(f32::MAX, f32::min)
+                };
+                // ...and one the panel takes as the wall in front (not a corner).
+                let picked = |c: &w::Cell| {
+                    w::nearest_cell(intr, w::cell_point(intr, c, -0.75), 2.2).is_some_and(|(n, _)| n.side == c.side && n.i == c.i)
+                };
+                let c = *party
+                    .iter()
+                    .filter(|c| picked(c))
+                    .max_by(|a, b| clear_of(a).total_cmp(&clear_of(b)))
+                    .unwrap_or(&party[party.len() / 2]);
+                pat = w::cell_point(&sim.interiors[home], &c, -0.75);
+                face = w::outward(&sim.interiors[home], c.side);
+            }
+            let mut tracers = Vec::new();
+            if idx == 20 {
+                // Two T-72B3 125 mm HE rounds (structural damage from
+                // data/russia/forces.json) on the front of a block near yours whose
+                // street side faces the camera, on the first and second floors up
+                // (a round at a ground-floor front of glass comes in through it).
+                let faces_eye = |j: usize| w::outward(&sim.interiors[j], Side::Front).dot(toward_eye);
+                let near_home = sim.interiors[home].origin;
+                let mut blocks: Vec<usize> = (0..sim.interiors.len())
+                    .filter(|&j| {
+                        let r = &sim.interiors[j];
+                        r.num_floors >= 3 && r.kind != InteriorKind::BasementShelter && faces_eye(j) > 0.6
+                    })
+                    .collect();
+                blocks.sort_by(|a, b| sim.interiors[*a].origin.dist(near_home).total_cmp(&sim.interiors[*b].origin.dist(near_home)));
+                let mut target = None;
+                for j in blocks {
+                    let intr = &sim.interiors[j];
+                    let out_dir = w::outward(intr, Side::Front);
+                    let past_j = &sim.beyond[j];
+                    let hits: Vec<(P2, P2, u8)> = w::cells(intr, Side::Front)
+                        .iter()
+                        .filter(|c| past_j.at(Side::Front, c.i) == Beyond::Street)
+                        .enumerate()
+                        .filter_map(|(k, c)| {
+                            let floor = 1 + (k % 2) as u8;
+                            let on = w::cell_point(intr, c, 0.0);
+                            let street = on.add(out_dir.mul(60.0)).add(intr.u.mul(8.0));
+                            let at = w::first_wall(&sim.interiors, street, on.sub(out_dir.mul(1.5)), floor)?;
+                            (at.dist(on) < 0.6).then_some((street, at, floor))
+                        })
+                        .collect();
+                    let picks: Vec<(P2, P2, u8)> = [1u8, 2u8].iter().filter_map(|f| hits.iter().find(|b| b.2 == *f).copied()).collect();
+                    if picks.len() == 2 {
+                        target = Some((j, picks));
+                        break;
+                    }
+                }
+                let sdmg = forces.vehicle_num("t72b3", "structural_dmg", 240.0);
+                let wall = w::weapon_mul("t72b3");
+                let mut out = sim::survival::TickOutput::default();
+                if let Some((j, picks)) = target {
+                    for (street, at, floor) in picks {
+                        sim.explode_on_walls(at, floor, 7.8, 95.0, sdmg, wall, false, forces, false, &mut out);
+                        tracers.push(TracerFx { from: [street.x, 1.9, -street.y], to: [at.x, floor as f32 * sim::interior::FLOOR_H + 1.1, -at.y], friendly: false });
+                    }
+                    let intr = &sim.interiors[j];
+                    pat = intr.front_door.outside.add(w::outward(intr, Side::Front).mul(3.0));
+                    face = w::outward(intr, Side::Front).mul(-1.0);
+                }
+                breaks.extend(out.breaks);
+                sim.body = sim::survival::Body::default();
+                sim.body.coat_bonus = 0.35;
+            }
+            sim.inv.tools = sim::home::HAMMER | sim::home::CROWBAR;
+            sim.inv.boards = 4;
+            sim.inv.nails = 30;
+            sim.player_at = pat;
+            sim.player_floor = 0;
+            sim.tick(&heihe.city, &heihe.ground, forces, &still, 0.05);
+            sim.player_at = pat;
+            sim.player_floor = 0;
+            if idx == 20 {
+                sim.active_interior = None;
+                sim.cutaway_interior = None;
+            } else {
+                sim.active_interior = Some(seen_from);
+                sim.cutaway_interior = Some(seen_from);
+                sim.active_interior_name = sim.interiors[seen_from].name.clone();
+                sim.hands_free = true;
+            }
+            sim.player_facing = face.y.atan2(face.x);
+            sim.player_anim = AnimState::Idle;
+            sim.sms = None;
+            sim.subtitle_ttl = 0.0;
+
+            clock.hour = sim.hour;
+            clock.speed = 1.0;
+            clock.blackout = sim.blackout;
+            clock.fog = 0.0;
+            clock.flashlight_on = sim.flashlight_on;
+            (pat, match idx { 19 => 2.3, 20 => 2.3, _ => 1.45 }, tracers)
         }
         16 => {
             // 17: 11:20 on 27 January, the eleventh day, one floor up in your own
@@ -1578,6 +1816,8 @@ fn run_interior(
     mut play: Option<ResMut<PlayState>>,
     atlas: Option<Res<FigureAtlas>>,
     mut screen: Option<ResMut<MenuScreen>>,
+    mut panel: Option<ResMut<crate::home_ui::HomePanel>>,
+    (mut debris, mut clear_debris): (Option<ResMut<crate::debris::Breaks>>, Option<ResMut<crate::debris::ClearDebris>>),
 ) {
     let Some(mut plan) = plan else { return };
     let (Some(play), Some(atlas)) = (play.as_deref_mut(), atlas.as_deref()) else {
@@ -1604,10 +1844,22 @@ fn run_interior(
     }
 
     if plan.frames == 0 {
-        let (pat, zoom, tracers) = configure_interior_scene(plan.index, &heihe, &play.forces, &mut play.sim, &mut clock);
+        let mut thrown = Vec::new();
+        let (pat, zoom, tracers) = configure_interior_scene(plan.index, &heihe, &play.forces, &mut play.sim, &mut clock, &mut thrown);
+        if let Some(d) = debris.as_deref_mut() {
+            d.0.extend(thrown);
+        }
+        if let Some(c) = clear_debris.as_deref_mut() {
+            c.0 = true;
+        }
         play.started = true;
         if let Some(s) = screen.as_deref_mut() {
-            *s = if INTERIOR_NAMES[plan.index] == "19_home_panel" { MenuScreen::Home } else { MenuScreen::Playing };
+            let name = INTERIOR_NAMES[plan.index];
+            *s = if name == "19_home_panel" || name == "22_room_panel" { MenuScreen::Home } else { MenuScreen::Playing };
+            if let Some(p) = panel.as_deref_mut() {
+                p.room = name == "22_room_panel";
+                p.shown.clear();
+            }
         }
         *pending_tracers = tracers;
 
