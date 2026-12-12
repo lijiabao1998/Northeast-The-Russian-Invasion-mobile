@@ -885,7 +885,7 @@ struct InteriorPlan {
     frames: u32,
 }
 
-const INTERIOR_NAMES: [&str; 22] = [
+const INTERIOR_NAMES: [&str; 25] = [
     "01_shop_interior_lit",
     "02_blackout_ambush_indoor",
     "03_player_home_stove",
@@ -908,6 +908,9 @@ const INTERIOR_NAMES: [&str; 22] = [
     "20_knocked_through",
     "21_shelled_front",
     "22_room_panel",
+    "23_first_smoke",
+    "24_fire_upstairs",
+    "25_stairwell_down",
 ];
 
 fn retarget_interior(mut commands: Commands, seed: Option<Res<InteriorPlanSeed>>) {
@@ -940,6 +943,48 @@ fn configure_interior_scene(
     sim.body.coat_bonus = 0.35;
 
     match idx {
+        22..=24 => {
+            // D2. Use the real clock for every stage of the same fire.
+            let eye = P2::new(sim::cutaway::EYE_OFFSET[0], -sim::cutaway::EYE_OFFSET[2]).norm();
+            let home = sim.home_index().unwrap();
+            let i = sim.interiors.iter().enumerate()
+                .filter(|(_, r)| r.num_floors >= 3 && r.half_w >= 3.1 && r.v.dot(eye) < -0.6)
+                .min_by(|(_, a), (_, b)| a.origin.dist(sim.interiors[home].origin).total_cmp(&b.origin.dist(sim.interiors[home].origin)))
+                .map(|(i, _)| i).unwrap_or(home);
+            let r = &mut sim.interiors[i];
+            r.floors[1].slabs[0][1].intact = false;
+            r.floors[1].slabs[0][1].hp = 0.0;
+            for c in [0, 2] {
+                r.floors[1].slabs[0][c].hp = 24.0;
+            }
+            sim.ignite(i, 0);
+            sim.step_room_fires([7.0, 80.0, 440.0][idx - 22]);
+            let r = &sim.interiors[i];
+            let pat = match idx {
+                22 => r.to_world(-0.8, r.depth * 0.32),
+                23 => r.origin.sub(r.v.mul(4.0)),
+                _ => r.to_world(0.0, r.depth * 0.72),
+            };
+            sim.hour = if idx == 24 { 24.0 + hm(11, 30) } else { hm(19, 47) + (idx-22) as f32 * 0.3 };
+            sim.blackout = true;
+            sim.weather = Weather::Clear;
+            sim.fog_density = 0.0;
+            sim.player_at = pat;
+            sim.player_floor = u8::from(idx == 24);
+            if idx != 23 {
+                sim.active_interior = Some(i);
+                sim.cutaway_interior = Some(i);
+                sim.active_interior_name = r.name.clone();
+                sim.current_room_temp = Some(r.room_temp_c);
+            }
+            sim.player_anim = AnimState::Idle;
+            sim.subtitle_ttl = 0.0;
+            sim.objective_zh.clear();
+            clock.hour = sim.hour;
+            clock.blackout = true;
+            clock.fog = 0.0;
+            (pat, if idx == 23 { 2.4 } else { 3.4 }, Vec::new())
+        }
         0 => {
             // 01: 17:10 inside Pharmacy — lit overhead ceiling light, tiles, counters, NPC shopkeeper, loot rings.
             let room_i = sim

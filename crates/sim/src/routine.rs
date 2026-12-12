@@ -41,6 +41,7 @@ pub enum Stop {
     Done,
     /// Can't rest here (outdoors, someone close).
     NotSafe,
+    Fire,
     /// Boots on the stairs: the sweep has reached your building.
     SweepComing,
     /// They came to your door.
@@ -82,6 +83,7 @@ impl Stop {
     pub fn text(self) -> (&'static str, &'static str) {
         match self {
             Stop::Done => ("日子过去了。", "The days have passed."),
+            Stop::Fire => ("楼里起火了，赶快起来！", "Fire in the building!"),
             Stop::NotSafe => ("这里静不下来。", "You can't settle here."),
             Stop::SweepComing => ("楼道里有靴子声：清查到你这栋楼了。", "Boots on the stairs: the sweep has reached your building."),
             Stop::Visit => ("有人来过你家门口。", "Someone came to your door."),
@@ -167,7 +169,8 @@ impl WorldSim {
     /// until something needs a decision. The street's patrols are not run: they
     /// move on while you stay in, and come back when real time resumes.
     pub fn pass_time(&mut self, city: &City, ground: &Ground, forces: &Forces, r: &Routine, hours: f32) -> Passed {
-        let _ = (ground, forces);
+        self.know_walls(ground);
+        let _ = forces;
         if self.can_rest().is_err() {
             return Passed { hours: 0.0, stop: if self.dead { Stop::Dead } else { Stop::NotSafe } };
         }
@@ -201,6 +204,7 @@ impl WorldSim {
                 self.last_rain_hour = self.hour;
             }
 
+            self.step_fires(dt);
             self.step_calendar(&mut out);
             if self.dead {
                 stop = Stop::Dead;
@@ -247,13 +251,15 @@ impl WorldSim {
                 break;
             }
 
+            if self.fire_alarm() {
+                stop = Stop::Fire;
+                break;
+            }
             self.step_rooms(dt, &mut out);
             if self.step_body_resting(city, dt) {
                 stop = Stop::Dead;
                 break;
             }
-            self.step_fires(dt);
-
             let i = self.active_interior;
             let room_c = i.map(|i| self.interiors[i].room_temp_c).unwrap_or(-30.0);
             let fuel_left = self.have(Good::Coal) + self.have(Good::Wood) + i.map(|i| self.interiors[i].furniture).unwrap_or(0);

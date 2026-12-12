@@ -97,6 +97,8 @@ pub struct FigureAtlas {
     pub track_mesh: Handle<Mesh>,
     pub veh_track_mesh: Handle<Mesh>,
     pub smoke_puff_mesh: Handle<Mesh>,
+    pub flame_mesh: Handle<Mesh>,
+    pub flame_mat: Handle<StandardMaterial>,
     pub ember_mesh: Handle<Mesh>,
     pub wheel_mesh: Handle<Mesh>,
     pub snow_mesh: Handle<Mesh>,
@@ -199,6 +201,7 @@ pub struct ActorPools {
     wrecks_ember: HashMap<u32, Entity>,
     wrecks_wheel: HashMap<u32, Entity>,
     smoke_clouds: HashMap<u32, Entity>,
+    room_fire: HashMap<u32, Entity>,
     xray_silhouettes: HashMap<u32, Entity>,
     militia_rings: HashMap<u32, Entity>,
     cmd_ring: Option<Entity>,
@@ -390,6 +393,21 @@ fn build_crater_soup() -> Soup {
             [0.0, 1.0, 0.0],
             mud_rim,
         );
+    }
+    s
+}
+
+fn build_flame_soup() -> Soup {
+    let mut s = Soup::default();
+    // Five tapered tongues, with a brighter, shorter core at the base.
+    for (x, z, y) in [(-0.33, 0.08, 1.34), (0.29, 0.03, 1.65), (0.14, 0.09, 1.88), (-0.16,-0.21,1.47)] {
+        s.boxed(P2::new(x, z), y, [0.04, 0.09, 0.04], 0.0, Rgb { r: 1.0, g: 0.77, b: 0.32 });
+    }
+    for (x, z, h) in [(-0.41, 0.04, 0.96), (0.33, -0.09, 1.18), (0.04, 0.12, 1.61), (-0.2, -0.19, 0.78), (0.2, 0.28, 0.69)] {
+        let at = P2::new(x, z);
+        s.cone(at, 0.0, 0.24, h, 5, Rgb { r: 1.0, g: 0.30, b: 0.04 });
+        s.cone(at, 0.0, 0.29, h * 0.63, 6, Rgb { r: 1.0, g: 0.64, b: 0.08 });
+        s.cone(at, 0.0, 0.31, h * 0.32, 5, Rgb { r: 1.0, g: 0.88, b: 0.38 });
     }
     s
 }
@@ -822,6 +840,12 @@ pub fn setup_play(
         track_mesh: meshes.add(to_mesh(&build_prop_soup([0.28, 0.03, 0.50], Rgb { r: 0.52, g: 0.60, b: 0.72 }))),
         veh_track_mesh: meshes.add(to_mesh(&build_veh_track_soup())),
         smoke_puff_mesh: meshes.add(to_mesh(&build_smoke_soup())),
+        flame_mesh: meshes.add(to_mesh(&build_flame_soup())),
+        flame_mat: materials.add(StandardMaterial {
+            unlit: true,
+            base_color: Color::linear_rgb(3.0, 1.5, 1.0),
+            ..default()
+        }),
         ember_mesh: meshes.add(to_mesh(&build_prop_soup([1.45, 0.65, 1.85], Rgb { r: 1.0, g: 0.42, b: 0.10 }))),
         wheel_mesh: meshes.add(to_mesh(&build_prop_soup([0.36, 0.82, 0.82], Rgb { r: 0.10, g: 0.11, b: 0.12 }))),
         snow_mesh: meshes.add(to_mesh(&build_prop_soup([0.09, 0.09, 0.09], Rgb { r: 1.0, g: 1.0, b: 1.0 }))),
@@ -1574,6 +1598,12 @@ pub fn step_play(
     };
     // J: tired, lie down; not tired, let the days pass by the routine; again, stop.
     let mut input = input;
+    if input.fortify_or_stove && play.sim.fire_here().burning() {
+        input.fortify_or_stove = false;
+        if let Some(i) = play.sim.work_room() {
+            input.home.push(sim::home::HomeCmd::Douse(i, play.sim.player_floor));
+        }
+    }
     if !map_open && keys.just_pressed(KeyCode::KeyJ) && crate::coop::active() {
         // With others there are no days at a glance: everyone lies down, or nobody sleeps.
         input.toggle_sleep = true;
@@ -1621,7 +1651,8 @@ pub fn step_play(
         play.sim.player_facing = play.flashlight_yaw;
     }
 
-    let was_danger = play.sim.challenged
+    let was_danger = play.sim.fire_alarm()
+        || play.sim.challenged
         || play.sim.under_fire_for > 0.0
         || play.sim.fpv.is_some()
         || play.sim.lancet.is_some()
@@ -1697,7 +1728,8 @@ pub fn step_play(
         }
     }
 
-    let now_danger = play.sim.challenged
+    let now_danger = play.sim.fire_alarm()
+        || play.sim.challenged
         || play.sim.under_fire_for > 0.0
         || play.sim.fpv.is_some()
         || play.sim.lancet.is_some()
@@ -2181,7 +2213,7 @@ pub fn sync_actors(
                     }
                 }
             }
-            if intr.num_floors > 1 {
+            if intr.stairs_to(active_intr_floor) || intr.stairs_to(active_intr_floor + 1) {
                 let st = intr.stairwell_world();
                 stair_tf = Some(Transform::from_xyz(st.x, active_intr_floor as f32 * FLOOR_H + 0.08, -st.y).with_scale(Vec3::splat(0.55)));
             }
@@ -2218,6 +2250,20 @@ pub fn sync_actors(
     let fog = play.sim.fog_density.clamp(0.0, 1.0);
     let beam_yaw = if play.cursor_world.is_some() { play.flashlight_yaw } else { play.sim.player_facing };
     let fwd = P2::new(beam_yaw.cos(), beam_yaw.sin());
+    // Reuse these positions for light and smoke. Looking up a building
+    // footprint is unnecessary for all the flats that aren't on fire.
+    let fires: Vec<_> = play.sim.interiors.iter().enumerate().filter_map(|(i, intr)| {
+        if !intr.burning() || play.sim.player_at.dist(intr.origin) > 180.0 {
+            return None;
+        }
+        let inside = play.sim.cutaway_interior == Some(i);
+        let at = if inside {
+            intr.to_world(intr.half_w * 0.43, intr.depth * 0.28)
+        } else {
+            crate::facade::fire_front(intr, &heihe.city)
+        };
+        Some((i, intr, inside, at))
+    }).collect();
     for (mut tf, mut pl, mut vis, kind) in &mut lights_q {
         match kind {
             IndoorLightKind::Room => {
@@ -2230,7 +2276,33 @@ pub fn sync_actors(
                 }
             }
             IndoorLightKind::Stove => {
-                if active_intr_floor == 0 {
+                // Share the warm point light instead of adding lights for
+                // every fire in the city on a phone.
+                if let Some(intr) = active_intr.filter(|r| r.floors[active_intr_floor as usize].fire.burning()) {
+                    let at = intr.to_world(intr.half_w * 0.43, intr.depth * 0.28);
+                    tf.translation = Vec3::new(at.x, light_base_y + 1.28, -at.y);
+                    pl.intensity = (if intr.floors[active_intr_floor as usize].fire.full() { 96_000.0 } else { 36_000.0 })
+                        * (1.0 + 0.12 * (time.elapsed_secs() * 9.0).sin());
+                    *vis = Visibility::Inherited;
+                } else if active_intr.is_none() && !fires.is_empty() {
+                    // One glow for the closest burning facade, even when
+                    // several storeys have caught. Put it outside the shell.
+                    let (_, r, _, at) = fires.iter().min_by(|a, b| {
+                        a.3.dist(play.sim.player_at).total_cmp(&b.3.dist(play.sim.player_at))
+                    }).unwrap();
+                    let p = at.sub(r.v.mul(1.55));
+                    let mut count = 0.0;
+                    let mut sum = 0.0;
+                    for (f, level) in r.floors.iter().enumerate().filter(|(_, level)| level.fire.burning()) {
+                        let weight = if level.fire.full() { 1.0 } else { 0.5 };
+                        count += weight;
+                        sum += weight * f as f32;
+                    }
+                    tf.translation = Vec3::new(p.x, FLOOR_H * sum / count + 1.6, -p.y);
+                    pl.intensity = (78_000.0 * count).min(215_000.0) * (1.0 + 0.13 * (time.elapsed_secs() * 7.1).sin());
+                    *vis = Visibility::Inherited;
+                } else if active_intr_floor == 0 {
+                    pl.intensity = 56_000.0;
                     if let Some(st) = active_intr.filter(|it| it.stove_fuel_s > 0.0).and_then(|it| it.stove_at) {
                         tf.translation = Vec3::new(st.x, 0.85, -st.y);
                         *vis = Visibility::Inherited;
@@ -2459,6 +2531,35 @@ pub fn sync_actors(
         upsert_pooled(&mut commands, &mut pools.smoke_clouds, &mut pool_q, sc.id, atlas.smoke_puff_mesh.clone(), mat, tf, &mut seen);
     }
     prune_pool(&mut commands, &mut pools.smoke_clouds, &seen);
+
+    // One shared flame mesh and three rising puffs per nearby fire. Above
+    // the cutaway, hide higher floors rather than drawing them over the hero.
+    seen.clear();
+    for (i, intr, inside, at) in fires {
+        for (f, level) in intr.floors.iter().enumerate() {
+            if !level.fire.burning() || (inside && f > active_intr_floor as usize) {
+                continue;
+            }
+            let key = (i as u32 * 256 + f as u32) * 4;
+            let t = time.elapsed_secs() + (key % 197) as f32 * 0.17;
+            let scale = if level.fire.full() { 1.28 } else { 0.74 };
+            let y = f as f32 * FLOOR_H + if inside { 0.14 } else { 0.64 };
+            let tf = Transform::from_xyz(at.x, y, -at.y)
+                .with_rotation(Quat::from_rotation_y(intr.u.y.atan2(intr.u.x) + (t * 3.0).sin() * 0.2))
+                .with_scale(Vec3::new(1.3, 1.0 + 0.14 * (t * 9.0).sin(), 0.85) * scale);
+            upsert_pooled(&mut commands, &mut pools.room_fire, &mut pool_q, key, atlas.flame_mesh.clone(), &atlas.flame_mat, tf, &mut seen);
+            for j in 1..=3 {
+                let rise = (t * 0.43 + j as f32 / 3.0).fract();
+                let drift = rise * rise * if inside { 0.8 } else { 2.6 };
+                let h = scale * (1.05 + rise * if inside { 2.4 } else { 6.0 });
+                let tf = Transform::from_xyz(at.x + drift, y + h, -at.y - drift * 0.35)
+                    .with_rotation(Quat::from_rotation_y(rise * 2.3))
+                    .with_scale(Vec3::splat(scale * (0.38 + rise * 0.65) * (1.0 - rise.powi(6))));
+                upsert_pooled(&mut commands, &mut pools.room_fire, &mut pool_q, key + j, atlas.smoke_puff_mesh.clone(), &atlas.smoke_dark_mat, tf, &mut seen);
+            }
+        }
+    }
+    prune_pool(&mut commands, &mut pools.room_fire, &seen);
 
     seen.clear();
     for b in &play.sim.blood_marks {
@@ -2996,7 +3097,10 @@ pub fn sync_hud(
                 };
             }
             HudRole::Notice => {
-                let msg = if s.tank_lock_warning {
+                let fire = s.fire_notice();
+                let msg = if let Some(ref warning) = fire {
+                    warning.as_str()
+                } else if s.tank_lock_warning {
                     "警告！俄军坦克主炮锁定你！快横向撤离或防楼板塌陷！"
                 } else if s.under_fire_for > 0.0 {
                     "他们在朝你开枪！快找遮挡"

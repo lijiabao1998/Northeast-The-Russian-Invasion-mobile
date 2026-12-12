@@ -59,11 +59,12 @@ fn mark_facades(
         .get_or_insert_with(|| materials.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.95, ..default() }))
         .clone();
     for (i, intr) in s.interiors.iter().enumerate() {
-        if intr.scars.is_empty() && !marks.built.contains_key(&i) {
+        let burnt = intr.floors.iter().any(|f| f.fire.charred());
+        if !burnt && intr.scars.is_empty() && !marks.built.contains_key(&i) {
             continue;
         }
         let beyond = s.beyond.get(i);
-        let has = intr.scars.iter().any(|sc| faces_street(beyond, sc));
+        let has = burnt || intr.scars.iter().any(|sc| faces_street(beyond, sc));
         let fresh = marks.built.get(&i).is_some_and(|b| b.revision == intr.revision);
         if !has || !fresh {
             if let Some(old) = marks.built.remove(&i) {
@@ -127,6 +128,15 @@ fn shell_face(ring: &[P2], at: P2, out: P2) -> Option<f32> {
 /// How far the facade's window frames stand out of the wall (sim::facade).
 const FRAMES_OUT: f32 = 0.13;
 
+/// The street-facing window of this flat, just outside the building shell.
+pub fn fire_front(intr: &Interior, city: &sim::city::City) -> P2 {
+    let at = intr.to_world(intr.half_w * 0.43, 0.0);
+    let out = walls::outward(intr, Side::Front);
+    let off = city.buildings.iter().find(|b| b.id == intr.building_id)
+        .and_then(|b| shell_face(&b.footprint, at, out)).unwrap_or(0.2);
+    at.add(out.mul(off + FRAMES_OUT + 0.12))
+}
+
 fn build(intr: &Interior, beyond: Option<&walls::RoomBeyond>, city: &sim::city::City) -> (Soup, Soup) {
     let mut wall = Soup::default();
     let mut street = Soup::default();
@@ -136,6 +146,22 @@ fn build(intr: &Interior, beyond: Option<&walls::RoomBeyond>, city: &sim::city::
     let pock = Rgb { r: 0.27, g: 0.24, b: 0.21 };
     let board = Rgb { r: 0.48, g: 0.35, b: 0.22 };
     let bricks = [Rgb { r: 0.56, g: 0.33, b: 0.25 }, Rgb { r: 0.50, g: 0.29, b: 0.22 }, Rgb { r: 0.64, g: 0.60, b: 0.55 }];
+    // Soot climbs above this flat's window. Leave neighbouring bays alone.
+    for (f, floor) in intr.floors.iter().enumerate().filter(|(_, f)| f.fire.charred()) {
+        let p = fire_front(intr, city);
+        let y = walls::storey_base(f as u8) + 0.63;
+        let yaw = intr.u.y.atan2(intr.u.x);
+        let width = (intr.half_w * 0.86).min(2.5);
+        for k in 0..9 {
+            let h = hash01(intr.id as i64, 100 + k) * 0.88 + 1.62;
+            let at = p.add(intr.u.mul((k as f32 - 4.0) * width / 8.0)).add(intr.v.mul(0.06));
+            wall.boxed(at, y - 0.13, [width / 8.0, h, 0.02], yaw, soot);
+        }
+        wall.boxed(p, y, [width, 1.42, 0.04], yaw, dark);
+        if floor.fire == sim::fire::Fire::Burnt {
+            wall.boxed(p, y - 0.07, [width + 0.14, 0.09, 0.22], yaw, pock);
+        }
+    }
     for (k, s) in intr.scars.iter().enumerate().filter(|(_, s)| faces_street(beyond, s)) {
         let Some(c) = walls::cell(intr, s.side, s.cell) else { continue };
         let out = walls::outward(intr, s.side);

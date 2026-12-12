@@ -1255,17 +1255,19 @@ fn show_context(
             *v = want;
         }
     }
-    if pad.kind > 0 {
-        let label = format!("工事：{}", s.selected_barricade.label());
-        for (what, children) in &buttons {
-            if !matches!(what, PadButton::Kind) {
-                continue;
-            }
-            for c in children.iter() {
-                if let Ok(mut t) = texts.get_mut(c) {
-                    if t.0 != label {
-                        t.0.clone_from(&label);
-                    }
+    let kind = (pad.kind > 0).then(|| format!("工事：{}", s.selected_barricade.label()));
+    for (what, children) in &buttons {
+        let label = match what {
+            PadButton::Kind => kind.as_deref().unwrap_or("工事种类"),
+            PadButton::Key(KeyCode::KeyT) if s.fire_here().small() => "T 扑火\n水 ×1",
+            PadButton::Key(KeyCode::KeyT) if s.fire_here().full() => "火太大\n快撤",
+            PadButton::Key(KeyCode::KeyT) => "T 顶门\n添火",
+            _ => continue,
+        };
+        for c in children.iter() {
+            if let Ok(mut t) = texts.get_mut(c) {
+                if t.0 != label {
+                    t.0 = label.into();
                 }
             }
         }
