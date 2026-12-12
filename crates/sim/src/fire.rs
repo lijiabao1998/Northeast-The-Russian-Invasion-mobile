@@ -242,6 +242,9 @@ impl WorldSim {
 
     pub fn fire_notice(&self) -> Option<String> {
         match self.fire_here() {
+            Fire::Lit(t) if t < FULL && self.inv.water == 0 => {
+                Some(format!("起火 · 身上没水 · {} 秒后火势失控", FULL - t))
+            }
             Fire::Lit(t) if t < FULL => Some(format!(
                 "{} · {} 秒内按 T 扑火 · 剩水 {}",
                 if self.smoke_here() {

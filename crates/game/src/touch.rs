@@ -1259,6 +1259,7 @@ fn show_context(
     for (what, children) in &buttons {
         let label = match what {
             PadButton::Kind => kind.as_deref().unwrap_or("工事种类"),
+            PadButton::Key(KeyCode::KeyT) if s.fire_here().small() && s.inv.water == 0 => "缺水\n快撤",
             PadButton::Key(KeyCode::KeyT) if s.fire_here().small() => "T 扑火\n水 ×1",
             PadButton::Key(KeyCode::KeyT) if s.fire_here().full() => "火太大\n快撤",
             PadButton::Key(KeyCode::KeyT) => "T 顶门\n添火",

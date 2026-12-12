@@ -58,6 +58,47 @@ fn only_an_open_party_wall_carries_fire_and_not_a_tick_early() {
 }
 
 #[test]
+fn the_door_prompt_and_t_action_agree_on_entering_the_burning_flat() {
+    let (mut s, _, _, _) = home_and_next_door();
+    s.fire_next_door();
+    let i = s.interiors.iter().position(Interior::burning).unwrap();
+    s.player_at = s.interiors[i].front_door.outside;
+    s.inv.water = 0;
+    s.inv.scrap = 2;
+    step(&mut s, SimInput::default());
+    step(
+        &mut s,
+        SimInput {
+            interact_just_pressed: true,
+            ..Default::default()
+        },
+    );
+    step(
+        &mut s,
+        SimInput {
+            fortify_or_stove: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(s.active_interior, Some(i));
+    assert!(s.fire_notice().unwrap().contains("没水"));
+    assert!(s.prompt.contains("开关门") && !s.prompt.contains("顶死门"));
+    assert_eq!(s.inv.scrap, 2);
+    assert_eq!(s.interiors[i].front_door.barricade_hp, 0.0);
+    s.inv.water = 1;
+    assert!(s.fire_notice().unwrap().contains("T 扑火"));
+    step(
+        &mut s,
+        SimInput {
+            home: vec![HomeCmd::Douse(i, 0)],
+            ..Default::default()
+        },
+    );
+    assert!(s.fire_here().is_clear());
+    assert!(s.prompt.contains("顶死门"));
+}
+
+#[test]
 fn a_water_is_spent_only_on_the_right_floor_before_the_deadline() {
     let (mut s, home, _, _) = home_and_next_door();
     s.ignite(home, 0);

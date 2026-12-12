@@ -36,7 +36,7 @@ Heat takes 35 points from the upper slabs at the fire and immediately above it. 
 
 `cargo test -p sim -p net` includes first-night timing, walls boarded from either side, no-cost failed actions, a burning save, a pre-fire save shape, smoke, sleep, routine interruption, a missing landing, a collapsed bay, and a guest spending water over loopback. The existing test that reused a destroyed landing now starts its independent upper-floor case in a fresh world. It retains the original checks.
 
-The local suite passed 232 checks. The one ordinarily ignored wall report also passed when run explicitly. D1 and D2 each ran the two-morning home bot with seed 0. Both reached 19 January at 07:00 alive with the same supplies and body readings. This checks one route through the first two nights.
+The local suite covers the doorway prompt, the no-water warning and the return of the normal T action once the fire is out. The ordinarily ignored wall report also passed when run explicitly. D1 and D2 each ran the two-morning home bot with seed 0. Both reached 19 January at 07:00 alive with the same supplies and body readings. This checks one route through the first two nights.
 
 A separate run used D1's `days_bot 1 2 hide` at home, seed 0, writing into an isolated save directory. D2 read the real compressed save at hour 55.001, resumed for 200 ticks to hour 55.043 with 714 interiors, then saved and reloaded an active fire. The first-night fire did not replay.
 

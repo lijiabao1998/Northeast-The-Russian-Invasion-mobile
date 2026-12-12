@@ -4382,7 +4382,7 @@ impl WorldSim {
             } else {
                 intr_name.clone()
             };
-            if is_home && !self.home_visited {
+            if is_home && !self.home_visited && !self.fire_here().burning() {
                 self.home_visited = true;
                 self.say(
                     "回到家了！铁门耐撞（按 E 开关，按 T 顶门），可沿楼梯 Space 上楼观望，里屋有煤炉和储物柜。",
@@ -4452,9 +4452,12 @@ impl WorldSim {
         // At home, once a bar is fitted (crate::home), T drops and lifts it. The
         // quick fixes below (a scrap to wedge the door, to board a gone window)
         // stay as they were.
+        // A T press sent while entering the room must never wedge the
+        // exit after this floor catches fire. Douse carries its own target.
+        let use_t = input.fortify_or_stove && !self.fire_here().burning();
         let mut home_t = false;
         let at_home = self.player_floor == 0 && self.active_interior.is_some_and(|i| self.home_index() == Some(i));
-        if input.fortify_or_stove && at_home {
+        if use_t && at_home {
             let i = self.active_interior.expect("at home");
             let intr = &self.interiors[i];
             let by_stove = intr.stove_at.is_some_and(|p| p.dist(pat) <= 2.4);
@@ -4464,7 +4467,7 @@ impl WorldSim {
                 home_t = true;
             }
         }
-        if input.fortify_or_stove && !home_t {
+        if use_t && !home_t {
             if let Some(i) = self.active_interior.or(self.cutaway_interior) {
                 let intr = &mut self.interiors[i];
                 let d_stove = intr.stove_at.map(|p| p.dist(pat)).unwrap_or(f32::MAX);
@@ -5181,7 +5184,11 @@ impl WorldSim {
                     return true;
                 }
                 let state = if was_open { "敞开" } else { "闭合" };
-                self.prompt = format!("{dname}({state})：按 E 开关门 · 按 T 耗1废铁顶死门 · K窗帘 · L手电");
+                self.prompt = if self.fire_here().burning() {
+                    format!("{dname}({state}) · 按 E 开关门")
+                } else {
+                    format!("{dname}({state})：按 E 开关门 · 按 T 耗1废铁顶死门 · K窗帘 · L手电")
+                };
                 return true;
             }
         }
@@ -5224,6 +5231,14 @@ impl WorldSim {
 
         self.hands_free = in_room;
         let intr = &self.interiors[i_idx];
+        if self.fire_here().burning() {
+            self.prompt = if pf == 0 && intr.stove_at.is_some_and(|p| p.dist(pat) <= 2.4) && intr.stove_fuel_s >= self.melt_fuel_s() {
+                "按 E 化雪喝水".into()
+            } else {
+                format!("{} · {} 楼", intr.name, pf + 1)
+            };
+            return true;
+        }
         if pf > 0 {
             self.prompt = format!(
                 "楼上 [{} {}F/{}F {:.1}°C] · E 动手（凿墙、封洞）· 俯掷燃烧瓶(V)2×伤 · Space/Ctrl去楼梯换层",
