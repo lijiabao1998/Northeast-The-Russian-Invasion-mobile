@@ -8,6 +8,7 @@ pub mod cmab;
 pub mod cutaway;
 pub mod facade;
 pub mod figure;
+pub mod fire;
 pub mod forces;
 pub mod geom;
 pub mod home;

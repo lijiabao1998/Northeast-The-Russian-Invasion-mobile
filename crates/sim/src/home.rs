@@ -469,6 +469,8 @@ pub enum HomeCmd {
     Unhide,
     /// Things worth selling, for the market.
     Belongings,
+    /// The room and floor shown when T was pressed, also in co-op.
+    Douse(usize, u8),
 }
 
 /// What the windows and their covers do to the flat's heat: `mul` scales the
@@ -839,6 +841,10 @@ impl WorldSim {
         }
         let Some(room) = self.work_room() else { return };
         match cmd {
+            HomeCmd::Douse(i, floor) => {
+                self.douse(*i, *floor);
+                return;
+            }
             HomeCmd::Start(job, target) => {
                 self.start_job(room, *job, *target);
                 return;
@@ -882,7 +888,7 @@ impl WorldSim {
                 self.inv.ammo += ammo;
                 self.say("从柜子里拿上了吃的、水和药。", "You take the food, water and medicine from the cupboard.");
             }
-            HomeCmd::Start(..) | HomeCmd::PutDown => {}
+            HomeCmd::Start(..) | HomeCmd::PutDown | HomeCmd::Douse(..) => {}
             HomeCmd::Hide => {
                 if self.carried_contraband().is_empty() {
                     return;

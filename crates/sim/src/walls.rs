@@ -983,7 +983,7 @@ pub fn storey_base(floor: u8) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::city::City;
     use crate::forces::Forces;
@@ -1034,7 +1034,7 @@ mod tests {
     }
 
     /// A world with you standing in your flat, and the flat next door.
-    fn home_and_next_door() -> (WorldSim, usize, usize, Cell) {
+    pub(crate) fn home_and_next_door() -> (WorldSim, usize, usize, Cell) {
         let mut sim = WorldSim::new(&heihe().city);
         let home = sim.home_index().expect("a home");
         sim.player_at = sim.interiors[home].front_door.inside;

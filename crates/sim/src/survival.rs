@@ -794,6 +794,7 @@ pub enum WakeReason {
     Thirst,
     Hunger,
     Hurt,
+    Fire,
 }
 
 impl WakeReason {
@@ -807,6 +808,7 @@ impl WakeReason {
             Self::Thirst => ("渴醒了。", "Thirst wakes you."),
             Self::Hunger => ("饿醒了。", "Hunger wakes you."),
             Self::Hurt => ("疼醒了。", "Pain wakes you."),
+            Self::Fire => ("闻到烟味，楼里着火了！", "Smoke wakes you. Fire in the building!"),
         }
     }
 }
@@ -1444,6 +1446,9 @@ pub struct WorldSim {
     pub fire_barrels: Vec<P2>,
     /// Seconds each fire in `fire_barrels` has left (infinite for a barrel).
     fire_ttl: Vec<f32>,
+    /// Fraction of the next whole indoor fire step, including across saves.
+    #[serde(default)]
+    pub(crate) fire_clock: f32,
     pub tracks: Vec<SnowTrack>,
     pub craters: Vec<Crater>,
     pub wrecks: Vec<VehicleWreck>,
@@ -1681,6 +1686,7 @@ impl WorldSim {
             barricades: Vec::new(),
             fire_barrels: Vec::new(),
             fire_ttl: Vec::new(),
+            fire_clock: 0.0,
             tracks: Vec::new(),
             craters: Vec::new(),
             wrecks: Vec::new(),
@@ -1927,6 +1933,14 @@ impl WorldSim {
     /// sheet, the sweep and the visits. Shared by real time and by days that pass
     /// at a glance.
     pub(crate) fn step_calendar(&mut self, out: &mut TickOutput) {
+        // Also crossed by quarter-hour steps. Don't replay the first evening
+        // when an older save from a later day is loaded.
+        if self.hour >= hm(19, 45) && self.events_fired & (1 << 10) == 0 {
+            self.events_fired |= 1 << 10;
+            if self.hour < hm(20, 0) {
+                self.fire_next_door();
+            }
+        }
         let open = self.ice_cm() <= 0.0;
         if open != self.river_open {
             self.river_open = open;
@@ -2842,15 +2856,15 @@ impl WorldSim {
             if w == Weather::Rain {
                 self.last_rain_hour = self.hour;
             }
+            self.step_fires(dt);
             self.step_calendar(&mut out);
-            if self.dead || self.active_interior != where0 {
+            if self.dead || self.active_interior != where0 || self.fire_alarm() {
                 break;
             }
             self.step_rooms(dt, &mut out);
             if self.step_body_still(city, dt, in_hall) {
                 break;
             }
-            self.step_fires(dt);
             if self.body.temp < crate::occupation::get().num("filtration", "leave_line_c") {
                 break;
             }
@@ -3365,6 +3379,8 @@ impl WorldSim {
             Err(("", ""))
         } else if self.active_interior.is_none() {
             Err(("得先进屋才行。", "Get indoors first."))
+        } else if self.wake_for_fire() {
+            Err(("楼里起火了，不能休息。", "You cannot rest in a burning building."))
         } else if self.challenged || self.under_fire_for > 0.0 || self.nearest_enemy_m() < SLEEP_QUIET_M {
             Err(("外面有动静，静不下来。", "There is movement outside."))
         } else {
@@ -3400,6 +3416,9 @@ impl WorldSim {
     }
 
     fn wake_reason(&self, out: &TickOutput, hp_before: f32) -> Option<WakeReason> {
+        if self.wake_for_fire() {
+            return Some(WakeReason::Fire);
+        }
         if out.player_hit || self.body.hp < hp_before - 0.001 {
             return Some(WakeReason::Hurt);
         }
@@ -3636,6 +3655,11 @@ impl WorldSim {
     /// the quick-use keys. True when they died (the step ends for them).
     fn person_body(&mut self, city: &City, ground: &Ground, input: &SimInput, dt: f32, out: &mut TickOutput) -> bool {
         let indoors = self.active_interior.is_some();
+        let hazard = if self.fire_here().full() { 6.0 } else if self.smoke_here() { 1.5 } else { 0.0 };
+        if hazard > 0.0 && self.body.hurt(hazard * dt, 0.0, 1.0) {
+            self.kill_player("没能逃出着火的楼。", "You did not make it out of the burning building.");
+            return true;
+        }
         let sheltered = city.near_heat(self.player_at) || indoors;
         let on_ice = !indoors && ground.on_ice(self.player_at);
         // Thin ice (the freeze-up, the thaw) may give way under you.
@@ -4090,6 +4114,12 @@ impl WorldSim {
     }
 
     fn add_fire(&mut self, at: P2, ttl: f32) {
+        if ttl.is_finite() {
+            if let Some(i) = self.interiors.iter().position(|r| r.contains(at)) {
+                self.ignite(i, 0);
+                return;
+            }
+        }
         self.fire_ttl.resize(self.fire_barrels.len(), f32::INFINITY);
         self.fire_barrels.push(at);
         self.fire_ttl.push(ttl);
@@ -4097,6 +4127,7 @@ impl WorldSim {
 
     /// Burn the fires down; a barrel goes out when it is knocked over.
     pub(crate) fn step_fires(&mut self, dt: f32) {
+        self.step_room_fires(dt);
         // Fires put in from outside (the picture scenes) burn like barrels.
         self.fire_ttl.resize(self.fire_barrels.len(), f32::INFINITY);
         let knocked: Vec<P2> = self
@@ -4177,10 +4208,10 @@ impl WorldSim {
                 out.player_hit = true;
                 let roll = self.next_rand(93);
                 if self.body.hurt(18.0, 0.35, roll) {
-                    self.kill_player("楼板被炮火炸穿，你从高楼摔了下来！", "Floor slab collapsed beneath you!");
+                    self.kill_player("楼板塌了，你从高楼摔了下来！", "Floor slab collapsed beneath you!");
                     return;
                 }
-                self.say("脚下楼板已被炸穿！重重摔下一层楼！", "Floor slab blasted open! Fell through to lower floor!");
+                self.say("脚下楼板塌了！重重摔下一层楼！", "The slab gave way! You fell through a floor!");
             }
         }
         if self.seat_id != 0 {
@@ -4351,7 +4382,7 @@ impl WorldSim {
             } else {
                 intr_name.clone()
             };
-            if is_home && !self.home_visited {
+            if is_home && !self.home_visited && !self.fire_here().burning() {
                 self.home_visited = true;
                 self.say(
                     "回到家了！铁门耐撞（按 E 开关，按 T 顶门），可沿楼梯 Space 上楼观望，里屋有煤炉和储物柜。",
@@ -4360,7 +4391,10 @@ impl WorldSim {
             }
             if input.floor_delta != 0 {
                 if num_floors > 1 && stair_dist <= 2.65 {
-                    if input.floor_delta > 0 && self.player_floor < max_f {
+                    let flight = if input.floor_delta > 0 { self.player_floor + 1 } else { self.player_floor };
+                    if flight > 0 && flight <= max_f && !self.interiors[i].stairs_to(flight) {
+                        self.say("这段楼梯塌了。", "This flight of stairs is gone.");
+                    } else if input.floor_delta > 0 && self.player_floor < max_f {
                         self.player_floor += 1;
                         self.say(
                             &format!("顺楼梯登上 {intr_name} {} 楼（Space/Ctrl 切换楼层）。", self.player_floor + 1),
@@ -4418,9 +4452,12 @@ impl WorldSim {
         // At home, once a bar is fitted (crate::home), T drops and lifts it. The
         // quick fixes below (a scrap to wedge the door, to board a gone window)
         // stay as they were.
+        // A T press sent while entering the room must never wedge the
+        // exit after this floor catches fire. Douse carries its own target.
+        let use_t = input.fortify_or_stove && !self.fire_here().burning();
         let mut home_t = false;
         let at_home = self.player_floor == 0 && self.active_interior.is_some_and(|i| self.home_index() == Some(i));
-        if input.fortify_or_stove && at_home {
+        if use_t && at_home {
             let i = self.active_interior.expect("at home");
             let intr = &self.interiors[i];
             let by_stove = intr.stove_at.is_some_and(|p| p.dist(pat) <= 2.4);
@@ -4430,7 +4467,7 @@ impl WorldSim {
                 home_t = true;
             }
         }
-        if input.fortify_or_stove && !home_t {
+        if use_t && !home_t {
             if let Some(i) = self.active_interior.or(self.cutaway_interior) {
                 let intr = &mut self.interiors[i];
                 let d_stove = intr.stove_at.map(|p| p.dist(pat)).unwrap_or(f32::MAX);
@@ -5147,7 +5184,11 @@ impl WorldSim {
                     return true;
                 }
                 let state = if was_open { "敞开" } else { "闭合" };
-                self.prompt = format!("{dname}({state})：按 E 开关门 · 按 T 耗1废铁顶死门 · K窗帘 · L手电");
+                self.prompt = if self.fire_here().burning() {
+                    format!("{dname}({state}) · 按 E 开关门")
+                } else {
+                    format!("{dname}({state})：按 E 开关门 · 按 T 耗1废铁顶死门 · K窗帘 · L手电")
+                };
                 return true;
             }
         }
@@ -5156,8 +5197,14 @@ impl WorldSim {
             && self.interiors[i_idx].stairwell_world().dist(pat) <= 2.55;
         if stair_near {
             let max_f = self.interiors[i_idx].num_floors.saturating_sub(1);
+            let up = pf < max_f && self.interiors[i_idx].stairs_to(pf + 1);
+            let down = self.interiors[i_idx].stairs_to(pf);
+            if !up && !down {
+                self.prompt = "楼梯塌了 · 当心楼板缺口".into();
+                return true;
+            }
             if input.interact_just_pressed && input.floor_delta == 0 {
-                if pf < max_f {
+                if up {
                     self.player_floor += 1;
                 } else if pf > 0 {
                     self.player_floor -= 1;
@@ -5184,6 +5231,14 @@ impl WorldSim {
 
         self.hands_free = in_room;
         let intr = &self.interiors[i_idx];
+        if self.fire_here().burning() {
+            self.prompt = if pf == 0 && intr.stove_at.is_some_and(|p| p.dist(pat) <= 2.4) && intr.stove_fuel_s >= self.melt_fuel_s() {
+                "按 E 化雪喝水".into()
+            } else {
+                format!("{} · {} 楼", intr.name, pf + 1)
+            };
+            return true;
+        }
         if pf > 0 {
             self.prompt = format!(
                 "楼上 [{} {}F/{}F {:.1}°C] · E 动手（凿墙、封洞）· 俯掷燃烧瓶(V)2×伤 · Space/Ctrl去楼梯换层",
@@ -6009,9 +6064,11 @@ impl WorldSim {
                     let st = intr.stairwell_world();
                     if pos.dist(st) <= 1.75 {
                         if intr.contains(goal) && goal_floor > *floor && intr.num_floors > goal_floor {
-                            *floor += 1;
-                        } else {
-                            *floor = floor.saturating_sub(1);
+                            if intr.stairs_to(*floor + 1) {
+                                *floor += 1;
+                            }
+                        } else if intr.stairs_to(*floor) {
+                            *floor -= 1;
                         }
                     } else {
                         target = st;
@@ -6023,7 +6080,7 @@ impl WorldSim {
                 if let Some(intr) = interiors.iter().find(|it| it.contains(goal)) {
                     if intr.contains(*pos) {
                         let st = intr.stairwell_world();
-                        if pos.dist(st) <= 1.75 && intr.num_floors > *floor + 1 {
+                        if pos.dist(st) <= 1.75 && intr.stairs_to(*floor + 1) {
                             *floor += 1;
                         } else {
                             target = st;
@@ -8389,6 +8446,13 @@ impl WorldSim {
                 .collect();
             let (broken, _) = intr.blast_at(at, floor, radius, structural_dmg);
             broke_slabs += broken;
+            // A fresh break in the occupied bay can start a room fire.
+            // Keep the town's damage rolls separate from the run RNG.
+            if broken > 0 && intr.contains(at)
+                && crate::geom::hash01((self.seed ^ i as u64) as i64, intr.revision) < 0.2 {
+                self.ignite(i, floor);
+            }
+            let intr = &self.interiors[i];
             for (k, d) in std::iter::once(&intr.front_door).chain(intr.back_door.iter()).chain(intr.inner_door.iter()).enumerate() {
                 if d.destroyed && !doors_before.get(k).copied().unwrap_or(true) {
                     out.breaks.push(crate::walls::BreakFx {
@@ -9256,8 +9320,10 @@ mod tests {
         assert!(sim.body.hp < hp_before, "falling through destroyed floor slab must deal injury");
 
         // 4. Verify top-attack Molotov from upper floor deals 2x damage to T-72B3 tank & RPG-7 kills it.
-        sim.body.hp = 100.0;
-        sim.dead = false;
+        // The previous case can now destroy the landing too. This separate
+        // upper-floor case needs the intact building it started with.
+        let mut sim = WorldSim::new(&city);
+        assert!(sim.interiors[idx].stairs_to(1));
         let ground_y = sim.interiors[idx].front_door.outside.add(P2::new(0.0, -5.0));
         sim.spawn_tank_wave_at(VehicleKind::T72B3, ground_y, &forces);
         let t_pos = sim.interiors[idx].front_door.outside.add(P2::new(2.0, -2.0));

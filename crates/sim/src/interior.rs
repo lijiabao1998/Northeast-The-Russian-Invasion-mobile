@@ -217,6 +217,8 @@ pub struct SlabCell {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FloorState {
+    #[serde(default, skip_serializing_if = "crate::fire::Fire::is_clear")]
+    pub fire: crate::fire::Fire,
     pub slabs: [[SlabCell; 3]; 2],
     pub front_wall_hp: f32,
     pub front_wall_breached: bool,
@@ -227,6 +229,7 @@ pub struct FloorState {
 impl FloorState {
     pub fn intact_default(slab_hp: f32, wall_hp: f32, loots: Vec<RoomLoot>) -> Self {
         Self {
+            fire: Default::default(),
             slabs: [[SlabCell { hp: slab_hp, intact: true }; 3]; 2],
             front_wall_hp: wall_hp,
             front_wall_breached: false,
@@ -565,9 +568,6 @@ impl Interior {
         if floor == 0 {
             return true;
         }
-        if self.num_floors > 1 && self.stairwell_world().dist(p) <= 0.95 {
-            return true;
-        }
         let Some(fs) = self.floors.get(floor as usize) else {
             return true;
         };
@@ -662,6 +662,9 @@ impl Interior {
 
         if damaged {
             self.revision = self.revision.wrapping_add(1);
+        }
+        if destroyed_slabs > 0 {
+            destroyed_slabs += self.collapse_stairs();
         }
         (destroyed_slabs, out_rubble)
     }
@@ -931,7 +934,13 @@ impl Interior {
                             } else {
                                 upper_floor_col
                             };
-                            let col = if cell.hp < 65.0 { base_c.mix(scorch_col, 0.55) } else { base_c };
+                            let col = if fs.fire.charred() {
+                                base_c.mix(scorch_col, 0.92)
+                            } else if cell.hp < 65.0 {
+                                base_c.mix(scorch_col, 0.55)
+                            } else {
+                                base_c
+                            };
                             m.static_solid
                                 .boxed(w_pos, base_y + 0.01, [cw - 0.03, 0.11, cd - 0.03], yaw, col);
                         } else if f >= 1 {
@@ -990,10 +999,11 @@ impl Interior {
             }
 
             // Stairwell climbing treads & handrails when multi-story.
-            if self.num_floors > 1 {
+            if self.num_floors > 1 && self.is_slab_intact(f as u8, self.stairwell_world()) {
                 let sw = self.stairwell_world();
-                m.static_solid.boxed(sw, floor_top, [1.28, 0.04, 1.28], yaw, rail_amber);
-                if (f as u8) + 1 < self.num_floors {
+                let up = self.stairs_to(f as u8 + 1);
+                m.static_solid.boxed(sw, floor_top, [1.28, 0.04, 1.28], yaw, if up || f > 0 { rail_amber } else { scorch_col });
+                if up {
                     for st in 0..7 {
                         let t = st as f32 / 7.0;
                         let st_p = self.to_world(self.stairwell_u, self.stairwell_v - 0.55 + t * 1.10);
@@ -1111,7 +1121,7 @@ impl Interior {
                     }
                 }
                 // Simple upper-floor bed / apartment table away from stairwell.
-                if self.half_w >= 2.3 && self.depth >= 4.2 {
+                if self.half_w >= 2.3 && self.depth >= 4.2 && self.floors[f].fire != crate::fire::Fire::Burnt {
                     let fx = if self.stairwell_u < 0.0 { self.half_w - 0.78 } else { -self.half_w + 0.78 };
                     m.static_solid.boxed(
                         self.to_world(fx, self.depth * 0.36),

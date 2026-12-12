@@ -292,6 +292,15 @@ impl TacticalMap {
             dot(&mut buf, px, py, 2, [255, 148, 46, 255]);
         }
 
+        for intr in &sim.interiors {
+            if intr.burning() {
+                let (px, py) = self.world_to_px(intr.front_door.at);
+                dot(&mut buf, px, py, 5, [255, 112, 29, 255]);
+                dot(&mut buf, px, py, 3, [94, 34, 20, 255]);
+                dot(&mut buf, px, py, 1, [255, 225, 127, 255]);
+            }
+        }
+
         // 6. Militia (blue).
         for m in &sim.militia {
             if m.hp > 0.0 {

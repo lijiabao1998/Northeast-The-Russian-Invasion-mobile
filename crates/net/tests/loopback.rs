@@ -116,6 +116,35 @@ fn a_guest_joins_walks_and_both_sides_see_the_same_place() {
 }
 
 #[test]
+fn a_guest_can_save_a_room_and_only_spends_their_own_water() {
+    let h = heihe();
+    let mut sim = WorldSim::new(&h.city);
+    let home = sim.home_index().unwrap();
+    let mut host = Host::open_on("房主", local(0), false).unwrap();
+    let (mut guest, mut gworld) = join_while_hosting(&mut host, &mut sim, "小王").unwrap();
+    let mut ev = Vec::new();
+    let at = sim.interiors[home].front_door.inside;
+    let seat = &mut sim.mate_mut(guest.id).unwrap().seat;
+    seat.at = at;
+    seat.inv.water = 2;
+    let host_water = sim.inv.water;
+    sim.ignite(home, 0);
+    run(&mut host, &mut sim, &mut [(&mut guest, &mut gworld)], 1.2, &mut ev);
+    assert!(gworld.fire_here().small());
+    assert_eq!(gworld.fire_here(), sim::fire::Fire::Lit(1));
+    guest.send(&SimInput { home: vec![sim::home::HomeCmd::Douse(home, 0)], ..Default::default() }, None);
+    run(&mut host, &mut sim, &mut [(&mut guest, &mut gworld)], 0.6, &mut ev);
+    assert!(gworld.fire_here().is_clear() && !sim.interiors[home].burning());
+    assert_eq!(gworld.inv.water, 1);
+    assert_eq!(sim.inv.water, host_water);
+    sim.ignite(home, 0);
+    sim.step_room_fires(600.0);
+    run(&mut host, &mut sim, &mut [(&mut guest, &mut gworld)], 0.6, &mut ev);
+    assert_eq!(gworld.fire_here(), sim::fire::Fire::Burnt);
+    assert!(gworld.interiors[home].front_door.destroyed);
+}
+
+#[test]
 fn a_guest_who_comes_back_gets_their_place_and_a_full_room_says_so() {
     let h = heihe();
     let mut sim = WorldSim::new(&h.city);
