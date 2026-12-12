@@ -561,6 +561,37 @@ fn build_barricade_soup(kind: BarricadeKind) -> Soup {
     s
 }
 
+/// The actor atlas is immutable and uses an untextured, vertex-coloured
+/// material. Move the arrays into the renderer once. Bevy retains final_aabb
+/// after extraction so switching a pooled actor's pose can still be culled.
+fn actor_mesh(soup: Soup) -> Mesh {
+    let indices = if soup.pos.len() <= u16::MAX as usize + 1 {
+        Indices::U16(soup.idx.into_iter().map(|i| i as u16).collect())
+    } else {
+        Indices::U32(soup.idx)
+    };
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, soup.pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, soup.nor)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, soup.col)
+        .with_inserted_indices(indices)
+}
+
+#[test]
+fn actor_upload_keeps_geometry_colours_and_culling_bounds() {
+    let opts = FigureOpts { role: Role::RussianSoldier, item: HeldItem::Rifle, optics: true, ..Default::default() };
+    let soup = build_figure(&opts, &motion::sample(AnimState::Shoot, 0.0, 2));
+    let mut mesh = actor_mesh(soup.clone());
+    let uploaded = mesh.take_gpu_data().unwrap();
+    assert!(mesh.final_aabb.is_some());
+    assert_eq!(uploaded.count_vertices(), soup.pos.len());
+    assert!(uploaded.contains_attribute(Mesh::ATTRIBUTE_COLOR));
+    assert!(uploaded.contains_attribute(Mesh::ATTRIBUTE_NORMAL));
+    assert!(!uploaded.contains_attribute(Mesh::ATTRIBUTE_UV_0));
+    let Some(Indices::U16(indices)) = uploaded.indices() else { panic!("expected compact indices") };
+    assert!(indices.iter().map(|&i| u32::from(i)).eq(soup.idx));
+}
+
 fn cache_poses(
     meshes: &mut Assets<Mesh>,
     out: &mut HashMap<AtlasKey, Handle<Mesh>>,
@@ -578,7 +609,7 @@ fn cache_poses(
                 p.hd_y += 0.12 * p.raise;
             }
             let soup = build_figure(&opts, &p);
-            out.insert(AtlasKey { role, variant, anim, frame: f }, meshes.add(to_mesh(&soup)));
+            out.insert(AtlasKey { role, variant, anim, frame: f }, meshes.add(actor_mesh(soup)));
         }
     }
 }

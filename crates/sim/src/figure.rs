@@ -461,31 +461,31 @@ fn add_lathe(s: &mut Soup, f: Frame, rings: &[(f32, f32)], scale_x: f32, scale_z
             }
         }
     }
-    // Cap bottom and top if open.
-    if rings[0].0 > 1.0e-4 {
-        let r = rings[0].0;
-        let y = rings[0].1;
-        let c = f.point([0.0, y, 0.0]);
-        let n = f.dir([0.0, -1.0, 0.0]);
-        for i in 0..sides {
-            let a0 = i as f32 * TAU / sides as f32;
-            let a1 = (i + 1) as f32 * TAU / sides as f32;
-            let q0 = f.point([a0.cos() * r * scale_x, y, -a0.sin() * r * scale_z]);
-            let q1 = f.point([a1.cos() * r * scale_x, y, -a1.sin() * r * scale_z]);
-            s.tri([c, q1, q0], n, col);
-        }
+    // A cap is a flat fan. Share its centre and rim within this cap only,
+    // retaining the separate side normals and every original triangle.
+    if col.is_none() {
+        return;
     }
-    if rings[rings.len() - 1].0 > 1.0e-4 {
-        let r = rings[rings.len() - 1].0;
-        let y = rings[rings.len() - 1].1;
-        let c = f.point([0.0, y, 0.0]);
-        let n = f.dir([0.0, 1.0, 0.0]);
+    let colour = crate::soup::linear(col);
+    for ((radius, y), top) in [(rings[0], false), (rings[rings.len() - 1], true)] {
+        if radius <= 1.0e-4 {
+            continue;
+        }
+        let base = s.pos.len() as u32;
+        let n = f.dir([0.0, if top { 1.0 } else { -1.0 }, 0.0]);
+        let mut vertex = |u: f32, v: f32| {
+            s.pos.push(f.point([u * radius * scale_x, y, v * radius * scale_z]));
+            s.nor.push(n);
+            s.uv.push([0.5 + u * 0.5, 0.5 + v * 0.5]);
+            s.col.push(colour);
+        };
+        vertex(0.0, 0.0);
         for i in 0..sides {
-            let a0 = i as f32 * TAU / sides as f32;
-            let a1 = (i + 1) as f32 * TAU / sides as f32;
-            let q0 = f.point([a0.cos() * r * scale_x, y, -a0.sin() * r * scale_z]);
-            let q1 = f.point([a1.cos() * r * scale_x, y, -a1.sin() * r * scale_z]);
-            s.tri([c, q0, q1], n, col);
+            let angle = i as f32 * TAU / sides as f32;
+            vertex(angle.cos(), -angle.sin());
+            let a = base + 1 + i as u32;
+            let b = base + 1 + ((i + 1) % sides) as u32;
+            s.idx.extend_from_slice(&if top { [base, a, b] } else { [base, b, a] });
         }
     }
 }
