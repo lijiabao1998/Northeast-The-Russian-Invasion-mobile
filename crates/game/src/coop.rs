@@ -18,7 +18,8 @@ use bevy::prelude::*;
 use net::find::{Finder, Found};
 use net::guest::Guest;
 use net::host::{Host, HostEvent};
-use sim::figure::{AnimState, Role};
+use sim::figure::Role;
+use crate::play::motion;
 use sim::geom::P2;
 use sim::survival::{SimInput, TickOutput, WorldSim};
 use std::net::SocketAddr;
@@ -871,6 +872,7 @@ fn setup_mates(
 
 #[allow(clippy::type_complexity)]
 fn draw_mates(
+    mut props: Local<[motion::Props; SHOWN]>,
     play: Res<PlayState>,
     coop: Res<Coop>,
     atlas: Option<Res<FigureAtlas>>,
@@ -889,19 +891,17 @@ fn draw_mates(
     };
     for (f, mut tf, mut mesh, mut vis) in &mut figs {
         let Some(s) = shown.get(f.0) else {
+            props[f.0] = motion::Props::default();
             *vis = Visibility::Hidden;
             continue;
         };
         *vis = Visibility::Inherited;
         tf.translation = Vec3::new(s.at.x, lift(s), -s.at.y);
         tf.rotation = Quat::from_rotation_y(s.facing + std::f32::consts::FRAC_PI_2);
-        let variant = u8::from(s.body.coat_bonus > 0.0) | (u8::from(s.inv.has_rifle) << 1);
-        let frames = match s.anim {
-            AnimState::Walk | AnimState::Run => 8,
-            _ => 1,
-        };
-        let frame = if frames > 1 { ((s.phase / std::f32::consts::TAU).rem_euclid(1.0) * frames as f32) as u8 % frames } else { 0 };
-        if let Some(h) = atlas.as_ref().and_then(|a| a.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim: s.anim, frame })) {
+        let actor = motion::Actor { state: s.anim, speed: s.speed, phase: s.phase, low: s.in_cover, vault: s.vault_t };
+        let clip = actor.frame(play.sim.sim_time, s.search_hold, motion::impact_age(s.shoot_cd, &s.inv));
+        let (variant, anim, frame) = props[f.0].select(&actor, &s.inv, u8::from(s.body.coat_bonus > 0.0), play.sim.sim_time, clip);
+        if let Some(h) = atlas.as_ref().and_then(|a| a.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim, frame })) {
             if mesh.0 != *h {
                 mesh.0 = h.clone();
             }

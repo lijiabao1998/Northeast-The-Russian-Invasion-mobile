@@ -70,6 +70,12 @@ impl Default for FigureOpts {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pose {
     pub hip_y: f32,
+    pub raise: f32,
+    pub pulse: f32,
+    pub stride: f32,
+    pub released: bool,
+    pub free_left: bool,
+    pub grounded: bool,
     pub hip_yaw: f32,
     pub body_x: f32,
     pub body_z: f32,
@@ -104,8 +110,9 @@ fn sm(x: f32) -> f32 {
 
 /// Stride-locked procedural pose ported from `character-rig/src/motion.ts`.
 pub fn pose(state: AnimState, speed: f32, phase: f32, time: f32) -> Pose {
-    let mut p = Pose { hip_y: HIP_HEIGHT, ..Default::default() };
+    let mut p = Pose { hip_y: HIP_HEIGHT, grounded: !matches!(state, AnimState::Vault | AnimState::Prone | AnimState::Dead), ..Default::default() };
     if state == AnimState::Dead {
+        p.released = true;
         p.body_x = -FRAC_PI_2;
         p.hip_y = 0.22;
         p.ua_lz = 0.28;
@@ -132,16 +139,17 @@ pub fn pose(state: AnimState, speed: f32, phase: f32, time: f32) -> Pose {
         return p;
     }
     if state == AnimState::Crouch {
-        p.hip_y = HIP_HEIGHT * 0.62;
+        p.raise = 0.68;
+        p.hip_y = HIP_HEIGHT * 0.69;
         p.sp_x = 0.24;
         p.ch_x = 0.06;
         p.hd_x = -0.16;
-        p.th_l = -0.85;
-        p.sh_l = 1.45;
-        p.ft_l = -0.55;
-        p.th_r = -0.65;
-        p.sh_r = 1.15;
-        p.ft_r = -0.45;
+        p.th_l = -1.08;
+        p.sh_l = 1.73;
+        p.ft_l = -0.65;
+        p.th_r = -0.95;
+        p.sh_r = 1.71;
+        p.ft_r = -0.76;
         p.th_lz = 0.10;
         p.th_rz = -0.10;
         p.sp_y = -0.16;
@@ -156,7 +164,8 @@ pub fn pose(state: AnimState, speed: f32, phase: f32, time: f32) -> Pose {
         return p;
     }
     if state == AnimState::Vault {
-        p.hip_y = HIP_HEIGHT + 0.36;
+        // Root elevation is already applied by the game's vault arc.
+        p.hip_y = HIP_HEIGHT - 0.07;
         p.sp_x = 0.32;
         p.ch_x = 0.08;
         p.hd_x = -0.12;
@@ -182,24 +191,30 @@ pub fn pose(state: AnimState, speed: f32, phase: f32, time: f32) -> Pose {
     let stride = 0.95 + 0.42 * s;
     let duty = 0.55 - 0.20 * run_w;
     let raw = (stride * duty) / (2.0 * (THIGH_LEN + SHIN_LEN));
-    let amp = walk_w * raw.clamp(0.20, 0.78).asin();
+    // Bound the passing-to-contact drop. A long gameplay stride should not
+    // turn into a split step or pull the hips below a crouching character.
+    let amp = walk_w * raw.clamp(0.20, 0.52 + 0.09 * run_w).asin();
 
     let sl = phase.sin();
     let cl = phase.cos();
     let leg = |sinv: f32, cosv: f32| -> (f32, f32) {
-        let th = -sinv * amp;
-        let swing = cosv.max(0.0);
-        let sh = swing * amp * (1.3 + run_w * 1.6) + 0.05 + sinv.max(0.0) * amp * 0.25 * run_w;
+        let flex = cosv.max(0.0) * amp * (1.24 + run_w * 1.23);
+        let th = -sinv * amp - flex * 0.35;
+        let sh = flex + 0.05 + sinv.max(0.0) * amp * 0.25 * run_w;
         (th, sh)
     };
     (p.th_l, p.sh_l) = leg(sl, cl);
     (p.th_r, p.sh_r) = leg(-sl, -cl);
-    p.ft_l = -(p.th_l + p.sh_l * 0.55) * 0.5;
-    p.ft_r = -(p.th_r + p.sh_r * 0.55) * 0.5;
+    p.ft_l = -(p.th_l + p.sh_l) + cl.max(0.0) * amp * 0.45;
+    p.ft_r = -(p.th_r + p.sh_r) + (-cl).max(0.0) * amp * 0.45;
+    p.stride = sl * walk_w;
+    p.raise = aim_w;
 
     let breath = (time * 1.7).sin();
     let idle_w = 1.0 - walk_w;
-    p.hip_y = HIP_HEIGHT - walk_w * (amp * 0.09) * (1.0 - sl.abs());
+    // Vertical reach from the rendered leg, so one sole stays planted.
+    let reach = |th: f32, sh: f32| THIGH_LEN * th.cos() + SHIN_LEN * (th + sh).cos();
+    p.hip_y = 0.078 + reach(p.th_l, p.sh_l).max(reach(p.th_r, p.sh_r));
     p.hip_yaw = -sl * amp * 0.25 + idle_w * (time * 0.37).sin() * 0.05;
     p.sp_y = sl * amp * 0.32;
     p.ch_y = -sl * amp * 0.10;
@@ -220,6 +235,7 @@ pub fn pose(state: AnimState, speed: f32, phase: f32, time: f32) -> Pose {
     match state {
         AnimState::Aim | AnimState::Shoot => {
             let kick = if state == AnimState::Shoot { -0.14 } else { 0.0 };
+            p.pulse = if state == AnimState::Shoot { 1.0 } else { 0.0 };
             p.sp_y -= 0.18;
             p.ua_r = -1.05 + kick;
             p.ua_ry = 0.22;
@@ -231,6 +247,7 @@ pub fn pose(state: AnimState, speed: f32, phase: f32, time: f32) -> Pose {
             p.la_l = -0.75;
         }
         AnimState::Loot => {
+            p.free_left = true;
             p.sp_x = 0.48;
             p.ua_l = -0.85;
             p.ua_r = -0.85;
@@ -238,6 +255,7 @@ pub fn pose(state: AnimState, speed: f32, phase: f32, time: f32) -> Pose {
             p.la_r = -0.35;
         }
         AnimState::HandsUp => {
+            p.released = true;
             p.ua_l = -1.45;
             p.ua_r = -1.45;
             p.ua_lz = 0.35;
@@ -316,6 +334,74 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
     [v[0] / l, v[1] / l, v[2] / l]
 }
 
+// These frames are evaluated once per atlas sample, never in the frame loop.
+// Both elbows are solved in chest space, preserving the authored bone lengths.
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn arm_frames(chest: Frame, shoulder: [f32; 3], wrist: Frame) -> (Frame, Frame, Frame) {
+    let delta = std::array::from_fn(|i| wrist.pos[i] - shoulder[i]);
+    let axis = norm3(delta);
+    let reach = dot(delta, delta).sqrt().clamp(0.011, 0.5299);
+    let along = (0.27 * 0.27 - 0.26 * 0.26 + reach * reach) / (2.0 * reach);
+    let height = (0.27 * 0.27 - along * along).max(0.0).sqrt();
+    let pole = [0.52 * shoulder[0].signum(), -1.0, -0.2];
+    let bend = norm3(cross(axis, cross(pole, axis)));
+    let elbow = std::array::from_fn(|i| shoulder[i] + axis[i] * along + bend[i] * height);
+    let end = std::array::from_fn(|i| shoulder[i] + axis[i] * reach);
+    let bone = |a: [f32; 3], b: [f32; 3]| {
+        let y = norm3(std::array::from_fn(|i| a[i] - b[i]));
+        let x = norm3(cross(y, if y[2].abs() > 0.95 { [0.0, 1.0, 0.0] } else { [0.0, 0.0, 1.0] }));
+        let z = cross(x, y);
+        Frame { pos: chest.point(a), rot: mul_m(chest.rot, std::array::from_fn(|i| [x[i], y[i], z[i]])) }
+    };
+    (bone(shoulder, elbow), bone(elbow, end), Frame { pos: chest.point(end), rot: mul_m(chest.rot, wrist.rot) })
+}
+
+fn arms(chest: Frame, p: &Pose, k: f32, item: HeldItem) -> [(Frame, Frame, Frame); 2] {
+    let left = [0.21 * k, 0.01, 0.0];
+    let right = [-0.21 * k, 0.01, 0.0];
+    let free = |joint, x, y, z, flex| {
+        let upper = chest.child(joint, x, y, z);
+        let lower = upper.child([0.0, -0.27, 0.0], flex, 0.0, 0.0);
+        (upper, lower, lower.child([0.0, -0.26, 0.0], FRAC_PI_2 + 0.12 * flex, 0.0, 0.0))
+    };
+    let free_l = || free(left, p.ua_l, p.ua_ly, p.ua_lz, p.la_l);
+    let free_r = || free(right, p.ua_r, p.ua_ry, p.ua_rz, p.la_r);
+    if p.released || item == HeldItem::None {
+        return [free_l(), free_r()];
+    }
+    if item != HeldItem::Rifle {
+        let a = p.raise;
+        let (lift, forward, tilt) = if item == HeldItem::Radio { (0.34, -0.085, 0.0) } else { (0.28, 0.14, 0.8) };
+        let socket = Frame::root().child(
+            [-0.23 + 0.063 * a, -0.35 + lift * a, 0.244 + forward * a + p.ua_r * 0.033],
+            tilt * a - p.sp_x - p.ch_x,
+            0.0,
+            0.06 * p.ua_r,
+        );
+        return [free_l(), arm_frames(chest, right, socket)];
+    }
+    let a = p.raise;
+    let grip = if p.body_x > 1.0 {
+        Frame::root().child([-0.11, 0.18, 0.18], -p.body_x - p.sp_x, 0.21, 0.0)
+    } else {
+        Frame::root().child(
+            [-0.112 + 0.088 * a + 0.011 * p.stride, -0.205 + 0.15 * a + 0.019 * p.pulse, 0.226 + 0.038 * a - 0.038 * p.pulse],
+            0.28 * (1.0 - a) - (p.sp_x + p.ch_x) * a - 0.14 * p.pulse,
+            0.61 * (1.0 - a) - (p.hip_yaw + p.sp_y + p.ch_y) * a,
+            0.05 * p.stride,
+        )
+    };
+    let support = grip.child([0.016, -0.006, 0.178], 0.0, 0.0, 0.0);
+    [if p.free_left { free_l() } else { arm_frames(chest, left, support) }, arm_frames(chest, right, grip)]
+}
+
 /// Outward-wound axis-aligned box transformed by `frame`.
 fn add_box(s: &mut Soup, f: Frame, centre: [f32; 3], size: [f32; 3], col: Rgb) {
     let (hx, hy, hz) = (size[0] * 0.5, size[1] * 0.5, size[2] * 0.5);
@@ -375,31 +461,31 @@ fn add_lathe(s: &mut Soup, f: Frame, rings: &[(f32, f32)], scale_x: f32, scale_z
             }
         }
     }
-    // Cap bottom and top if open.
-    if rings[0].0 > 1.0e-4 {
-        let r = rings[0].0;
-        let y = rings[0].1;
-        let c = f.point([0.0, y, 0.0]);
-        let n = f.dir([0.0, -1.0, 0.0]);
-        for i in 0..sides {
-            let a0 = i as f32 * TAU / sides as f32;
-            let a1 = (i + 1) as f32 * TAU / sides as f32;
-            let q0 = f.point([a0.cos() * r * scale_x, y, -a0.sin() * r * scale_z]);
-            let q1 = f.point([a1.cos() * r * scale_x, y, -a1.sin() * r * scale_z]);
-            s.tri([c, q1, q0], n, col);
-        }
+    // A cap is a flat fan. Share its centre and rim within this cap only,
+    // retaining the separate side normals and every original triangle.
+    if col.is_none() {
+        return;
     }
-    if rings[rings.len() - 1].0 > 1.0e-4 {
-        let r = rings[rings.len() - 1].0;
-        let y = rings[rings.len() - 1].1;
-        let c = f.point([0.0, y, 0.0]);
-        let n = f.dir([0.0, 1.0, 0.0]);
+    let colour = crate::soup::linear(col);
+    for ((radius, y), top) in [(rings[0], false), (rings[rings.len() - 1], true)] {
+        if radius <= 1.0e-4 {
+            continue;
+        }
+        let base = s.pos.len() as u32;
+        let n = f.dir([0.0, if top { 1.0 } else { -1.0 }, 0.0]);
+        let mut vertex = |u: f32, v: f32| {
+            s.pos.push(f.point([u * radius * scale_x, y, v * radius * scale_z]));
+            s.nor.push(n);
+            s.uv.push([0.5 + u * 0.5, 0.5 + v * 0.5]);
+            s.col.push(colour);
+        };
+        vertex(0.0, 0.0);
         for i in 0..sides {
-            let a0 = i as f32 * TAU / sides as f32;
-            let a1 = (i + 1) as f32 * TAU / sides as f32;
-            let q0 = f.point([a0.cos() * r * scale_x, y, -a0.sin() * r * scale_z]);
-            let q1 = f.point([a1.cos() * r * scale_x, y, -a1.sin() * r * scale_z]);
-            s.tri([c, q0, q1], n, col);
+            let angle = i as f32 * TAU / sides as f32;
+            vertex(angle.cos(), -angle.sin());
+            let a = base + 1 + i as u32;
+            let b = base + 1 + ((i + 1) % sides) as u32;
+            s.idx.extend_from_slice(&if top { [base, a, b] } else { [base, b, a] });
         }
     }
 }
@@ -467,9 +553,9 @@ pub fn build_figure(opts: &FigureOpts, p: &Pose) -> Soup {
     }
 
     // Neck & 白面人 egg-head.
-    let neck = chest.child([0.0, 0.09, 0.0], 0.0, 0.0, 0.0);
+    let neck = chest.child([0.0, 0.09, 0.0], p.hd_x*0.36, p.hd_y*0.36, 0.0);
     add_lathe(&mut s, neck, &[(0.048, 0.0), (0.042, 0.10)], 1.0, 1.0, 8, skin);
-    let head = neck.child([0.0, 0.09, 0.0], p.hd_x, p.hd_y, 0.0);
+    let head = neck.child([0.0, 0.09, 0.0], p.hd_x*0.64, p.hd_y*0.64, 0.0);
     add_lathe(
         &mut s,
         head,
@@ -502,6 +588,8 @@ pub fn build_figure(opts: &FigureOpts, p: &Pose) -> Soup {
         add_box(&mut s, head, [-0.108, 0.11, 0.0], [0.045, 0.14, 0.08], hat);
     }
 
+    // Include boot corners in the final floor contact at atlas bake time.
+    let mut sole_y = f32::INFINITY;
     // Legs (left +X, right -X).
     for (side, th, th_z, sh, ft) in [
         (1.0, p.th_l, p.th_lz, p.sh_l, p.ft_l),
@@ -515,30 +603,30 @@ pub fn build_figure(opts: &FigureOpts, p: &Pose) -> Soup {
         let knee_j = hip_j.child([0.0, -THIGH_LEN, 0.0], sh, 0.0, 0.0);
         add_lathe(&mut s, knee_j, &[(0.056 * k, -SHIN_LEN), (0.066 * k, 0.0)], 1.0, 1.0, 8, pants);
         let foot_j = knee_j.child([0.0, -SHIN_LEN, 0.0], ft, 0.0, 0.0);
+        let first = s.pos.len();
         add_box(&mut s, foot_j, [0.0, -0.035, 0.04], [0.115, 0.08, 0.23], boot);
+        for point in &s.pos[first..] {
+            sole_y = sole_y.min(point[1]);
+        }
     }
 
     // Arms (left +X, right -X).
     let arm_col = coat.mix(trim_dark, 0.06);
-    let ua_l = chest.child([0.21 * k, 0.01, 0.0], p.ua_l, p.ua_ly, p.ua_lz);
+    let [(ua_l, la_l, hand_l), (ua_r, la_r, hand_r)] = arms(chest, p, k, opts.item);
     add_lathe(&mut s, ua_l, &[(0.050 * k, -0.27), (0.062 * k, 0.0)], 1.0, 1.0, 8, arm_col);
     if opts.role == Role::Militia {
         // Tactical blue IFF armband on left upper arm.
         add_lathe(&mut s, ua_l, &[(0.064 * k, -0.17), (0.066 * k, -0.09)], 1.0, 1.0, 8, blue_iff);
     }
-    let la_l = ua_l.child([0.0, -0.27, 0.0], p.la_l, 0.0, 0.0);
     add_lathe(&mut s, la_l, &[(0.044 * k, -0.24), (0.050 * k, 0.0)], 1.0, 1.0, 8, arm_col);
-    add_box(&mut s, la_l, [0.0, -0.26, 0.01], [0.065, 0.075, 0.085], if opts.coat_upgrade || soldier { trim_dark } else { skin });
+    add_box(&mut s, hand_l, [0.0, 0.0, 0.0], [0.065, 0.075, 0.085], if opts.coat_upgrade || soldier { trim_dark } else { skin });
 
-    let ua_r = chest.child([-0.21 * k, 0.01, 0.0], p.ua_r, p.ua_ry, p.ua_rz);
     add_lathe(&mut s, ua_r, &[(0.050 * k, -0.27), (0.062 * k, 0.0)], 1.0, 1.0, 8, arm_col);
-    let la_r = ua_r.child([0.0, -0.27, 0.0], p.la_r, 0.0, 0.0);
     add_lathe(&mut s, la_r, &[(0.044 * k, -0.24), (0.050 * k, 0.0)], 1.0, 1.0, 8, arm_col);
     let hand_col = if opts.coat_upgrade || soldier { trim_dark } else { skin };
-    add_box(&mut s, la_r, [0.0, -0.26, 0.01], [0.065, 0.075, 0.085], hand_col);
+    add_box(&mut s, hand_r, [0.0, 0.0, 0.0], [0.065, 0.075, 0.085], hand_col);
 
     // Held item in right hand frame.
-    let hand_r = la_r.child([0.0, -0.27, 0.03], FRAC_PI_2, 0.0, 0.0);
     match opts.item {
         HeldItem::None => {}
         HeldItem::Rifle => {
@@ -556,6 +644,11 @@ pub fn build_figure(opts: &FigureOpts, p: &Pose) -> Soup {
         HeldItem::Radio => {
             add_box(&mut s, hand_r, [0.0, 0.05, 0.0], [0.06, 0.14, 0.04], trim_dark);
             add_box(&mut s, hand_r, [0.02, 0.18, 0.0], [0.012, 0.18, 0.012], trim_dark);
+        }
+    }
+    if p.grounded {
+        for vertex in &mut s.pos {
+            vertex[1] -= sole_y;
         }
     }
     s
@@ -900,6 +993,37 @@ mod tests {
             assert_outward(&fallen);
             let dead_max_y = fallen.pos.iter().map(|v| v[1]).fold(f32::MIN, f32::max);
             assert!(dead_max_y < 0.65, "{role:?} dead figure should lie low, got max_y={dead_max_y}");
+        }
+    }
+
+    #[test]
+    fn hands_and_boot_contacts_hold_through_a_whole_stride() {
+        for state in [AnimState::Idle, AnimState::Walk, AnimState::Run, AnimState::Aim, AnimState::Shoot, AnimState::Crouch, AnimState::Prone] {
+            for i in 0..32 {
+                let speed = match state {
+                    AnimState::Walk => 3.4,
+                    AnimState::Run => 6.0,
+                    _ => 0.0,
+                };
+                let p = pose(state, speed, TAU * i as f32 / 32.0, 0.4);
+                if state == AnimState::Walk {
+                    assert!(p.hip_y > 0.80, "stride {i} drops the hips too far");
+                }
+                for scale in [1.0, 0.95] {
+                    let [(_, _, support), (_, _, grip)] = arms(Frame::root(), &p, scale, HeldItem::Rifle);
+                    let socket = grip.point([0.016, -0.006, 0.178]);
+                    for (a, b) in socket.iter().zip(support.pos) {
+                        assert!((a - b).abs() < 0.001, "{state:?} {i} {a} {b}");
+                    }
+                }
+                let opts = FigureOpts { item: HeldItem::Rifle, ..Default::default() };
+                let model = build_figure(&opts, &p);
+                assert_outward(&model);
+                let y = model.pos.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+                if state != AnimState::Prone {
+                    assert!(y.abs() < 0.001, "{state:?} {i} {y}");
+                }
+            }
         }
     }
 

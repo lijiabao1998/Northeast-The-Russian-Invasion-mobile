@@ -183,6 +183,19 @@ adb install -r -t "$APK"
 # The checks count lines from the start: keep the whole run in the log.
 adb logcat -G 16M || true
 adb logcat -c
+# With pipefail a missing pid terminates this script before its final log
+# collection. Keep the first failure and the OS exit reason for that case.
+startup_evidence() {
+  local status=$?
+  if (( status != 0 )); then
+    adb logcat -d > "$OUT/startup-logcat.txt" || true
+    adb shell dumpsys activity exit-info "$PKG" > "$OUT/startup-exit.txt" || true
+    grep -E 'panicked at|FATAL EXCEPTION|Fatal signal|ANR in|activity destroyed|lowmemorykiller' "$OUT/startup-logcat.txt" | tail -n 30 || true
+    head -n 28 "$OUT/startup-exit.txt" || true
+  fi
+  exit "$status"
+}
+trap startup_evidence EXIT
 # As the launcher does: StartActivity turns the screen sideways from the upright
 # home screen, then opens the game. Opened directly, the game was sometimes made
 # in the middle of the turn and Android rebuilt it (runs 3 and 6), which Bevy does
@@ -198,8 +211,11 @@ if first="$(wait_for 'NEPERF' "$BOOT_SECS")"; then
   log "first frame times: ${first##*NEPERF }"
 else
   fail "no NEPERF line"
+  exit 1
 fi
 pid0="$(adb shell pidof -s "$PKG" 2>/dev/null | tr -d '\r')"
+[[ -n "$pid0" ]] || { fail "no game process after first frame"; exit 1; }
+trap - EXIT
 scale_line="$(lines 'NESCALE' | tail -n 1)"
 log "scale: ${scale_line##*NESCALE }"
 rescale
