@@ -198,6 +198,8 @@ impl Guest {
             self.frames += 1;
             let mut world = shared.world;
             world.interiors = std::mem::take(&mut sim.interiors);
+            // What is past the walls is worked out here from the map, not sent.
+            world.beyond = std::mem::take(&mut sim.beyond);
             if !shared.tracks {
                 world.tracks = std::mem::take(&mut sim.tracks);
             }
@@ -233,6 +235,7 @@ impl Drop for Guest {
 fn add_fx(into: &mut TickOutput, fx: &TickOutput) {
     into.tracers.extend(fx.tracers.iter().cloned());
     into.explosions.extend(fx.explosions.iter().cloned());
+    into.breaks.extend(fx.breaks.iter().cloned());
     into.mortar_whistle |= fx.mortar_whistle;
     into.shout_stoy |= fx.shout_stoy;
     into.door_breach_thud |= fx.door_breach_thud;

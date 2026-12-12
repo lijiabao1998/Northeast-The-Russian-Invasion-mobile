@@ -1166,6 +1166,8 @@ pub struct Seat {
     pub active_interior_name: String,
     pub selected_barricade: BarricadeKind,
     pub prompt: String,
+    #[serde(default)]
+    pub hands_free: bool,
     pub subtitle_zh: String,
     pub subtitle_en: String,
     pub subtitle_ttl: f32,
@@ -1211,6 +1213,7 @@ impl Default for Seat {
             active_interior_name: String::new(),
             selected_barricade: BarricadeKind::Sandbag,
             prompt: String::new(),
+            hands_free: false,
             subtitle_zh: String::new(),
             subtitle_en: String::new(),
             subtitle_ttl: 0.0,
@@ -1305,6 +1308,9 @@ pub struct TickOutput {
     pub glass_break: bool,
     pub tank_cannon: bool,
     pub slab_collapse: bool,
+    /// Walls, doors and furniture that broke this step (crate::walls).
+    #[serde(default)]
+    pub breaks: Vec<crate::walls::BreakFx>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1471,6 +1477,10 @@ pub struct WorldSim {
     pub selected_barricade: BarricadeKind,
 
     pub prompt: String,
+    /// In a room with nothing at hand that E is for: E opens the 「动手」
+    /// panel (take a door off, break up furniture, knock through a wall).
+    #[serde(default)]
+    pub hands_free: bool,
     pub subtitle_zh: String,
     pub subtitle_en: String,
     pub subtitle_ttl: f32,
@@ -1517,6 +1527,10 @@ pub struct WorldSim {
     /// `TickOutput::player_hit`).
     #[serde(skip)]
     pub seat_hit: [bool; 4],
+    /// What is past each room's walls (crate::walls), worked out from the map
+    /// when the world first steps; never saved.
+    #[serde(skip)]
+    pub beyond: Vec<crate::walls::RoomBeyond>,
 }
 
 const PED_COATS: [Rgb; 5] = [
@@ -1700,6 +1714,7 @@ impl WorldSim {
             selected_barricade: BarricadeKind::Sandbag,
 
             prompt: String::new(),
+            hands_free: false,
             subtitle_zh: String::new(),
             subtitle_en: String::new(),
             subtitle_ttl: 0.0,
@@ -1733,6 +1748,7 @@ impl WorldSim {
             visit_noise: false,
             seat_id: 0,
             seat_hit: [false; 4],
+            beyond: Vec::new(),
             purse: Default::default(),
             market: Default::default(),
             people: Default::default(),
@@ -1839,6 +1855,7 @@ impl WorldSim {
     /// One step of the world. Asleep, you do nothing and the step watches for what
     /// wakes you; the client runs these steps fast (SLEEP_PLAY_SPEED).
     pub fn tick(&mut self, city: &City, ground: &Ground, forces: &Forces, input: &SimInput, dt: f32) -> TickOutput {
+        self.know_walls(ground);
         // Co-op: a mate's J says they are ready to sleep, or wakes everyone.
         let mut mate_wakes = false;
         for m in self.mates.iter_mut().filter(|m| m.present && m.input.toggle_sleep) {
@@ -2261,6 +2278,24 @@ impl WorldSim {
         }
     }
 
+    /// A search through your flat sees the holes knocked through its walls: a way
+    /// in and out past the door is what fighters make (crate::walls). Boards
+    /// over one hide it only some of the time; a hole a shell made is the war's.
+    pub(crate) fn holes_seen(&mut self, i: usize) {
+        let w = crate::walls::get();
+        let open = self.interiors[i].scars.iter().filter(|s| s.dug && s.passable()).count();
+        let boarded = self.interiors[i].scars.iter().filter(|s| s.dug && s.plugged && s.open > 0).count();
+        if open + boarded == 0 {
+            return;
+        }
+        let seen = open > 0 || self.next_rand(0xD1F0) < w.num("search", "boarded_seen_p");
+        if !seen {
+            return;
+        }
+        self.add_suspicion_raw(w.num("search", "dug_hole_suspicion"));
+        self.say("他们看见了墙上凿开的洞，问是谁凿的、通到哪儿。", "They see the hole knocked through the wall and ask who made it and where it goes.");
+    }
+
     /// A barricaded or locked front door is broken in: forced, and left open.
     pub(crate) fn force_door(intr: &mut Interior) -> bool {
         let d = &mut intr.front_door;
@@ -2285,6 +2320,7 @@ impl WorldSim {
             }
             return;
         }
+        self.holes_seen(i);
         let o = crate::occupation::get();
         let share = if by == Inspect::Wave { o.num("waves", "loot_share") } else { o.num("inspection", "loot_share") };
         let most = o.num("inspection", "loot_max") as u32;
@@ -2347,6 +2383,11 @@ impl WorldSim {
     fn inspect_player(&mut self, by: Inspect, forced: bool, cache_found: bool) -> bool {
         let o = crate::occupation::get();
         self.occ.inspections += 1;
+        if matches!(by, Inspect::Sweep | Inspect::Wave | Inspect::Visit) {
+            if let Some(home) = self.home_index().filter(|&h| self.active_interior == Some(h)) {
+                self.holes_seen(home);
+            }
+        }
         let carried = self.carried_contraband();
         let forced_mul = if forced { o.num("inspection", "forced_door_mul") } else { 1.0 };
         if !carried.is_empty() || cache_found {
@@ -2927,10 +2968,15 @@ impl WorldSim {
         let l = crate::living::get();
         let t_out = self.outdoor_c();
         let play_s = hours * 3600.0 / TIME_SCALE;
-        for intr in &mut self.interiors {
+        let past_walls = &self.beyond;
+        for (i, intr) in self.interiors.iter_mut().enumerate() {
             let cov = crate::home::cover(intr);
             intr.stove_fuel_s = (intr.stove_fuel_s - play_s * cov.mul).max(0.0);
-            let leak = cov.mul + cov.extra + cov.open * l.num("building", "broken_window_mul") + intr.open_doors_count() as f32 * l.num("building", "open_door_mul");
+            let (hole_windows, hole_doors) = crate::walls::heat_open(intr, past_walls.get(i));
+            let leak = cov.mul
+                + cov.extra
+                + (cov.open + hole_windows) * l.num("building", "broken_window_mul")
+                + (intr.open_doors_count() as f32 + hole_doors) * l.num("building", "open_door_mul");
             let (balance, tau) = if intr.kind == InteriorKind::BasementShelter {
                 (l.num("building", "basement_c"), l.num("building", "basement_tau_h") / leak)
             } else {
@@ -3721,6 +3767,7 @@ impl WorldSim {
         swap(&mut self.active_interior_name, &mut s.active_interior_name);
         swap(&mut self.selected_barricade, &mut s.selected_barricade);
         swap(&mut self.prompt, &mut s.prompt);
+        swap(&mut self.hands_free, &mut s.hands_free);
         swap(&mut self.subtitle_zh, &mut s.subtitle_zh);
         swap(&mut self.subtitle_en, &mut s.subtitle_en);
         swap(&mut self.subtitle_ttl, &mut s.subtitle_ttl);
@@ -4196,6 +4243,7 @@ impl WorldSim {
         let world_turn = self.seat_id == 0;
         let others: Vec<P2> = self.mates.iter().filter(|m| m.present && !m.seat.dead).map(|m| m.seat.at).collect();
         let someone_at = |p: P2, r: f32| others.iter().any(|o| o.dist(p) <= r);
+        let past_walls = &self.beyond;
 
         for (i, intr) in self.interiors.iter_mut().enumerate() {
             // Film, quilts and boards keep the heat in: the flat loses less and the
@@ -4261,10 +4309,9 @@ impl WorldSim {
             if !world_turn {
                 continue;
             }
-            let broken_n = cov.open
-                + intr.floors.iter().filter(|f| f.front_wall_breached).count() as f32 * 1.4
-                + if intr.any_structural_damage() { 0.8 } else { 0.0 };
-            let open_n = intr.open_doors_count() as f32;
+            let (hole_windows, hole_doors) = crate::walls::heat_open(intr, past_walls.get(i));
+            let broken_n = cov.open + hole_windows + if intr.any_structural_damage() { 0.8 } else { 0.0 };
+            let open_n = intr.open_doors_count() as f32 + hole_doors;
             // A room heads for its balance temperature: a few degrees above the
             // street for a closed flat among other flats, the ground's for a basement,
             // the stove's or the radiators' while they run. Cooling takes days in a
@@ -4673,6 +4720,7 @@ impl WorldSim {
             self.home_cmd(c);
         }
         self.step_home_work(input.wish_move.len() > 0.05, dt, out);
+        self.hands_free = false;
         if let Some(i_idx) = self.active_interior.or(self.cutaway_interior) {
             if self.interact_interior(i_idx, input, out) {
                 return;
@@ -5134,10 +5182,11 @@ impl WorldSim {
             return true;
         }
 
+        self.hands_free = in_room;
         let intr = &self.interiors[i_idx];
         if pf > 0 {
             self.prompt = format!(
-                "楼上 [{} {}F/{}F {:.1}°C] · 俯掷燃烧瓶(V)2×伤 · Space/Ctrl去楼梯换层",
+                "楼上 [{} {}F/{}F {:.1}°C] · E 动手（凿墙、封洞）· 俯掷燃烧瓶(V)2×伤 · Space/Ctrl去楼梯换层",
                 intr.name,
                 pf + 1,
                 intr.num_floors,
@@ -5158,12 +5207,12 @@ impl WorldSim {
             self.prompt = "破窗灌风：按 T 消耗 1 废铁钉木板封窗".into();
         } else if intr.kind == InteriorKind::PlayerHome {
             self.prompt = format!(
-                "室内 [{} {:.1}°C] · 柜子前按 E 打开「家」· E开关门 · Space上楼 · T顶门/生炉/封窗 · K窗帘 · L手电",
+                "室内 [{} {:.1}°C] · 柜子前按 E 打开「家」· E 动手（拆门、劈家具、凿墙）· Space上楼 · T顶门/生炉/封窗 · K窗帘 · L手电",
                 intr.name, intr.room_temp_c
             );
         } else {
             self.prompt = format!(
-                "室内 [{} {:.1}°C] · E开柜/开关门 · Space上楼 · T生炉/封窗 · K窗帘 · L手电",
+                "室内 [{} {:.1}°C] · E 动手（拆门、劈家具、凿墙）· Space上楼 · T生炉/封窗 · K窗帘 · L手电",
                 intr.name, intr.room_temp_c
             );
         }
@@ -5784,12 +5833,19 @@ impl WorldSim {
                 if chosen_at == AtWeapon::RpoShmel {
                     self.add_fire(impact, THERMOBARIC_FIRE_S);
                 }
-                self.explode_at_floor(
+                let wall = crate::walls::weapon_mul(match chosen_at {
+                    AtWeapon::Rpg7 => "rpg7",
+                    AtWeapon::Pf98 => "pf98",
+                    AtWeapon::Hj12 => "hj12",
+                    AtWeapon::RpoShmel => "shmel",
+                });
+                self.explode_on_walls(
                     impact,
                     impact_floor,
                     chosen_at.radius(),
                     chosen_at.splash_dmg(),
                     chosen_at.structural_dmg(),
+                    wall,
                     false,
                     forces,
                     true,
@@ -7609,7 +7665,7 @@ impl WorldSim {
         self.mortars.retain(|m| m.fuse > 0.0 || m.rounds_left > 0);
         for (at, r, friendly) in impacts {
             if friendly {
-                self.explode_at_floor(at, 0, 9.5, 130.0, 220.0, false, forces, true, out);
+                self.explode_on_walls(at, 0, 9.5, 130.0, 220.0, crate::walls::weapon_mul("pla_mortar"), false, forces, true, out);
             } else {
                 self.explode_at(at, r, 110.0, true, forces, false, out);
             }
@@ -7736,7 +7792,8 @@ impl WorldSim {
                         t.hp -= lancet_admg;
                     }
                 }
-                self.explode_at_floor(impact, 0, lancet_rad, lancet_dmg, lancet_sdmg, false, forces, false, out);
+                let wall = crate::walls::weapon_mul("lancet");
+                self.explode_on_walls(impact, 0, lancet_rad, lancet_dmg, lancet_sdmg, wall, false, forces, false, out);
                 self.say("「柳叶刀-3」巡飞弹俯冲爆炸！", "Russian Lancet-3 struck!");
             } else {
                 lan.at = lan.at.add(d.norm().mul(lancet_spd * dt));
@@ -7772,7 +7829,7 @@ impl WorldSim {
                 if let Some(t) = self.tanks.iter_mut().find(|t| t.hp > 0.0 && t.faction == Faction::Russia && t.at.dist(imp) <= 4.0) {
                     t.hp -= 120.0;
                 }
-                self.explode_at_floor(imp, 0, 5.5, 160.0, 140.0, false, forces, true, out);
+                self.explode_on_walls(imp, 0, 5.5, 160.0, 140.0, crate::walls::weapon_mul("fpv"), false, forces, true, out);
                 self.say("我方自杀 FPV 精准命中俄军目标顶甲爆炸！", "Friendly FPV drone hit target!");
             } else {
                 ffpv.at = ffpv.at.add(d.norm().mul(34.0 * dt));
@@ -7915,7 +7972,7 @@ impl WorldSim {
         }
 
         self.tank_lock_warning = false;
-        let mut cannon_shots: Vec<(P2, P2, u8, f32, f32, f32, bool)> = Vec::new();
+        let mut cannon_shots: Vec<(P2, P2, u8, f32, f32, f32, f32, bool)> = Vec::new();
         let mut mg_shots: Vec<(P2, P2, u8, bool, Option<usize>, Option<(usize, usize)>, f32, f32)> = Vec::new();
         let player_floor = if self.active_interior.is_some() { self.player_floor } else { 0 };
         let snapshot: Vec<(usize, Faction, P2, f32)> = self
@@ -7943,6 +8000,7 @@ impl WorldSim {
             let v_rad = vnum("cannon_radius_m", def_rad);
             let v_dmg = vnum("cannon_dmg", def_dmg);
             let v_sdmg = vnum("structural_dmg", def_sdmg);
+            let v_wall = vkey.map_or(1.0, crate::walls::weapon_mul);
             let v_cd = vnum("cannon_cd_s", def_cd);
             let def_lock = if faction == Faction::Pla { 1.0 } else if kind.is_heavy_armor() { 1.8 } else { 0.65 };
             let v_lock = vnum("lock_s", def_lock);
@@ -8149,7 +8207,7 @@ impl WorldSim {
                     self.tanks[ti].salvo_left -= 1;
                     self.tanks[ti].cannon_cd = if self.tanks[ti].salvo_left > 0 { 0.45 } else { v_cd };
                     let scatter = P2::new((self.next_rand(97) - 0.5) * 6.0, (self.next_rand(98) - 0.5) * 6.0);
-                    cannon_shots.push((tat, tgt_at.add(scatter), tgt_floor, v_rad, v_dmg, v_sdmg, is_friendly_tank));
+                    cannon_shots.push((tat, tgt_at.add(scatter), tgt_floor, v_rad, v_dmg, v_sdmg, v_wall, is_friendly_tank));
                 } else if diff.abs() <= 0.35 && self.tanks[ti].cannon_cd <= 0.0 && !danger_close {
                     let prev_lock = self.tanks[ti].lock_timer;
                     self.tanks[ti].lock_timer += dt;
@@ -8171,7 +8229,7 @@ impl WorldSim {
                         } else {
                             self.tanks[ti].cannon_cd = v_cd;
                         }
-                        cannon_shots.push((tat, tgt_at, tgt_floor, v_rad, v_dmg, v_sdmg, is_friendly_tank));
+                        cannon_shots.push((tat, tgt_at, tgt_floor, v_rad, v_dmg, v_sdmg, v_wall, is_friendly_tank));
                     }
                 } else {
                     self.tanks[ti].lock_timer = (self.tanks[ti].lock_timer - dt * 0.5).max(0.0);
@@ -8240,14 +8298,17 @@ impl WorldSim {
             }
         }
 
-        for (from, to, t_floor, rad, dmg, sdmg, is_friendly) in cannon_shots {
+        for (from, to, t_floor, rad, dmg, sdmg, wall_mul, is_friendly) in cannon_shots {
             out.tank_cannon = true;
+            // A round at someone in a room goes off on the wall in its way
+            // (crate::walls), unless it comes in through a window or a hole.
+            let to = crate::walls::first_wall(&self.interiors, from, to, t_floor).unwrap_or(to);
             out.tracers.push(TracerFx {
                 from: [from.x, 1.9, -from.y],
                 to: [to.x, t_floor as f32 * FLOOR_H + 1.1, -to.y],
                 friendly: is_friendly,
             });
-            self.explode_at_floor(to, t_floor, rad, dmg, sdmg, false, forces, is_friendly, out);
+            self.explode_on_walls(to, t_floor, rad, dmg, sdmg, wall_mul, false, forces, is_friendly, out);
         }
 
         for (from, to, t_floor, is_friendly, militia_idx, soldier_pair, mg_dmg, mg_hit_p) in mg_shots {
@@ -8285,11 +8346,90 @@ impl WorldSim {
         }
     }
 
-    pub fn explode_at(&mut self, at: P2, radius: f32, raw_dmg: f32, use_mortar_table: bool, forces: &Forces, friendly: bool, out: &mut TickOutput) {
-        let sdmg = if use_mortar_table { 125.0 } else { 0.0 };
-        self.explode_at_floor(at, 0, radius, raw_dmg, sdmg, use_mortar_table, forces, friendly, out);
+    /// Rooms the town has gained since a save was made (D1 added the two flats
+    /// next to yours, at the end of the list) come in as a new game has them;
+    /// the save's own rooms stay as they were.
+    pub fn add_rooms_since(&mut self, city: &City) {
+        let n = self.interiors.len();
+        let fresh = WorldSim::new(city).interiors;
+        if fresh.len() > n {
+            self.interiors.extend(fresh.into_iter().skip(n));
+            self.swept.resize(self.interiors.len(), false);
+            self.sweep_warned.resize(self.interiors.len(), false);
+            self.beyond.clear();
+        }
     }
 
+    /// Works out what is past every room's walls, once (crate::walls).
+    pub fn know_walls(&mut self, ground: &Ground) {
+        if self.beyond.len() != self.interiors.len() {
+            self.beyond = crate::walls::beyond_all(&self.interiors, ground);
+        }
+    }
+
+    /// A blast against the rooms near it: their floors, doors and walls. Holes
+    /// open on both sides of a wall two rooms share. Returns the slabs broken.
+    /// A blast on the rooms near it: doors and slabs by `structural_dmg`, the
+    /// walls by `structural_dmg × wall_mul` (crate::walls: a shaped charge or a
+    /// 30 mm round makes a small hole where a shell of the same weight makes a
+    /// big one).
+    pub fn blast_rooms(&mut self, at: P2, floor: u8, radius: f32, structural_dmg: f32, wall_mul: f32, out: &mut TickOutput) -> u32 {
+        let mut broke_slabs = 0u32;
+        let bound = radius + 24.0;
+        let mut twins = Vec::new();
+        for i in 0..self.interiors.len() {
+            let intr = &mut self.interiors[i];
+            if (intr.origin.x - at.x).abs() > bound || (intr.origin.y - at.y).abs() > bound {
+                continue;
+            }
+            let doors_before: Vec<bool> = std::iter::once(&intr.front_door)
+                .chain(intr.back_door.iter())
+                .chain(intr.inner_door.iter())
+                .map(|d| d.destroyed)
+                .collect();
+            let (broken, _) = intr.blast_at(at, floor, radius, structural_dmg);
+            broke_slabs += broken;
+            for (k, d) in std::iter::once(&intr.front_door).chain(intr.back_door.iter()).chain(intr.inner_door.iter()).enumerate() {
+                if d.destroyed && !doors_before.get(k).copied().unwrap_or(true) {
+                    out.breaks.push(crate::walls::BreakFx {
+                        at: d.at,
+                        y: 1.0,
+                        out: d.at.sub(at).norm(),
+                        kind: crate::walls::BreakKind::Door,
+                        size: d.width,
+                        by_hand: false,
+                    });
+                }
+            }
+            let opened = crate::walls::blast(&mut self.interiors[i], self.beyond.get(i), at, floor, structural_dmg * wall_mul);
+            for o in opened {
+                // The pieces go the way the blast pushed them.
+                let mut fx = o.fx(false);
+                let away = o.at.sub(at);
+                if away.len() > 0.05 {
+                    fx.out = away.norm();
+                }
+                out.breaks.push(fx);
+                if let Some(crate::walls::Beyond::Room(j, side)) = self.beyond.get(i).map(|b| b.at(o.side, o.cell)) {
+                    twins.push((j, side, o));
+                }
+            }
+        }
+        for (j, side, o) in twins {
+            if let Some(other) = self.interiors.get_mut(j) {
+                crate::walls::open_twin(other, side, o.floor, o.at, o.open, false);
+            }
+        }
+        broke_slabs
+    }
+
+    pub fn explode_at(&mut self, at: P2, radius: f32, raw_dmg: f32, use_mortar_table: bool, forces: &Forces, friendly: bool, out: &mut TickOutput) {
+        let sdmg = if use_mortar_table { 125.0 } else { 0.0 };
+        let wall = if use_mortar_table { crate::walls::weapon_mul("mortar_82") } else { 1.0 };
+        self.explode_on_walls(at, 0, radius, raw_dmg, sdmg, wall, use_mortar_table, forces, friendly, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn explode_at_floor(
         &mut self,
         at: P2,
@@ -8297,6 +8437,25 @@ impl WorldSim {
         radius: f32,
         raw_dmg: f32,
         structural_dmg: f32,
+        use_mortar_table: bool,
+        forces: &Forces,
+        friendly: bool,
+        out: &mut TickOutput,
+    ) {
+        self.explode_on_walls(at, target_floor, radius, raw_dmg, structural_dmg, 1.0, use_mortar_table, forces, friendly, out);
+    }
+
+    /// `explode_at_floor` with the weapon's own effect on walls
+    /// (`walls::weapon_mul`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn explode_on_walls(
+        &mut self,
+        at: P2,
+        target_floor: u8,
+        radius: f32,
+        raw_dmg: f32,
+        structural_dmg: f32,
+        wall_mul: f32,
         use_mortar_table: bool,
         forces: &Forces,
         friendly: bool,
@@ -8314,15 +8473,7 @@ impl WorldSim {
         }
 
         if structural_dmg > 0.0 {
-            let mut broke_slabs = 0u32;
-            let bound = radius + 24.0;
-            for intr in &mut self.interiors {
-                if (intr.origin.x - at.x).abs() > bound || (intr.origin.y - at.y).abs() > bound {
-                    continue;
-                }
-                let (broken, _) = intr.blast_at(at, target_floor, radius, structural_dmg);
-                broke_slabs += broken;
-            }
+            let broke_slabs = self.blast_rooms(at, target_floor, radius, structural_dmg, wall_mul, out);
             for b in &mut self.barricades {
                 if !b.shoved && b.at.dist(at) <= radius * 0.85 {
                     b.hp = (b.hp - structural_dmg * 0.35).max(0.0);
@@ -8407,11 +8558,7 @@ impl WorldSim {
         for cp in cookoffs {
             out.explosions.push(ExplosionFx { at: cp, radius: 12.0 });
             out.tank_cannon = true;
-            for intr in &mut self.interiors {
-                if (intr.origin.x - cp.x).abs() <= 30.0 && (intr.origin.y - cp.y).abs() <= 30.0 {
-                    intr.blast_at(cp, 0, 11.5, 260.0);
-                }
-            }
+            self.blast_rooms(cp, 0, 11.5, 260.0, 1.0, out);
             for gi in 0..self.squads.len() {
                 for si in 0..self.squads[gi].men.len() {
                     if self.squads[gi].men[si].at.dist(cp) <= 11.0 {

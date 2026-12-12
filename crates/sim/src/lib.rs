@@ -24,6 +24,7 @@ pub mod scene;
 pub mod soup;
 pub mod survival;
 pub mod walk;
+pub mod walls;
 
 use std::path::PathBuf;
 

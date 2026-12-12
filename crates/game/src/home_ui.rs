@@ -8,6 +8,10 @@
 //!
 //! The panel only sends commands (`HomeCmd`): a lone player or the host applies
 //! them to the world here, a guest sends them to the host with its input.
+//!
+//! In any room, E where nothing else is at hand opens the same panel with one
+//! page, 动手 (sim::walls): take the door beside you off, break up the furniture
+//! beside you, knock through the wall in front of you, board a hole over.
 
 use bevy::{
     picking::prelude::{Pickable, PointerButton, PointerClick, PointerOut, PointerOver},
@@ -38,10 +42,13 @@ enum Act {
 }
 
 #[derive(Resource, Default)]
-struct HomePanel {
+pub(crate) struct HomePanel {
     tab: Tab,
+    /// Opened away from the cupboard: only the 动手 page, for the room you
+    /// stand in.
+    pub(crate) room: bool,
     /// What the pages last showed; they are built again when it changes.
-    shown: String,
+    pub(crate) shown: String,
     clicks: Vec<Act>,
 }
 
@@ -56,6 +63,12 @@ struct HomeBody;
 
 #[derive(Component)]
 struct HomeTabBtn(Tab);
+
+#[derive(Component)]
+struct HomeTitle;
+
+#[derive(Component)]
+struct HomeTabs;
 
 #[derive(Component)]
 struct WorkSpotMark;
@@ -243,7 +256,7 @@ fn setup_home(mut commands: Commands, assets: Res<AssetServer>) {
                     Pickable::IGNORE,
                 ))
                 .with_children(|top| {
-                    top.spawn(words(&font, "家", 26.0, Color::WHITE));
+                    top.spawn((words(&font, "家", 26.0, Color::WHITE), HomeTitle));
                     top.spawn((
                         Node { flex_grow: 1.0, flex_basis: Val::Px(0.0), min_width: Val::Px(0.0), ..default() },
                         Pickable::IGNORE,
@@ -256,6 +269,7 @@ fn setup_home(mut commands: Commands, assets: Res<AssetServer>) {
                 card.spawn((
                     Node { width: Val::Percent(100.0), flex_shrink: 0.0, column_gap: Val::Px(8.0), ..default() },
                     Pickable::IGNORE,
+                    HomeTabs,
                 ))
                 .with_children(|tabs| {
                     for (tab, label) in [(Tab::Work, "动手做"), (Tab::Goods, "东西"), (Tab::Hide, "藏东西")] {
@@ -295,15 +309,23 @@ fn open_home(
     match *screen {
         MenuScreen::Playing => {
             let map_open = map.is_some_and(|m| m.open);
-            if play.started && !s.dead && !s.sleeping && !s.passing && !map_open && keys.just_pressed(KeyCode::KeyE) && s.at_cupboard().is_some() {
+            if play.started && !s.dead && !s.sleeping && !s.passing && !map_open && keys.just_pressed(KeyCode::KeyE) {
+                let room = if s.at_cupboard().is_some() {
+                    false
+                } else if s.hands_free && s.work_room().is_some() {
+                    true
+                } else {
+                    return;
+                };
                 *screen = MenuScreen::Home;
+                panel.room = room;
                 panel.shown.clear();
                 panel.clicks.clear();
-                info!("NEHOME open");
+                info!("NEHOME open room={room}");
             }
         }
         // Taken away, or fallen, with the panel open.
-        MenuScreen::Home if s.dead || s.at_home_floor().is_none() => {
+        MenuScreen::Home if s.dead || (!panel.room && s.at_home_floor().is_none()) || (panel.room && s.work_room().is_none()) => {
             *screen = MenuScreen::Playing;
         }
         _ => {}
@@ -415,6 +437,30 @@ fn status(s: &WorldSim, intr: &Interior) -> String {
     parts.join(" · ")
 }
 
+/// The line at the top of the 动手 page: the room, the floor, the holes.
+fn room_status(s: &WorldSim, room: usize) -> String {
+    let intr = &s.interiors[room];
+    let pf = s.player_floor;
+    let mut parts = vec![if intr.num_floors > 1 { format!("{} {}楼", intr.name, pf + 1) } else { intr.name.clone() }];
+    parts.push(format!("屋里 {:.0}°C", intr.room_temp_c));
+    let holes: Vec<_> = intr.scars.iter().filter(|sc| sc.open > 0).collect();
+    if holes.is_empty() {
+        parts.push("墙都是好的".into());
+    } else {
+        let walk = holes.iter().filter(|sc| sc.open >= 2 && !sc.plugged).count();
+        let plugged = holes.iter().filter(|sc| sc.plugged).count();
+        let mut bit = format!("墙上 {} 个洞", holes.len());
+        if walk > 0 {
+            bit.push_str(&format!("，{walk} 个能走过去"));
+        }
+        if plugged > 0 {
+            bit.push_str(&format!("，{plugged} 个钉上了"));
+        }
+        parts.push(bit);
+    }
+    parts.join(" · ")
+}
+
 fn windows_said(intr: &Interior) -> String {
     let n = intr.windows.len();
     let count = |f: &dyn Fn(&sim::interior::RoomWindow) -> bool| intr.windows.iter().filter(|w| f(w)).count();
@@ -451,22 +497,27 @@ fn window_state(w: &sim::interior::RoomWindow) -> String {
 }
 
 /// "木板 4 块（有 2）、锤子（有）"
-fn needs(s: &WorldSim, home: usize, job: Job) -> (String, bool) {
+fn needs(s: &WorldSim, home: usize, job: Job, target: u8) -> (String, bool) {
     let mut bits = Vec::new();
     let mut ok = true;
-    for (g, n) in job.uses() {
+    for (g, n) in s.uses_for(home, job, target) {
         let have = s.have_here(home, g);
         ok &= have >= n;
         bits.push(format!("{} {n} {}（有 {have}）", g.zh(), g.unit_zh()));
     }
-    let tools = s.inv.tools | s.interiors[home].stash.tools;
-    for g in [Good::Hammer, Good::Saw] {
+    let tools = s.tools_here(home);
+    for g in Good::TOOLS {
         let bit = g.tool_bit().unwrap_or(0);
         if job.tools() & bit != 0 {
             let has = tools & bit != 0;
             ok &= has;
             bits.push(format!("{}（{}）", g.zh(), if has { "有" } else { "没有" }));
         }
+    }
+    if let Some((g, mul)) = job.quicker_with() {
+        let has = tools & g.tool_bit().unwrap_or(0) != 0;
+        let pct = ((1.0 - mul) * 100.0).round();
+        bits.push(if has { format!("有{}，快 {pct:.0}%", g.zh()) } else { format!("有{}能快 {pct:.0}%", g.zh()) });
     }
     if bits.is_empty() {
         ("不用材料".into(), true)
@@ -478,7 +529,7 @@ fn needs(s: &WorldSim, home: usize, job: Job) -> (String, bool) {
 /// How the work sounds, now: "敲打声，现在 158 米内听得见".
 fn heard(s: &WorldSim, intr: &Interior, job: Job) -> String {
     let night = s.curfew_now();
-    let loud = [Noise::Saw, Noise::Hammer]
+    let loud = [Noise::Saw, Noise::Hammer, Noise::Breach]
         .into_iter()
         .filter(|&n| (0..=10).any(|k| job.noise(k as f32 / 10.0) == n))
         .map(|n| (n, home::heard_m(intr, n, night)))
@@ -487,7 +538,11 @@ fn heard(s: &WorldSim, intr: &Interior, job: Job) -> String {
     match loud {
         None => "没什么动静".into(),
         Some((n, m)) => {
-            let what = if n == Noise::Hammer { "敲打声" } else { "锯木头的声音" };
+            let what = match n {
+                Noise::Hammer => "敲打声",
+                Noise::Breach => "凿墙声",
+                _ => "锯木头的声音",
+            };
             let warn = if night { "，巡逻听见会来敲门" } else { "" };
             format!("{what}{when} {m:.0} 米内听得见{warn}")
         }
@@ -498,17 +553,119 @@ fn minutes(job: Job) -> String {
     format!("约 {:.0} 分钟", job.minutes())
 }
 
+fn minutes_here(s: &WorldSim, room: usize, job: Job, target: u8) -> String {
+    format!("约 {:.0} 分钟", s.minutes_for(room, job, target))
+}
+
 fn start_btn(s: &WorldSim, home: usize, job: Job, target: u8, label: &str) -> Btn {
-    let busy = s.interiors[home].work.as_ref().filter(|w| !(w.job == job && w.target == target));
-    let again = s.interiors[home].work.as_ref().is_some_and(|w| w.job == job && w.target == target);
+    let same = |w: &home::Work| w.job == job && w.target == target && w.floor == s.player_floor;
+    let busy = s.interiors[home].work.as_ref().filter(|w| !same(w));
+    let again = s.interiors[home].work.as_ref().is_some_and(same);
     if again {
         return Btn::go("接着做", Some(HomeCmd::Start(job, target)));
     }
-    let (_, ok) = needs(s, home, job);
-    if busy.is_some() || !ok || home::possible(&s.interiors[home], job, target).is_err() {
+    let (_, ok) = needs(s, home, job, target);
+    if busy.is_some() || !ok || s.job_possible(home, job, target).is_err() {
         return Btn::plain(label, None);
     }
     Btn::go(label, Some(HomeCmd::Start(job, target)))
+}
+
+/// A row for one of the jobs on walls, doors and furniture: what it does, what
+/// it needs, how long, how far it is heard, and why not if it cannot be done.
+fn room_row(s: &WorldSim, room: usize, job: Job, target: u8, title: String, what: String, label: &str) -> Line {
+    let intr = &s.interiors[room];
+    let (need, ok) = needs(s, room, job, target);
+    let mut lines = vec![(what, DIM), (format!("{need} · {}", minutes_here(s, room, job, target)), if ok { DIM } else { BAD })];
+    lines.push((heard(s, intr, job), if s.curfew_now() { WARM } else { DIM }));
+    let btns = match s.job_possible(room, job, target) {
+        Ok(()) => vec![start_btn(s, room, job, target, label)],
+        Err(why) => {
+            lines.push((why.to_string(), BAD));
+            vec![]
+        }
+    };
+    Line::Row { title, lines, btns }
+}
+
+/// What is past a wall cell, said.
+fn past_said(s: &WorldSim, room: usize, side: sim::walls::Side, i: u8) -> String {
+    use sim::walls::Beyond;
+    match s.beyond.get(room).map(|b| b.at(side, i)) {
+        Some(Beyond::Room(j, _)) => format!("后面是{}", s.interiors.get(j).map_or("别人家", |r| r.name.as_str())),
+        Some(Beyond::Street) if s.player_floor == 0 => "后面是街上".into(),
+        Some(Beyond::Street) => "后面是楼外，悬空".into(),
+        Some(Beyond::Inside) => "后面是里屋".into(),
+        _ => "后面是实心的楼体".into(),
+    }
+}
+
+/// The 动手 page in any room: the wall in front of you, the doors and the
+/// furniture beside you, the holes to board over.
+fn room_page(s: &WorldSim, room: usize) -> Vec<Line> {
+    use sim::walls;
+    let intr = &s.interiors[room];
+    let pf = s.player_floor;
+    let p = s.player_at;
+    let mut out = Vec::new();
+
+    out.push(Line::Head("面前的墙".into()));
+    match walls::nearest_cell(intr, p, 2.2) {
+        Some((c, _)) => {
+            let past = s.beyond.get(room).map_or(walls::Beyond::Solid, |b| b.at(c.side, c.i));
+            let mat = walls::mat_of(c.side, past);
+            let open = intr.scars.iter().find(|sc| sc.floor == pf && sc.side == c.side && sc.cell == c.i).map_or(0, |sc| sc.open);
+            let (label, what) = if open == 0 {
+                ("凿洞", "先凿一个能爬过去的洞，再凿一次能弯腰走过去。")
+            } else {
+                ("凿大", "把洞凿到能弯腰走过去。")
+            };
+            let title = format!("{}（{}，{}）", c.side.zh(), mat.zh(), past_said(s, room, c.side, c.i));
+            out.push(room_row(s, room, Job::Hole, walls::target(c.side, c.i), title, what.into(), label));
+        }
+        None => out.push(Line::Say("走到墙边再按 E，才能凿那面墙。".into(), DIM)),
+    }
+
+    let holes: Vec<&walls::Scar> = intr.scars.iter().filter(|sc| sc.floor == pf && sc.open > 0 && !sc.plugged).collect();
+    if !holes.is_empty() {
+        out.push(Line::Head("墙上的洞".into()));
+        for sc in holes {
+            let size = if sc.open >= 2 { "能走过去" } else if sc.passable() { "能爬过去" } else { "凿穿了但过不去" };
+            let title = format!("{}上的洞（{size}，{}）", sc.side.zh(), past_said(s, room, sc.side, sc.cell));
+            out.push(room_row(s, room, Job::Plug, walls::target(sc.side, sc.cell), title, Job::Plug.does_zh().into(), "封上"));
+        }
+    }
+
+    if pf == 0 {
+        let doors = [(0u8, intr.inner_door.as_ref(), "里外屋之间的门"), (1u8, intr.back_door.as_ref(), "后门")];
+        let near: Vec<_> = doors.iter().filter(|(_, d, _)| d.is_some_and(|d| !d.removed && d.at.dist(p) <= 3.0)).collect();
+        if !near.is_empty() {
+            out.push(Line::Head("门".into()));
+            for (t, _, zh) in near {
+                out.push(room_row(s, room, Job::TakeDoor, *t, zh.to_string(), Job::TakeDoor.does_zh().into(), "拆下来"));
+            }
+        }
+        let piece = intr
+            .colliders
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| !intr.gone.contains(&(*k as u8)))
+            .map(|(k, c)| {
+                let (u, v) = intr.to_local(p);
+                let du = ((u - c.cx).abs() - c.hw).max(0.0);
+                let dv = ((v - c.cy).abs() - c.hd).max(0.0);
+                (k as u8, (du * du + dv * dv).sqrt())
+            })
+            .filter(|(_, d)| *d <= 1.4)
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((k, _)) = piece {
+            out.push(Line::Head("家具".into()));
+            let title = format!("旁边的家具（屋里还剩 {} 件）", intr.furniture);
+            out.push(room_row(s, room, Job::Smash, k, title, Job::Smash.does_zh().into(), "劈了"));
+        }
+    }
+    out.push(Line::Say("开始之后到地上的黄圈那儿站着别动就在干；走开就停，回来接着干。白天的动静小，宵禁里凿墙半条街都听得见。".into(), DIM));
+    out
 }
 
 fn work_page(s: &WorldSim, home: usize) -> Vec<Line> {
@@ -531,7 +688,7 @@ fn work_page(s: &WorldSim, home: usize) -> Vec<Line> {
         if !(0..intr.windows.len()).any(|t| home::possible(intr, job, t as u8).is_ok()) {
             continue;
         }
-        let (need, ok) = needs(s, home, job);
+        let (need, ok) = needs(s, home, job, 0);
         out.push(Line::Say(
             format!("{}：{need}，{}。{}", job.zh(), minutes(job), job.does_zh()),
             if ok { DIM } else { BAD },
@@ -547,7 +704,7 @@ fn work_page(s: &WorldSim, home: usize) -> Vec<Line> {
         if job == Job::FixDoor && !intr.front_door.destroyed {
             continue;
         }
-        let (need, ok) = needs(s, home, job);
+        let (need, ok) = needs(s, home, job, 0);
         let mut lines = vec![(job.does_zh().to_string(), DIM), (format!("{need} · {}", minutes(job)), if ok { DIM } else { BAD })];
         if job.noise(0.0) != Noise::Quiet || job.noise(1.0) != Noise::Quiet {
             lines.push((heard(s, intr, job), if s.curfew_now() { WARM } else { DIM }));
@@ -697,19 +854,28 @@ fn work_said(s: &WorldSim, home: usize) -> Option<(String, Btn)> {
         Job::Bar | Job::FixDoor | Job::Alarm => "大门里边".into(),
         Job::FloorCache => "里屋的地板上".into(),
         Job::SawUp => "柜子旁边".into(),
+        Job::TakeDoor => "那扇门边".into(),
+        Job::Smash => "那件家具旁边".into(),
+        Job::Hole | Job::Plug => match sim::walls::untarget(w.target) {
+            Some((side, _)) if w.floor > 0 => format!("{}楼{}下", w.floor + 1, side.zh()),
+            Some((side, _)) => format!("{}下", side.zh()),
+            None => "墙下".into(),
+        },
         _ => "那儿".into(),
     };
-    let left = (w.job.minutes() - w.done_min).max(0.0);
+    let left = (w.total() - w.done_min).max(0.0);
     let line = format!("正在做：{} {:.0}%，还要约 {left:.0} 分钟。到{place}站着别动（地上有黄圈）。", w.job.zh(), w.share_done() * 100.0);
-    Some((line, Btn::plain("放下，东西放回柜子", Some(HomeCmd::PutDown))))
+    let put = if s.home_index() == Some(home) { "放下，东西放回柜子" } else { "放下" };
+    Some((line, Btn::plain(put, Some(HomeCmd::PutDown))))
 }
 
-fn page(s: &WorldSim, home: usize, tab: Tab) -> Vec<Line> {
+fn page(s: &WorldSim, home: usize, tab: Tab, room: bool) -> Vec<Line> {
     let mut out = Vec::new();
     if let Some((line, btn)) = work_said(s, home) {
         out.push(Line::Row { title: "手上的活".into(), lines: vec![(line, WARM)], btns: vec![btn] });
     }
     out.extend(match tab {
+        _ if room => room_page(s, home),
         Tab::Work => work_page(s, home),
         Tab::Goods => goods_page(s, home),
         Tab::Hide => hide_page(s, home),
@@ -728,7 +894,9 @@ fn show_home(
     play: Option<Res<PlayState>>,
     mut panel: ResMut<HomePanel>,
     mut root: Query<&mut Visibility, With<HomeRoot>>,
-    mut head: Query<&mut Text, With<HomeHead>>,
+    mut head: Query<&mut Text, (With<HomeHead>, Without<HomeTitle>)>,
+    mut title: Query<&mut Text, (With<HomeTitle>, Without<HomeHead>)>,
+    mut tab_row: Query<&mut Node, With<HomeTabs>>,
     body: Query<Entity, With<HomeBody>>,
     mut tabs: Query<(&HomeTabBtn, &mut BackgroundColor, &mut BorderColor)>,
 ) {
@@ -744,16 +912,23 @@ fn show_home(
     }
     let Some(play) = play else { return };
     let s = &play.sim;
-    let Some(home) = s.home_index() else { return };
-    let lines = page(s, home, panel.tab);
-    let head_text = status(s, &s.interiors[home]);
-    let sig = format!("{:?}|{head_text}|{lines:?}", panel.tab);
+    let here = if panel.room { s.work_room() } else { s.home_index() };
+    let Some(home) = here else { return };
+    let lines = page(s, home, panel.tab, panel.room);
+    let head_text = if panel.room { room_status(s, home) } else { status(s, &s.interiors[home]) };
+    let sig = format!("{:?}|{}|{head_text}|{lines:?}", panel.tab, panel.room);
     if sig == panel.shown {
         return;
     }
     panel.shown = sig;
     for mut t in &mut head {
         t.0 = head_text.clone();
+    }
+    for mut t in &mut title {
+        t.0 = if panel.room { "动手".into() } else { "家".into() };
+    }
+    for mut n in &mut tab_row {
+        n.display = if panel.room { Display::None } else { Display::Flex };
     }
     for (tab, mut bg, mut bd) in &mut tabs {
         let look = if tab.0 == panel.tab { PICKED } else { PLAIN };
@@ -870,17 +1045,17 @@ fn mark_work_spot(
     };
     let spot = play.as_deref().and_then(|p| {
         let s = &p.sim;
-        let home = s.at_home_floor()?;
-        let intr = &s.interiors[home];
+        let room = s.work_room()?;
+        let intr = &s.interiors[room];
         let w = intr.work.as_ref()?;
-        Some(home::spot(intr, w.job, w.target))
+        (w.floor == s.player_floor).then(|| (home::spot(intr, w.job, w.target), sim::walls::storey_base(w.floor)))
     });
     let want = if spot.is_some() { Visibility::Inherited } else { Visibility::Hidden };
     if *vis != want {
         *vis = want;
     }
-    if let Some(at) = spot {
-        tf.translation = Vec3::new(at.x, 0.04, -at.y);
+    if let Some((at, y)) = spot {
+        tf.translation = Vec3::new(at.x, y + 0.04, -at.y);
         tf.rotation = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
     }
 }

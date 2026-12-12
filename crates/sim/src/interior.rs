@@ -204,6 +204,9 @@ pub struct RoomDoor {
     /// Mended after it was forced: boards across the leaf.
     #[serde(default)]
     pub patched: bool,
+    /// Taken off its hinges for the boards (crate::walls): the doorway stays open.
+    #[serde(default)]
+    pub removed: bool,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -345,6 +348,12 @@ pub struct Interior {
     /// Tins on a string behind the front door.
     #[serde(default)]
     pub alarm: bool,
+    /// Wall cells that have been hit or worked on (crate::walls).
+    #[serde(default)]
+    pub scars: Vec<crate::walls::Scar>,
+    /// Furniture (indices into `colliders`) broken up and carried off.
+    #[serde(default)]
+    pub gone: Vec<u8>,
 }
 
 /// Visual meshes built once per enterable building and toggled in Bevy when entered/approached.
@@ -382,6 +391,8 @@ pub struct InteriorLive {
     pub work: Option<crate::home::Work>,
     pub cache_floor: bool,
     pub alarm: bool,
+    pub scars: Vec<crate::walls::Scar>,
+    pub gone: Vec<u8>,
 }
 
 /// The fields of `Interior` that never change once the map is built. Every other
@@ -431,6 +442,8 @@ impl Interior {
             work: self.work.clone(),
             cache_floor: self.cache_floor,
             alarm: self.alarm,
+            scars: self.scars.clone(),
+            gone: self.gone.clone(),
         }
     }
 
@@ -454,6 +467,8 @@ impl Interior {
         self.work = l.work;
         self.cache_floor = l.cache_floor;
         self.alarm = l.alarm;
+        self.scars = l.scars;
+        self.gone = l.gone;
     }
 }
 
@@ -511,6 +526,12 @@ impl Interior {
             }
         }
         false
+    }
+
+    /// True if `p` is in the way through an open hole in this room's walls on
+    /// `floor` (crate::walls).
+    pub fn hole_passage(&self, p: P2, radius: f32, floor: u8) -> bool {
+        crate::walls::passage(self, p, radius, floor)
     }
 
     /// Stairwell pad world coordinates inside this interior.
@@ -605,19 +626,8 @@ impl Interior {
                     }
                 }
             }
-            if d_wall <= radius {
-                fs.front_wall_hp -= structural_dmg * mul;
-                damaged = true;
-                if fs.front_wall_hp <= 0.0 && !fs.front_wall_breached {
-                    fs.front_wall_hp = 0.0;
-                    fs.front_wall_breached = true;
-                    if f == 0 {
-                        for w in &mut self.windows {
-                            w.broken = true;
-                        }
-                    }
-                }
-            }
+            // The walls, cell by cell, are crate::walls::blast (called beside this).
+            let _ = d_wall;
         }
 
         let mut out_rubble = Vec::with_capacity(add_rubble.len());
@@ -667,25 +677,20 @@ impl Interior {
         let back_solid = LocalBox { cx: 0.0, cy: self.depth, hw: self.half_w + 0.16, hd: 0.16, h: FLOOR_H };
         let left_solid = LocalBox { cx: -self.half_w, cy: self.depth * 0.5, hw: 0.16, hd: self.depth * 0.5 + 0.16, h: FLOOR_H };
         let right_solid = LocalBox { cx: self.half_w, cy: self.depth * 0.5, hw: 0.16, hd: self.depth * 0.5 + 0.16, h: FLOOR_H };
-        let mut part_boxes = [left_solid, right_solid, front_solid, back_solid];
+        let mut shell = vec![left_solid, right_solid, front_solid, back_solid];
+        if two_room {
+            shell.extend(self.walk_walls.iter().filter(|w| (w.cy - self.split_v).abs() < 0.25 && w.hd < 0.25).copied());
+        }
+        let mut buf = Vec::new();
+        let walls = crate::walls::cut(self, floor, &shell, crate::walls::Through::Walk, &mut buf);
+        (lu, lv) = crate::walls::funnel(self, floor, lu, lv, radius);
         for _ in 0..3 {
             let mut moved = false;
-            for b in &mut part_boxes {
+            for b in walls {
                 if let Some((nu, nv)) = b.push_out(lu, lv, radius) {
                     lu = nu;
                     lv = nv;
                     moved = true;
-                }
-            }
-            if two_room {
-                for w in &self.walk_walls {
-                    if (w.cy - self.split_v).abs() < 0.25 && w.hd < 0.25 {
-                        if let Some((nu, nv)) = w.push_out(lu, lv, radius) {
-                            lu = nu;
-                            lv = nv;
-                            moved = true;
-                        }
-                    }
                 }
             }
             if !moved {
@@ -734,9 +739,18 @@ impl Interior {
             })
         });
 
+        let mut buf = Vec::new();
+        let walls = crate::walls::cut(self, 0, &self.walk_walls, crate::walls::Through::Walk, &mut buf);
+        (lu, lv) = crate::walls::funnel(self, 0, lu, lv, radius);
+        let furniture = self
+            .colliders
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| !self.gone.contains(&(*k as u8)))
+            .map(|(_, b)| b);
         for _ in 0..3 {
             let mut moved = false;
-            for b in self.walk_walls.iter().chain(self.colliders.iter()).chain(front_block.iter()).chain(back_block.iter()) {
+            for b in walls.iter().chain(furniture.clone()).chain(front_block.iter()).chain(back_block.iter()) {
                 if let Some((nu, nv)) = b.push_out(lu, lv, radius) {
                     lu = nu;
                     lv = nv;
@@ -754,7 +768,11 @@ impl Interior {
     pub fn clear_line_inside(&self, a: P2, b: P2, ignore_curtains: bool) -> bool {
         let (u0, v0) = self.to_local(a);
         let (u1, v1) = self.to_local(b);
-        for w in &self.sight_walls {
+        let mut buf = Vec::new();
+        // A look stops at boards over a hole; a round does not (`ignore_curtains`
+        // is the shot's trace).
+        let what = if ignore_curtains { crate::walls::Through::Shot } else { crate::walls::Through::Sight };
+        for w in crate::walls::cut(self, 0, &self.sight_walls, what, &mut buf) {
             if w.segment_hits(u0, v0, u1, v1) {
                 return false;
             }
@@ -1001,7 +1019,26 @@ impl Interior {
                 }
             };
 
-            let breached = self.floors.get(f).is_some_and(|fs| fs.front_wall_breached);
+            // A wall box with the holes of this floor taken out of it (crate::walls).
+            let fl = f as u8;
+            let emit_cut = |soup: &mut Soup, side: Option<crate::walls::Side>, cx: f32, cy: f32, w: f32, d: f32, h: f32, col: Rgb| {
+                let Some(side) = side else {
+                    emit_wall(soup, cx, cy, w, d, h, col);
+                    return;
+                };
+                let along_u = matches!(side, crate::walls::Side::Front | crate::walls::Side::Back | crate::walls::Side::Split);
+                let (c, half) = if along_u { (cx, w * 0.5) } else { (cy, d * 0.5) };
+                for (p0, p1) in crate::walls::pieces(self, fl, side, c - half, c + half) {
+                    if along_u {
+                        emit_wall(soup, (p0 + p1) * 0.5, cy, p1 - p0, d, h, col);
+                    } else {
+                        emit_wall(soup, cx, (p0 + p1) * 0.5, w, p1 - p0, h, col);
+                    }
+                }
+            };
+            let front_holes = self.scars.iter().any(|s| s.floor == fl && s.side == crate::walls::Side::Front && s.open > 0);
+            // Old saves: a front wall breached before walls had cells.
+            let breached = !front_holes && self.floors.get(f).is_some_and(|fs| fs.front_wall_breached);
             if f == 0 {
                 // Ground floor walls with window sills & front/back door cutouts.
                 for b in &self.walk_walls {
@@ -1024,7 +1061,7 @@ impl Interior {
                     } else {
                         story_h
                     };
-                    emit_wall(&mut m.static_solid, b.cx, b.cy, b.hw * 2.0, b.hd * 2.0, h, wall_col);
+                    emit_cut(&mut m.static_solid, crate::walls::side_of(self, b), b.cx, b.cy, b.hw * 2.0, b.hd * 2.0, h, wall_col);
                 }
 
                 let door_hw = self.front_door.width * 0.5;
@@ -1032,12 +1069,18 @@ impl Interior {
                 if !breached {
                     for (s0, s1) in [(-self.half_w, -door_hw), (door_hw, self.half_w)] {
                         if s1 - s0 > 0.2 {
-                            let cx = (s0 + s1) * 0.5;
-                            emit_wall(&mut m.static_solid, cx, 0.0, s1 - s0, 0.24, sill_h, wall_col);
-                            if front_h > 1.5 {
-                                m.static_solid.boxed(self.to_world(cx, 0.0), floor_top + 2.20, [s1 - s0, front_h - 2.20, 0.24], yaw, wall_col);
-                                m.static_solid.boxed(self.to_world(s0 + 0.14, 0.0), floor_top + 0.78, [0.24, 1.44, 0.26], yaw, wall_col);
-                                m.static_solid.boxed(self.to_world(s1 - 0.14, 0.0), floor_top + 0.78, [0.24, 1.44, 0.26], yaw, wall_col);
+                            for (p0, p1) in crate::walls::pieces(self, 0, crate::walls::Side::Front, s0, s1) {
+                                let cx = (p0 + p1) * 0.5;
+                                emit_wall(&mut m.static_solid, cx, 0.0, p1 - p0, 0.24, sill_h, wall_col);
+                                if front_h > 1.5 {
+                                    m.static_solid.boxed(self.to_world(cx, 0.0), floor_top + 2.20, [p1 - p0, front_h - 2.20, 0.24], yaw, wall_col);
+                                    if (p0 - s0).abs() < 0.01 {
+                                        m.static_solid.boxed(self.to_world(s0 + 0.14, 0.0), floor_top + 0.78, [0.24, 1.44, 0.26], yaw, wall_col);
+                                    }
+                                    if (p1 - s1).abs() < 0.01 {
+                                        m.static_solid.boxed(self.to_world(s1 - 0.14, 0.0), floor_top + 0.78, [0.24, 1.44, 0.26], yaw, wall_col);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1049,20 +1092,21 @@ impl Interior {
                 }
             } else {
                 // Upper floor outer perimeter + partition divider + optional front blast breach.
-                emit_wall(&mut m.static_solid, -self.half_w, self.depth * 0.5, 0.26, self.depth + 0.24, left_h, wall_col);
-                emit_wall(&mut m.static_solid, self.half_w, self.depth * 0.5, 0.26, self.depth + 0.24, right_h, wall_col);
-                emit_wall(&mut m.static_solid, 0.0, self.depth, self.half_w * 2.0 + 0.24, 0.26, back_h, wall_col);
+                use crate::walls::Side as WS;
+                emit_cut(&mut m.static_solid, Some(WS::Left), -self.half_w, self.depth * 0.5, 0.26, self.depth + 0.24, left_h, wall_col);
+                emit_cut(&mut m.static_solid, Some(WS::Right), self.half_w, self.depth * 0.5, 0.26, self.depth + 0.24, right_h, wall_col);
+                emit_cut(&mut m.static_solid, Some(WS::Back), 0.0, self.depth, self.half_w * 2.0 + 0.24, 0.26, back_h, wall_col);
                 if breached {
                     let wing = (self.half_w - 1.2).max(0.4);
                     emit_wall(&mut m.static_solid, -self.half_w + wing * 0.5, 0.0, wing, 0.26, front_h * 0.65, scorch_col);
                     emit_wall(&mut m.static_solid, self.half_w - wing * 0.5, 0.0, wing, 0.26, front_h * 0.65, scorch_col);
                 } else {
-                    emit_wall(&mut m.static_solid, 0.0, 0.0, self.half_w * 2.0 + 0.24, 0.26, front_h.min(0.68), wall_col);
+                    emit_cut(&mut m.static_solid, Some(WS::Front), 0.0, 0.0, self.half_w * 2.0 + 0.24, 0.26, front_h.min(0.68), wall_col);
                 }
                 if two_room {
                     for b in &self.walk_walls {
                         if (b.cy - self.split_v).abs() < 0.25 && b.hd < 0.25 {
-                            emit_wall(&mut m.static_solid, b.cx, b.cy, b.hw * 2.0, b.hd * 2.0, 1.42, wall_col);
+                            emit_cut(&mut m.static_solid, Some(WS::Split), b.cx, b.cy, b.hw * 2.0, b.hd * 2.0, 1.42, wall_col);
                         }
                     }
                 }
@@ -1078,6 +1122,15 @@ impl Interior {
                     );
                 }
             }
+            // Holes, their edges and boards, and the pock marks (crate::walls).
+            let upper = f > 0;
+            crate::walls::draw_scars(self, fl, &mut m.static_solid, floor_top, |side| match side {
+                crate::walls::Side::Front => if upper { front_h.min(0.68) } else { front_h },
+                crate::walls::Side::Back => back_h,
+                crate::walls::Side::Left => left_h,
+                crate::walls::Side::Right => right_h,
+                crate::walls::Side::Split => if upper { 1.42 } else { 1.48 },
+            });
         }
 
         // Ground-floor (f == 0) street windows, radiators, boards, curtains, barricades, stove, locker & furniture.
@@ -1199,6 +1252,9 @@ impl Interior {
         let crate_col = Rgb { r: 0.50, g: 0.39, b: 0.24 };
 
         for (ci, c) in self.colliders.iter().enumerate() {
+            if self.gone.contains(&(ci as u8)) {
+                continue;
+            }
             let p = self.to_world(c.cx, c.cy);
             let col = match self.kind {
                 InteriorKind::Pharmacy => if ci == 0 { white_med } else { Rgb { r: 0.34, g: 0.64, b: 0.52 } },
@@ -1436,6 +1492,7 @@ impl RoadGrid {
     }
 }
 
+#[derive(Clone)]
 struct FitCandidate {
     b_idx: usize,
     building_id: i64,
@@ -1829,6 +1886,60 @@ pub fn build_interiors(city: &City) -> Vec<Interior> {
         chosen.push((c, InteriorKind::NeighbourHome, "邻居家单元避难点".into()));
     }
 
+    // 3b. The flats either side of your home and the neighbours', where the
+    // building goes on: a wall you can knock through to the next flat
+    // (crate::walls). They go at the end of the list, so every other room keeps
+    // its place (its number is in its loot, its sweep hour and the saves); where
+    // a room is already chosen next door, that one is the next flat.
+    let same_bay = |a: &FitCandidate, b: &FitCandidate| -> bool {
+        let min_sep = (a.hw + b.hw) * 0.92 + 0.4;
+        a.b_idx == b.b_idx
+            && (a.origin.dist(b.origin) < min_sep || a.to_center().dist(b.to_center()) < min_sep.min(a.depth.min(b.depth)))
+    };
+    let heroes: Vec<FitCandidate> = chosen
+        .iter()
+        .filter(|(_, k, _)| matches!(k, InteriorKind::PlayerHome | InteriorKind::NeighbourHome))
+        .map(|(c, _, _)| c.clone())
+        .collect();
+    let mut next_door: Vec<(FitCandidate, InteriorKind, String)> = Vec::new();
+    for hero in heroes {
+        for dir in [-1.0f32, 1.0] {
+            let dep = hero.depth;
+            // The flat is in whichever building is there (row blocks are often
+            // mapped as separate footprints back to back), as wide as fits.
+            let found = [hero.hw.min(3.6), 3.0, 2.6, 2.2, 1.9].into_iter().find_map(|hw| {
+                let origin = hero.origin.add(hero.u.mul(dir * (hero.hw + hw + 0.32)));
+                let mid = origin.add(hero.v.mul(dep * 0.5));
+                let (bj, b) = city.buildings.iter().enumerate().find(|(_, b)| {
+                    b.bank == Bank::China && b.solid && b.footprint.len() >= 3 && point_in_ring(mid, &b.footprint)
+                })?;
+                let ring = &b.footprint;
+                let body_inside = [(-0.9f32, 0.2f32), (0.9, 0.2), (-0.9, 0.9), (0.9, 0.9), (0.0, 0.5)]
+                    .iter()
+                    .all(|&(su, sv)| point_in_ring(origin.add(hero.u.mul(su * hw)).add(hero.v.mul(sv * dep)), ring));
+                let out_1 = origin.sub(hero.v.mul(0.75));
+                (body_inside && !point_in_ring(out_1, ring) && ground.free(out_1, 0.24) && in_playable_bounds(out_1))
+                    .then_some((hw, origin, bj, b))
+            });
+            let Some((hw, origin, bj, b)) = found else { continue };
+            let mut bay = hero.clone();
+            bay.b_idx = bj;
+            bay.building_id = b.id;
+            bay.b_levels = b.levels.clamp(1, 5) as u8;
+            bay.origin = origin;
+            bay.hw = hw;
+            bay.back_u = None;
+            bay.has_near_sign = false;
+            bay.sign_name = String::new();
+            let taken = chosen.iter().chain(next_door.iter()).any(|(c, _, _)| c.origin.dist(hero.origin) > 0.01 && same_bay(c, &bay))
+                || cands.iter().any(|c| same_bay(c, &bay));
+            if taken {
+                continue;
+            }
+            next_door.push((bay, InteriorKind::Residential, "隔壁那户".into()));
+        }
+    }
+
     // 4. Basement Bunker near north promenade / Mother Square.
     if let Some(idx) = cands
         .iter()
@@ -1862,6 +1973,7 @@ pub fn build_interiors(city: &City) -> Vec<Interior> {
         };
         chosen.push((c, kind, nm));
     }
+    chosen.extend(next_door);
 
     let mut interiors = Vec::with_capacity(chosen.len());
     let mut loot_id = 1u32;
@@ -1924,6 +2036,7 @@ fn assemble_interior(
         bar: false,
         barred: false,
         patched: false,
+        removed: false,
     };
 
     let back_door = c.back_u.map(|bu| RoomDoor {
@@ -1947,6 +2060,7 @@ fn assemble_interior(
         bar: false,
         barred: false,
         patched: false,
+        removed: false,
     });
 
     let inner_door_u = if two_room {
@@ -1975,6 +2089,7 @@ fn assemble_interior(
         bar: false,
         barred: false,
         patched: false,
+        removed: false,
     });
 
     let num_floors = if matches!(kind, InteriorKind::PlayerHome | InteriorKind::NeighbourHome) {
@@ -2340,5 +2455,7 @@ fn assemble_interior(
         work: None,
         cache_floor: false,
         alarm: false,
+        scars: Vec::new(),
+        gone: Vec::new(),
     }
 }

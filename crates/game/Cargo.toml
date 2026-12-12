@@ -9,3 +9,11 @@ sim = { path = "../sim" }
 net = { path = "../net" }
 bevy = { version = "0.20", features = ["jpeg"] }
 fontdue = "0.9"
+# Debris that flies, tumbles and settles (desktop only: the phone's build turns
+# default features off in crates/mobile). What breaks, and where the rubble ends
+# up, is decided by the rules in crates/sim on every platform; this only draws it.
+avian3d = { version = "0.8", optional = true, default-features = false, features = ["3d", "parry-f32", "parallel"] }
+
+[features]
+default = ["physics"]
+physics = ["dep:avian3d"]
