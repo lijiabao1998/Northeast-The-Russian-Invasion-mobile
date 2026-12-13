@@ -50,7 +50,7 @@ impl Props {
     }
 }
 
-const STRIDE: u8 = 8;
+const STRIDE: u8 = 12;
 const REST: u8 = 4;
 const IMPACT: f32 = 0.18;
 
@@ -161,6 +161,26 @@ pub(super) fn sample(state: AnimState, speed: f32, f: u8) -> Pose {
         }
         _ => {}
     }
+    if moving || matches!(state, Walk | Run) {
+        // Crowd meshes are shared. Bake the same smooth return and a flat
+        // stance into the twelve samples, keeping the root on its own floor.
+        let speed = if moving { 2.8 } else { speed };
+        let run = if state == Run { 1.0 } else { 0.0 };
+        let length = (0.95 + 0.42 * speed).min(3.04);
+        let duty = 0.51 - 0.15 * run;
+        p.hem = 0.13 * (phase - 0.7).sin();
+        p.contacts = Some(std::array::from_fn(|i| {
+            let u = (cycle + 0.75 + 0.5 * i as f32).fract();
+            let swing = ((u - duty) / (1.0 - duty)).max(0.0);
+            let arc = (std::f32::consts::PI * swing).sin().powi(2);
+            let stride = length * (0.5 * duty - u + swing * swing * (3.0 - 2.0 * swing));
+            [
+                if i == 0 { 0.13 } else { -0.13 },
+                0.075 + arc * (0.11 + 0.09 * run),
+                stride,
+            ]
+        }));
+    }
     p
 }
 
@@ -225,11 +245,35 @@ pub(crate) fn impact_age(cd: f32, inv: &sim::survival::Inventory) -> f32 {
 #[derive(Default)]
 pub(super) struct Reaction {
     previous: Option<f32>,
+    health: Option<(f32, f32)>,
+    recoil: Option<f32>,
     hit: Option<f32>,
     fall: Option<f32>,
 }
 
 impl Reaction {
+    /// Presentation-only impact. A pooled id's first sample, a save load
+    /// or a clock rewind must never invent an injury.
+    pub fn stagger(&mut self, hp: f32, time: f32) -> f32 {
+        if let Some((last, then)) = self.health.replace((hp, time)) {
+            if time < then || time - then > 0.6 {
+                self.recoil = None;
+                self.previous = None;
+                self.hit = None;
+                self.fall = None;
+            } else if hp < last {
+                self.recoil = Some(time);
+            }
+        }
+        if hp <= 0.0 {
+            return 0.0;
+        }
+        let t = self
+            .recoil
+            .map_or(1.0, |start| ((time - start) / 0.34).clamp(0.0, 1.0));
+        (std::f32::consts::PI * t).sin().max(0.0) * (1.0 - t)
+    }
+
     pub fn frame(&mut self, actor: Actor, time: f32, cd: f32) -> (AnimState, u8) {
         if self.previous.replace(cd).is_some_and(|old| cd > old) {
             self.hit = Some(time);
@@ -315,6 +359,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reaction_does_not_transfer_across_resets() {
+        let mut r = Reaction::default();
+        assert_eq!(r.stagger(50.0, 1.0), 0.0);
+        r.stagger(45.0, 1.1);
+        assert!(r.stagger(45.0, 1.21) > 0.4);
+        assert_eq!(r.stagger(10.0, 0.3), 0.0);
+        assert_eq!(r.stagger(0.0, 0.4), 0.0);
     }
 
     #[test]

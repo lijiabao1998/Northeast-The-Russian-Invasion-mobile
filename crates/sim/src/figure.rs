@@ -8,6 +8,8 @@ use crate::look::Rgb;
 use crate::soup::Soup;
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+pub mod rig;
+
 pub const THIGH_LEN: f32 = 0.45;
 pub const SHIN_LEN: f32 = 0.43;
 pub const HIP_HEIGHT: f32 = THIGH_LEN + SHIN_LEN + 0.075;
@@ -76,6 +78,9 @@ pub struct Pose {
     pub released: bool,
     pub free_left: bool,
     pub grounded: bool,
+    pub contacts: Option<[[f32;3];2]>,
+    pub drift: [f32;2],
+    pub hem: f32,
     pub hip_yaw: f32,
     pub body_x: f32,
     pub body_z: f32,
@@ -269,9 +274,9 @@ pub fn pose(state: AnimState, speed: f32, phase: f32, time: f32) -> Pose {
 }
 
 #[derive(Clone, Copy)]
-struct Frame {
-    pos: [f32; 3],
-    rot: [[f32; 3]; 3],
+pub struct Frame {
+    pub pos: [f32; 3],
+    pub rot: [[f32; 3]; 3],
 }
 
 impl Frame {
@@ -334,7 +339,7 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
     [v[0] / l, v[1] / l, v[2] / l]
 }
 
-// These frames are evaluated once per atlas sample, never in the frame loop.
+// Shared by precomputed crowd poses and the small live player palette.
 // Both elbows are solved in chest space, preserving the authored bone lengths.
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -492,7 +497,14 @@ fn add_lathe(s: &mut Soup, f: Frame, rings: &[(f32, f32)], scale_x: f32, scale_z
 
 /// Build an articulated winter figure standing at local origin `(0, 0, 0)`, facing `+Z`.
 pub fn build_figure(opts: &FigureOpts, p: &Pose) -> Soup {
+    emit(opts, &rig::joints(opts,p), None)
+}
+
+fn emit(opts: &FigureOpts, joints:&[Frame;rig::BONES], mut owners:Option<&mut Vec<u16>>) -> Soup {
     let mut s = Soup::default();
+    let mut end=|s:&Soup,bone:u16| {
+        if let Some(ids)=owners.as_deref_mut(){ids.resize(s.pos.len(),bone);}
+    };
     let k = if opts.female { 0.95 } else { 1.0 };
     let skin = Rgb { r: 0.93, g: 0.90, b: 0.87 };
     let soldier = opts.role == Role::RussianSoldier;
@@ -510,18 +522,18 @@ pub fn build_figure(opts: &FigureOpts, p: &Pose) -> Soup {
     let red_cloth = Rgb { r: 0.68, g: 0.12, b: 0.12 };
     let blue_iff = Rgb { r: 0.16, g: 0.56, b: 0.96 };
 
-    let body = Frame::root().child([0.0, p.hip_y, 0.0], p.body_x, 0.0, p.body_z);
-    let hips = body.child([0.0, 0.0, 0.0], 0.0, p.hip_yaw, 0.0);
+    let [hips,hem,spine,chest,neck,head,_,_,_,_,_,_,ua_l,la_l,hand_l,ua_r,la_r,hand_r,pack]=*joints;
 
     // Pelvis & belted winter waist.
     add_lathe(&mut s, hips, &[(0.12, -0.09), (0.16 * k, -0.02), (0.155 * k, 0.07), (0.135 * k, 0.10)], 1.0, 0.70, 8, pants);
     add_box(&mut s, hips, [0.0, 0.09, 0.0], [0.31 * k, 0.04, 0.22], trim_dark);
 
+    end(&s,0);
     // Winter coat skirt flaring over upper thighs.
-    add_lathe(&mut s, hips, &[(0.24 * k, -0.24), (0.21 * k, -0.06), (0.175 * k, 0.08)], 1.0, 0.72, 8, coat.mix(trim_dark, 0.08));
+    add_lathe(&mut s, hem, &[(0.24 * k, -0.24), (0.21 * k, -0.06), (0.175 * k, 0.08)], 1.0, 0.72, 8, coat.mix(trim_dark, 0.08));
 
     // Spine & Chest (padded parka silhouette).
-    let spine = hips.child([0.0, 0.09, 0.0], p.sp_x, p.sp_y, 0.0);
+    end(&s,1);
     let torso_rings: [(f32, f32); 5] = if opts.coat_upgrade || soldier {
         [(0.155 * k, 0.0), (0.175 * k, 0.12), (0.205 * k, 0.28), (0.19 * k, 0.40), (0.09, 0.46)]
     } else {
@@ -529,7 +541,7 @@ pub fn build_figure(opts: &FigureOpts, p: &Pose) -> Soup {
     };
     add_lathe(&mut s, spine, &torso_rings, 1.0, 0.68, 8, coat);
 
-    let chest = spine.child([0.0, 0.36, 0.0], p.ch_x, p.ch_y, 0.0);
+    end(&s,2);
     add_box(&mut s, chest, [0.0, 0.03, 0.0], [0.40 * k, 0.11, 0.22], coat);
 
     if soldier {
@@ -539,9 +551,11 @@ pub fn build_figure(opts: &FigureOpts, p: &Pose) -> Soup {
         for px in [-0.10, 0.0, 0.10] {
             add_box(&mut s, chest, [px, -0.16, 0.13], [0.075, 0.11, 0.04], pouch);
         }
+        end(&s,3);
         // Pack + radio antenna on back.
-        add_box(&mut s, chest, [0.0, -0.11, -0.16], [0.25, 0.26, 0.10], vest);
-        add_box(&mut s, chest, [-0.11, 0.14, -0.15], [0.014, 0.34, 0.014], trim_dark);
+        add_box(&mut s, pack, [0.0, -0.11, -0.16], [0.25, 0.26, 0.10], vest);
+        add_box(&mut s, pack, [-0.11, 0.14, -0.15], [0.014, 0.34, 0.014], trim_dark);
+        end(&s,18);
     } else {
         // Warm scarf or fur collar.
         let collar = if opts.coat_upgrade { fur } else { red_cloth };
@@ -553,9 +567,9 @@ pub fn build_figure(opts: &FigureOpts, p: &Pose) -> Soup {
     }
 
     // Neck & 白面人 egg-head.
-    let neck = chest.child([0.0, 0.09, 0.0], p.hd_x*0.36, p.hd_y*0.36, 0.0);
+    end(&s,3);
     add_lathe(&mut s, neck, &[(0.048, 0.0), (0.042, 0.10)], 1.0, 1.0, 8, skin);
-    let head = neck.child([0.0, 0.09, 0.0], p.hd_x*0.64, p.hd_y*0.64, 0.0);
+    end(&s,4);
     add_lathe(
         &mut s,
         head,
@@ -588,41 +602,37 @@ pub fn build_figure(opts: &FigureOpts, p: &Pose) -> Soup {
         add_box(&mut s, head, [-0.108, 0.11, 0.0], [0.045, 0.14, 0.08], hat);
     }
 
-    // Include boot corners in the final floor contact at atlas bake time.
-    let mut sole_y = f32::INFINITY;
-    // Legs (left +X, right -X).
-    for (side, th, th_z, sh, ft) in [
-        (1.0, p.th_l, p.th_lz, p.sh_l, p.ft_l),
-        (-1.0, p.th_r, p.th_rz, p.sh_r, p.ft_r),
-    ] {
-        let hip_j = hips.child([side * 0.105 * k, 0.0, 0.0], th, 0.0, th_z);
+    end(&s,5);
+    for i in [6usize,9] {
+        let (hip_j,knee_j,foot_j)=(joints[i],joints[i+1],joints[i+2]);
         add_lathe(&mut s, hip_j, &[(0.068 * k, -THIGH_LEN), (0.085 * k, -0.02)], 1.0, 1.0, 8, pants);
-        if opts.role == Role::Militia && side < 0.0 {
+        if opts.role == Role::Militia && i==9 {
             add_lathe(&mut s, hip_j, &[(0.072 * k, -THIGH_LEN + 0.06), (0.075 * k, -THIGH_LEN + 0.14)], 1.0, 1.0, 8, blue_iff);
         }
-        let knee_j = hip_j.child([0.0, -THIGH_LEN, 0.0], sh, 0.0, 0.0);
+        end(&s,i as u16);
         add_lathe(&mut s, knee_j, &[(0.056 * k, -SHIN_LEN), (0.066 * k, 0.0)], 1.0, 1.0, 8, pants);
-        let foot_j = knee_j.child([0.0, -SHIN_LEN, 0.0], ft, 0.0, 0.0);
-        let first = s.pos.len();
+        end(&s,(i+1) as u16);
         add_box(&mut s, foot_j, [0.0, -0.035, 0.04], [0.115, 0.08, 0.23], boot);
-        for point in &s.pos[first..] {
-            sole_y = sole_y.min(point[1]);
-        }
+        end(&s,(i+2) as u16);
     }
 
     // Arms (left +X, right -X).
     let arm_col = coat.mix(trim_dark, 0.06);
-    let [(ua_l, la_l, hand_l), (ua_r, la_r, hand_r)] = arms(chest, p, k, opts.item);
     add_lathe(&mut s, ua_l, &[(0.050 * k, -0.27), (0.062 * k, 0.0)], 1.0, 1.0, 8, arm_col);
     if opts.role == Role::Militia {
         // Tactical blue IFF armband on left upper arm.
         add_lathe(&mut s, ua_l, &[(0.064 * k, -0.17), (0.066 * k, -0.09)], 1.0, 1.0, 8, blue_iff);
     }
+    end(&s,12);
     add_lathe(&mut s, la_l, &[(0.044 * k, -0.24), (0.050 * k, 0.0)], 1.0, 1.0, 8, arm_col);
+    end(&s,13);
     add_box(&mut s, hand_l, [0.0, 0.0, 0.0], [0.065, 0.075, 0.085], if opts.coat_upgrade || soldier { trim_dark } else { skin });
+    end(&s,14);
 
     add_lathe(&mut s, ua_r, &[(0.050 * k, -0.27), (0.062 * k, 0.0)], 1.0, 1.0, 8, arm_col);
+    end(&s,15);
     add_lathe(&mut s, la_r, &[(0.044 * k, -0.24), (0.050 * k, 0.0)], 1.0, 1.0, 8, arm_col);
+    end(&s,16);
     let hand_col = if opts.coat_upgrade || soldier { trim_dark } else { skin };
     add_box(&mut s, hand_r, [0.0, 0.0, 0.0], [0.065, 0.075, 0.085], hand_col);
 
@@ -646,11 +656,7 @@ pub fn build_figure(opts: &FigureOpts, p: &Pose) -> Soup {
             add_box(&mut s, hand_r, [0.02, 0.18, 0.0], [0.012, 0.18, 0.012], trim_dark);
         }
     }
-    if p.grounded {
-        for vertex in &mut s.pos {
-            vertex[1] -= sole_y;
-        }
-    }
+    end(&s,17);
     s
 }
 

@@ -1,0 +1,205 @@
+//! One immutable mesh per outfit. Only the joint transforms change per frame.
+//! Street crowds still batch identical frames and don't spawn extra entities.
+use super::{
+    actor_mesh,
+    driver::{Driver, Input},
+    motion::Actor,
+    PlayState,
+};
+use bevy::{
+    camera::visibility::DynamicSkinnedMeshBounds,
+    mesh::{
+        skinning::{SkinnedMesh, SkinnedMeshInverseBindposes},
+        VertexAttributeValues,
+    },
+    prelude::*,
+};
+use sim::{
+    figure::{rig, FigureOpts, HeldItem, Role},
+    look::Rgb,
+};
+
+#[derive(Component, Default)]
+pub(crate) struct Live {
+    slot: Option<usize>,
+    driver: Driver,
+}
+impl Live {
+    pub fn mate(slot: usize) -> Self {
+        Self {
+            slot: Some(slot),
+            ..default()
+        }
+    }
+}
+
+#[derive(Resource)]
+pub(super) struct Skins([(FigureOpts, Handle<Mesh>); 8]);
+
+fn outfit(v: usize) -> FigureOpts {
+    FigureOpts {
+        role: Role::Civilian,
+        coat: Rgb {
+            r: 0.08,
+            g: 0.09,
+            b: 0.11,
+        },
+        pants: Rgb {
+            r: 0.12,
+            g: 0.14,
+            b: 0.18,
+        },
+        item: [
+            HeldItem::None,
+            HeldItem::Rifle,
+            HeldItem::Radio,
+            HeldItem::Molotov,
+        ][v / 2],
+        coat_upgrade: v & 1 != 0,
+        ..default()
+    }
+}
+
+fn skin(opts: &FigureOpts) -> Mesh {
+    let (soup, ids) = rig::bind(opts);
+    let count = ids.len();
+    actor_mesh(soup)
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_JOINT_INDEX,
+            VertexAttributeValues::Uint16x4(ids.into_iter().map(|i| [i, 0, 0, 0]).collect()),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_JOINT_WEIGHT,
+            vec![[1.0, 0.0, 0.0, 0.0]; count],
+        )
+        .with_generated_skinned_mesh_bounds()
+        .expect("joint index and weight for each vertex")
+}
+
+pub(super) fn setup(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut inverse: ResMut<Assets<SkinnedMeshInverseBindposes>>,
+    mut actors: Query<(Entity, &mut Mesh3d), With<Live>>,
+) {
+    let poses = inverse.add(vec![Mat4::IDENTITY; rig::BONES]);
+    let skins = Skins(std::array::from_fn(|v| {
+        let opts = outfit(v);
+        (opts, meshes.add(skin(&opts)))
+    }));
+    for (entity, mut mesh) in &mut actors {
+        let joints: Vec<_> = (0..rig::BONES)
+            .map(|_| commands.spawn(Transform::IDENTITY).id())
+            .collect();
+        mesh.0 = skins.0[0].1.clone();
+        commands.entity(entity).add_children(&joints).insert((
+            SkinnedMesh {
+                joints,
+                inverse_bindposes: poses.clone(),
+            },
+            DynamicSkinnedMeshBounds,
+        ));
+    }
+    commands.insert_resource(skins);
+}
+
+pub(super) fn apply(
+    play: Res<PlayState>,
+    skins: Res<Skins>,
+    mut actors: Query<(&mut Live, &SkinnedMesh, &mut Mesh3d, &Visibility)>,
+    mut transforms: Query<&mut Transform>,
+    mut audio: ResMut<crate::audio::AudioQueue>,
+) {
+    let sim = &play.sim;
+    for (mut view, rig, mut mesh, vis) in &mut actors {
+        let input = if let Some(slot) = view.slot {
+            if *vis == Visibility::Hidden {
+                view.driver = Driver::default();
+                continue;
+            }
+            let Some(m) = sim
+                .mates
+                .iter()
+                .filter(|m| m.present && !m.seat.dead)
+                .nth(slot)
+            else {
+                continue;
+            };
+            let s = &m.seat;
+            Input {
+                id: m.id,
+                at: s.at,
+                facing: s.facing,
+                floor: s.floor,
+                time: sim.sim_time,
+                actor: Actor {
+                    state: s.anim,
+                    speed: s.speed,
+                    phase: s.phase,
+                    low: s.in_cover,
+                    vault: s.vault_t,
+                },
+                body: &s.body,
+                inv: &s.inv,
+                search: s.search_hold,
+                cooldown: s.shoot_cd,
+            }
+        } else {
+            Input {
+                id: 0,
+                at: sim.player_at,
+                facing: sim.player_facing,
+                floor: sim.player_floor,
+                time: sim.sim_time,
+                actor: Actor {
+                    state: sim.player_anim,
+                    speed: sim.player_speed,
+                    phase: sim.player_phase,
+                    low: sim.player_in_cover,
+                    vault: sim.player_vault_t,
+                },
+                body: &sim.body,
+                inv: &sim.inv,
+                search: sim.search_hold,
+                cooldown: sim.player_shoot_cd,
+            }
+        };
+        let (variant, pose) = view.driver.sample(input);
+        if view.slot.is_none() && play.started && view.driver.landed {
+            audio.footstep = Some(sim.player_speed > 4.2);
+        }
+        let (opts, handle) = &skins.0[variant as usize];
+        if mesh.0 != *handle {
+            mesh.0 = handle.clone();
+        }
+        for (&joint, frame) in rig.joints.iter().zip(rig::joints(opts, &pose)) {
+            let mut t = transforms
+                .get_mut(joint)
+                .expect("joint lives with its actor");
+            let basis = Mat3::from_cols_array_2d(&frame.rot).transpose();
+            t.set_if_neq(
+                Transform::from_translation(Vec3::from_array(frame.pos))
+                    .with_rotation(Quat::from_mat3(&basis).normalize()),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_outfit_has_valid_joint_weights_and_bounds() {
+        for v in 0..8 {
+            let mut mesh = skin(&outfit(v));
+            let gpu = mesh.take_gpu_data().unwrap();
+            let Some(VertexAttributeValues::Uint16x4(j)) =
+                gpu.attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
+            else {
+                panic!("missing joints")
+            };
+            assert!(j.iter().all(|i| (i[0] as usize) < rig::BONES));
+            assert_eq!(j.len(), gpu.count_vertices());
+        }
+    }
+}
