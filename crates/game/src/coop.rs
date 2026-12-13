@@ -11,15 +11,13 @@
 //!   line at the top says who is in the room.
 
 use crate::menu_ui::{MenuAction, MenuScreen};
-use crate::play::{AtlasKey, FigureAtlas, PlayState};
+use crate::play::{skin::Live, PlayState};
 use crate::{Clock, Eye, Heihe, Player};
 use bevy::picking::prelude::Pickable;
 use bevy::prelude::*;
 use net::find::{Finder, Found};
 use net::guest::Guest;
 use net::host::{Host, HostEvent};
-use sim::figure::Role;
-use crate::play::motion;
 use sim::geom::P2;
 use sim::survival::{SimInput, TickOutput, WorldSim};
 use std::net::SocketAddr;
@@ -846,7 +844,7 @@ fn setup_mates(
     let (Ok(mat), Ok(mesh)) = (player_mat.single(), player_mesh.single()) else { return };
     let ring = meshes.add(Annulus::new(0.48, 0.66));
     for i in 0..SHOWN {
-        commands.spawn((Mesh3d(mesh.0.clone()), MeshMaterial3d(mat.0.clone()), Transform::default(), Visibility::Hidden, MateFigure(i)));
+        commands.spawn((Mesh3d(mesh.0.clone()), MeshMaterial3d(mat.0.clone()), Transform::default(), Visibility::Hidden, MateFigure(i), Live::mate(i)));
         let m = materials.add(StandardMaterial { base_color: Color::WHITE, unlit: true, alpha_mode: AlphaMode::Blend, ..default() });
         commands.spawn((
             Mesh3d(ring.clone()),
@@ -872,13 +870,11 @@ fn setup_mates(
 
 #[allow(clippy::type_complexity)]
 fn draw_mates(
-    mut props: Local<[motion::Props; SHOWN]>,
     play: Res<PlayState>,
     coop: Res<Coop>,
-    atlas: Option<Res<FigureAtlas>>,
     ui_scale: Res<UiScale>,
     eye: Query<(&Camera, &GlobalTransform), With<Eye>>,
-    mut figs: Query<(&MateFigure, &mut Transform, &mut Mesh3d, &mut Visibility), (Without<MateRing>, Without<MateTag>)>,
+    mut figs: Query<(&MateFigure, &mut Transform, &mut Visibility), (Without<MateRing>, Without<MateTag>)>,
     mut rings: Query<(&MateRing, &mut Transform, &MeshMaterial3d<StandardMaterial>, &mut Visibility), (Without<MateFigure>, Without<MateTag>)>,
     mut tags: Query<(&MateTag, &mut Text, &mut TextColor, &mut Node, &mut Visibility), (Without<MateFigure>, Without<MateRing>)>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -889,23 +885,14 @@ fn draw_mates(
         let floor = if s.active_interior.is_some() { s.floor as f32 * sim::interior::FLOOR_H + 0.07 } else { 0.0 };
         floor + crate::play::vault_hop_y(s.vault_t)
     };
-    for (f, mut tf, mut mesh, mut vis) in &mut figs {
+    for (f, mut tf, mut vis) in &mut figs {
         let Some(s) = shown.get(f.0) else {
-            props[f.0] = motion::Props::default();
             *vis = Visibility::Hidden;
             continue;
         };
         *vis = Visibility::Inherited;
         tf.translation = Vec3::new(s.at.x, lift(s), -s.at.y);
         tf.rotation = Quat::from_rotation_y(s.facing + std::f32::consts::FRAC_PI_2);
-        let actor = motion::Actor { state: s.anim, speed: s.speed, phase: s.phase, low: s.in_cover, vault: s.vault_t };
-        let clip = actor.frame(play.sim.sim_time, s.search_hold, motion::impact_age(s.shoot_cd, &s.inv));
-        let (variant, anim, frame) = props[f.0].select(&actor, &s.inv, u8::from(s.body.coat_bonus > 0.0), play.sim.sim_time, clip);
-        if let Some(h) = atlas.as_ref().and_then(|a| a.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim, frame })) {
-            if mesh.0 != *h {
-                mesh.0 = h.clone();
-            }
-        }
     }
     for (r, mut tf, mat, mut vis) in &mut rings {
         let Some(s) = shown.get(r.0) else {

@@ -27,6 +27,8 @@ use sim::{
 use std::collections::{HashMap, HashSet};
 
 pub(crate) mod motion;
+mod driver;
+pub(crate) mod skin;
 
 const SPEED_LEVELS: [f32; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
 /// Game hours a real second while days pass at a glance: a day every two seconds.
@@ -262,7 +264,9 @@ pub fn install(app: &mut App, interactive: bool, combat_shots: bool) {
         .insert_resource(PlayStateSeed(forces))
         .init_resource::<ActorPools>()
         .init_resource::<SpeedActionQueue>()
-        .add_systems(Startup, setup_play.after(crate::setup));
+        .add_systems(Startup, setup_play.after(crate::setup))
+        .add_systems(PostStartup, skin::setup)
+        .add_systems(PostUpdate, skin::apply.before(TransformSystems::Propagate));
 
     if interactive {
         app.add_systems(Update, step_play.after(crate::tick).before(crate::follow))
@@ -601,13 +605,11 @@ fn cache_poses(
     cycles: &[(AnimState, f32)],
 ) {
     for &(anim, speed) in cycles {
-        for f in 0..motion::frames(anim) {
-            let mut p = motion::sample(anim, speed, f);
-            if matches!(opts.item, HeldItem::Radio | HeldItem::Molotov) {
-                p.raise = if anim == AnimState::Idle { [0.25, 1.0, 0.86, 0.23][f as usize] } else { 0.85 };
-                p.ch_y -= 0.24 * p.raise;
-                p.hd_y += 0.12 * p.raise;
-            }
+        // The menu and scripted shots request frame zero. During play the
+        // local and remote seats use live joints and share eight outfits.
+        let count = if role == Role::Civilian && variant < 8 { 1 } else { motion::frames(anim) };
+        for f in 0..count {
+            let p = motion::sample(anim, speed, f);
             let soup = build_figure(&opts, &p);
             out.insert(AtlasKey { role, variant, anim, frame: f }, meshes.add(actor_mesh(soup)));
         }
@@ -653,20 +655,6 @@ pub fn setup_play(
             optics: false,
         };
         cache_poses(&mut meshes, &mut map, Role::Civilian, v, opts, &player_cycles);
-    }
-
-    // Variants 4..7 cover the two one-handed actions in either coat.
-    for (variant, item) in [(4, HeldItem::Radio), (6, HeldItem::Molotov)] {
-        for coat in 0..=1 {
-            let opts = FigureOpts {
-                coat: Rgb { r: 0.08, g: 0.09, b: 0.11 },
-                pants: Rgb { r: 0.12, g: 0.14, b: 0.18 },
-                item,
-                coat_upgrade: coat != 0,
-                ..Default::default()
-            };
-            cache_poses(&mut meshes, &mut map, Role::Civilian, variant + coat, opts, &[(AnimState::Idle, 0.0), (AnimState::Walk, 2.8)]);
-        }
     }
 
     let ped_coats = [
@@ -730,7 +718,8 @@ pub fn setup_play(
     }
 
     // Replace default static player mesh with articulated figure mesh!
-    let (_pe, mut pmesh) = player_q.into_inner();
+    let (player, mut pmesh) = player_q.into_inner();
+    commands.entity(player).insert(skin::Live::default());
     if let Some(h) = map.get(&AtlasKey { role: Role::Civilian, variant: 0, anim: AnimState::Idle, frame: 0 }) {
         pmesh.0 = h.clone();
     }
@@ -1361,7 +1350,6 @@ pub fn step_play(
     mut clock: ResMut<Clock>,
     mut player: Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
     soot_q: Query<Entity, With<SootMark>>,
-    mut props: Local<motion::Props>,
     (menu, mut audio_q, mut audio_state, mut speed_q, mut map, scenario, mut touch, mut coop, mut breaks): (
         Res<MenuScreen>,
         ResMut<AudioQueue>,
@@ -1809,9 +1797,6 @@ pub fn step_play(
     clock.overcast = overcast(play.sim.weather);
     clock.flashlight_on = play.sim.flashlight_on;
 
-    if fx.footstep {
-        audio_q.footstep = Some(input.sprinting);
-    }
     if fx.mortar_whistle {
         audio_q.whistle = true;
     }
@@ -1863,7 +1848,7 @@ pub fn step_play(
     };
 
     // Update player transform & articulated mesh pose (including floor elevation).
-    let (who, tf, pmesh) = &mut *player;
+    let (who, tf, _) = &mut *player;
     who.at = play.sim.player_at;
     let floor_y = if play.sim.active_interior.is_some() {
         play.sim.player_floor as f32 * FLOOR_H + 0.07
@@ -1874,15 +1859,6 @@ pub fn step_play(
     tf.translation = Vec3::new(who.at.x, floor_y + vault_y, -who.at.y);
     tf.rotation = Quat::from_rotation_y(play.sim.player_facing + std::f32::consts::FRAC_PI_2);
 
-    let sim = &play.sim;
-    let actor = motion::Actor { state: sim.player_anim, speed: sim.player_speed, phase: sim.player_phase, low: sim.player_in_cover, vault: sim.player_vault_t };
-    let clip = actor.frame(sim.sim_time, sim.search_hold, motion::impact_age(sim.player_shoot_cd, &sim.inv));
-    let (variant, anim, frame) = props.select(&actor, &sim.inv, u8::from(sim.body.coat_bonus > 0.0), sim.sim_time, clip);
-    if let Some(h) = atlas.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim, frame }) {
-        if pmesh.0 != *h {
-            pmesh.0 = h.clone();
-        }
-    }
 
     spawn_fx(&mut commands, &atlas, &fx.tracers, &fx.explosions);
     if let Some(b) = breaks.as_deref_mut() {
@@ -2051,7 +2027,9 @@ pub fn sync_actors(
                 AnimState::Idle
             };
             let actor = motion::Actor { state, speed: s.speed, phase: s.phase, low: s.in_cover, vault: s.vault_t };
-            let (anim, frame) = pools.soldier_reactions.entry(s.id).or_default().frame(actor, play.sim.sim_time, s.shot_cd);
+            let reaction = pools.soldier_reactions.entry(s.id).or_default();
+            let stagger = reaction.stagger(s.hp, play.sim.sim_time);
+            let (anim, frame) = reaction.frame(actor, play.sim.sim_time, s.shot_cd);
             if let Some(h) = atlas.meshes.get(&AtlasKey { role: Role::RussianSoldier, variant: u8::from(s.optics), anim, frame }) {
                 let sy = if s.floor > 0
                     || play.sim.interiors.iter().any(|it| {
@@ -2063,7 +2041,7 @@ pub fn sync_actors(
                     0.0
                 };
                 let tf = Transform::from_xyz(s.at.x, sy + vault_hop_y(s.vault_t), -s.at.y)
-                    .with_rotation(Quat::from_rotation_y(s.facing + std::f32::consts::FRAC_PI_2));
+                    .with_rotation(Quat::from_rotation_y(s.facing + std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(-0.13 * stagger));
                 upsert_pooled(&mut commands, &mut pools.soldiers, &mut pool_q, s.id, h.clone(), &mats.matte, tf, &mut seen);
             }
         }
@@ -2089,7 +2067,9 @@ pub fn sync_actors(
             AnimState::Idle
         };
         let actor = motion::Actor { state, speed: m.speed, phase: m.phase, low: m.in_cover, vault: m.vault_t };
-        let (anim, frame) = pools.militia_reactions.entry(m.id).or_default().frame(actor, play.sim.sim_time, m.fire_cd);
+        let reaction = pools.militia_reactions.entry(m.id).or_default();
+        let stagger = reaction.stagger(m.hp, play.sim.sim_time);
+        let (anim, frame) = reaction.frame(actor, play.sim.sim_time, m.fire_cd);
         if let Some(h) = atlas.meshes.get(&AtlasKey { role: Role::Militia, variant: (mi % 4) as u8, anim, frame }) {
             let my = if m.floor > 0
                 || play.sim.interiors.iter().any(|it| {
@@ -2101,7 +2081,7 @@ pub fn sync_actors(
                 0.0
             };
             let tf = Transform::from_xyz(m.at.x, my + vault_hop_y(m.vault_t), -m.at.y)
-                .with_rotation(Quat::from_rotation_y(m.facing + std::f32::consts::FRAC_PI_2));
+                .with_rotation(Quat::from_rotation_y(m.facing + std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(-0.13 * stagger));
             upsert_pooled(&mut commands, &mut pools.militia, &mut pool_q, m.id, h.clone(), &mats.matte, tf, &mut seen);
         }
     }
