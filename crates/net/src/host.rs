@@ -373,6 +373,7 @@ impl Host {
         self.fx.tracers.extend(fx.tracers.iter().cloned());
         self.fx.explosions.extend(fx.explosions.iter().cloned());
         self.fx.breaks.extend(fx.breaks.iter().cloned());
+        self.fx.impacts.extend(fx.impacts.iter().cloned());
         self.fx.mortar_whistle |= fx.mortar_whistle;
         self.fx.shout_stoy |= fx.shout_stoy;
         self.fx.door_breach_thud |= fx.door_breach_thud;

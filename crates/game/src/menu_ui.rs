@@ -771,14 +771,14 @@ fn setup_menus(
                             &[
                                 ("H", "警报后集结本地市民组成民兵"),
                                 if touch {
-                                    ("点地面 + 开火", "点一下地面定下目标（点在俄军身上就跟着他），按住开火射击；没定目标时朝面向开火")
+                                    ("点地面 + 开火", "点一下地面定下目标（点在俄军或坦克上就跟着它），按住开火；没定目标时朝面向开火。站定、靠窗口打得准；在屋里只能从门、窗、墙洞打出去")
                                 } else {
-                                    ("鼠标左键", "用当前主武器向窗外/街面开火射击")
+                                    ("鼠标左键", "朝鼠标指的地方开火，圈越小越准：站定、靠窗口就会收小；在屋里只能从门、窗、墙洞打出去")
                                 },
                                 ("N", "切换主武器（QBZ-191/QBU-191/PKM/Saiga-12/干扰枪）"),
-                                ("U  /  F", "切换重武器 / 发射 HJ-12·PF-98·RPG-7·温压筒"),
+                                ("U  /  F", "切换重武器 / 发射 HJ-12·PF-98·RPG-7·温压筒。坦克正面难打穿：打侧面、履带、车尾，或从楼上打顶部"),
                                 ("Y  /  O  /  I", "投掷定时手雷 / 释放战术烟雾弹 / 放飞FPV"),
-                                ("V", "投掷燃烧瓶（高楼俯掷坦克 2× 伤）"),
+                                ("V", "投掷燃烧瓶（从窗口扔到坦克车尾的动力舱上最容易着火）"),
                                 ("R", "呼叫 PLA 155mm 榴弹炮急射 + 装甲增援"),
                             ],
                         );
@@ -1023,6 +1023,8 @@ fn load_world_and_player(
     play.paused = false;
     play.preview_barricade = false;
     play.cursor_world = None;
+    play.aim_h = None;
+    play.aim_vehicle = None;
     for e in soot_q {
         commands.entity(e).despawn();
     }
@@ -1055,6 +1057,8 @@ fn reset_world_and_player(
     play.paused = false;
     play.preview_barricade = false;
     play.cursor_world = None;
+    play.aim_h = None;
+    play.aim_vehicle = None;
     for e in soot_q {
         commands.entity(e).despawn();
     }
