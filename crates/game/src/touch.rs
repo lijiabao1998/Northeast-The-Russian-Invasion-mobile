@@ -545,7 +545,7 @@ fn spawn_pad(mut commands: Commands, assets: Res<AssetServer>) {
     // The drawer: the keys used now and then, left of the grid. A tap on one of
     // them closes it again (工事种类 excepted: it is tapped until the right kind
     // shows). The names are the HUD's own.
-    let drawer_keys: [(&str, PadButton); 15] = [
+    let drawer_keys: [(&str, PadButton); 16] = [
         ("N 换枪", PadButton::Key(KeyCode::KeyN)),
         ("U 换炮", PadButton::Key(KeyCode::KeyU)),
         ("F 发射", PadButton::Key(KeyCode::KeyF)),
@@ -561,6 +561,7 @@ fn spawn_pad(mut commands: Commands, assets: Res<AssetServer>) {
         ("H 召集", PadButton::Key(KeyCode::KeyH)),
         ("删手机", PadButton::Key(KeyCode::Backspace)),
         ("0 手机", PadButton::Key(KeyCode::Digit0)),
+        ("回看", PadButton::Key(KeyCode::F9)),
     ];
     let drawer = commands
         .spawn((
