@@ -2,9 +2,9 @@
 //! All matrices are in figure space. The GPU adds the actor root exactly once.
 use super::*;
 
-pub const BONES: usize = 19;
+pub const BONES: usize = 20;
 
-fn leg_frames(origin: [f32; 3], target: [f32; 3], twist: f32) -> [Frame; 3] {
+fn leg_frames(origin: [f32; 3], target: [f32; 3], twist: f32, pitch_toe: f32) -> [Frame; 3] {
     let [x, y, z] = std::array::from_fn(|i| target[i] - origin[i]);
     let d = (x * x + y * y + z * z)
         .sqrt()
@@ -23,7 +23,7 @@ fn leg_frames(origin: [f32; 3], target: [f32; 3], twist: f32) -> [Frame; 3] {
     let calf = thigh.child([0.0, -THIGH_LEN, 0.0], knee, 0.0, 0.0);
     let foot = Frame {
         pos: calf.point([0.0, -SHIN_LEN, 0.0]),
-        rot: mat_y(twist),
+        rot: mul_m(mat_y(twist), mat_x(pitch_toe)),
     };
     [thigh, calf, foot]
 }
@@ -63,6 +63,7 @@ pub fn joints(opts: &FigureOpts, p: &Pose) -> [Frame; BONES] {
                 hips.point(offsets[i]),
                 goals[i],
                 if i == 0 { 0.052 } else { -0.052 },
+                p.toe_pitch[i],
             );
         }
         let thigh = hips.child(offsets[i], th, 0.0, roll);
@@ -73,8 +74,10 @@ pub fn joints(opts: &FigureOpts, p: &Pose) -> [Frame; BONES] {
     let [tl, sl, fl] = leg(0, p.th_l, p.th_lz, p.sh_l, p.ft_l);
     let [tr, sr, fr] = leg(1, p.th_r, p.th_rz, p.sh_r, p.ft_r);
     let [(ul, ll, hl), (ur, lr, hr)] = arms(chest, p, k, opts.item);
+    let scarf = chest.child([-0.09, 0.084, -0.128], 0.29 + p.scarf[0], 0., p.scarf[1]);
     let mut frames = [
         hips, hem, spine, chest, neck, head, tl, sl, fl, tr, sr, fr, ul, ll, hl, ur, lr, hr, pack,
+        scarf,
     ];
     if p.grounded && p.contacts.is_none() {
         // Support function of the actual boot box. No vertex traversal.

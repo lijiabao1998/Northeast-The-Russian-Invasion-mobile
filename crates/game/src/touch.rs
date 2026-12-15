@@ -100,7 +100,7 @@ const OFF_SCREEN: Vec2 = Vec2::new(-100.0, -100.0);
 const TAP_SLOP: f32 = 14.0;
 
 /// The street view's zoom, as the mouse wheel has it.
-const EYE_ZOOM: (f32, f32) = (0.12, 3.0);
+const EYE_ZOOM: (f32, f32) = (0.12, 6.5);
 
 /// A tap this near a soldier (metres on the ground) aims at him, and keeps aiming
 /// at him as he moves.

@@ -423,7 +423,22 @@ struct LobbyRoot;
 #[derive(Component)]
 struct LobbyStatus;
 #[derive(Component)]
-struct RoomSlot(usize);
+enum RoomSlot {
+    Panel,
+    Empty,
+    Room(usize),
+}
+
+impl RoomSlot {
+    fn display(&self, found: usize, keypad: bool) -> Display {
+        let shown = match *self {
+            Self::Panel => true,
+            Self::Empty => found == 0,
+            Self::Room(index) => index < found,
+        };
+        if shown && !keypad { Display::Flex } else { Display::None }
+    }
+}
 #[derive(Component)]
 struct RoomLabel(usize);
 #[derive(Component)]
@@ -434,10 +449,27 @@ struct TypedLabel;
 struct HostSaveSlot;
 
 const ROOM_SLOTS: usize = 4;
+const ROOM_GAP: f32 = 8.0;
+
+fn room_buttons(list: &mut ChildSpawnerCommands, font: &Handle<Font>) {
+    for i in 0..ROOM_SLOTS {
+        list.spawn((
+            Node { width: Val::Percent(100.0), flex_shrink: 0.0, display: Display::None, ..default() },
+            RoomSlot::Room(i),
+            Pickable::IGNORE,
+        ))
+        .with_children(|w| {
+            crate::menu_ui::spawn_menu_btn(w, font, "", crate::menu_ui::BTN_PRIMARY, MenuAction::Coop(CoopAction::Join(i as u8)), false, Some(RoomLabel(i)));
+        });
+    }
+}
 
 fn setup_lobby(mut commands: Commands, assets: Res<AssetServer>) {
     let font: Handle<Font> = assets.load("fonts/NotoSansSC-VF.ttf");
-    let touch = crate::touch_wanted();
+    spawn_lobby(&mut commands, font, crate::touch_wanted());
+}
+
+fn spawn_lobby(commands: &mut Commands, font: Handle<Font>, touch: bool) {
     let text = |s: &str, px: f32, c: Color| {
         (
             Text::new(s),
@@ -468,7 +500,7 @@ fn setup_lobby(mut commands: Commands, assets: Res<AssetServer>) {
                 Node {
                     width: Val::Px(if touch { 820.0 } else { 560.0 }),
                     flex_direction: if touch { FlexDirection::Row } else { FlexDirection::Column },
-                    padding: UiRect::all(Val::Px(24.0)),
+                    padding: UiRect::axes(Val::Px(24.0), Val::Px(if touch { 20.0 } else { 24.0 })),
                     row_gap: Val::Px(10.0),
                     column_gap: Val::Px(24.0),
                     border: UiRect::all(Val::Px(1.5)),
@@ -509,7 +541,7 @@ fn setup_lobby(mut commands: Commands, assets: Res<AssetServer>) {
                         flex_grow: 1.0,
                         min_height: Val::Px(0.0),
                         flex_direction: FlexDirection::Column,
-                        row_gap: Val::Px(10.0),
+                        row_gap: Val::Px(if touch { ROOM_GAP } else { 10.0 }),
                         overflow: Overflow::scroll_y(),
                         ..default()
                     },
@@ -536,10 +568,41 @@ fn setup_lobby(mut commands: Commands, assets: Res<AssetServer>) {
                             None,
                         );
                     });
-                    for i in 0..ROOM_SLOTS {
-                        list.spawn((Node { width: Val::Percent(100.0), display: Display::None, ..default() }, RoomSlot(i), Pickable::IGNORE)).with_children(|w| {
-                            crate::menu_ui::spawn_menu_btn(w, &font, "", crate::menu_ui::BTN_PRIMARY, MenuAction::Coop(CoopAction::Join(i as u8)), false, Some(RoomLabel(i)));
+                    if touch {
+                        // Discovery can finish between finger-down and finger-up.
+                        // Give it its own space so it cannot move the controls on
+                        // either side, even when the centred card has no rooms.
+                        let rows = ROOM_SLOTS as f32;
+                        list.spawn((
+                            Node {
+                                width: Val::Percent(100.0),
+                                height: Val::Px(rows * crate::menu_ui::BUTTON_HEIGHT + (rows - 1.0) * ROOM_GAP),
+                                flex_shrink: 0.0,
+                                flex_direction: FlexDirection::Column,
+                                row_gap: Val::Px(ROOM_GAP),
+                                ..default()
+                            },
+                            RoomSlot::Panel,
+                            BackgroundColor(Color::srgba(0.02, 0.03, 0.05, 0.6)),
+                            Pickable::IGNORE,
+                        )).with_children(|panel| {
+                            panel.spawn((
+                                Node {
+                                    width: Val::Percent(100.0),
+                                    height: Val::Percent(100.0),
+                                    align_items: AlignItems::Center,
+                                    justify_content: JustifyContent::Center,
+                                    ..default()
+                                },
+                                RoomSlot::Empty,
+                                Pickable::IGNORE,
+                            )).with_children(|empty| {
+                                empty.spawn(text("同一网络的房间会显示在这里", 16.0, Color::srgb(0.67, 0.76, 0.84)));
+                            });
+                            room_buttons(panel, &font);
                         });
+                    } else {
+                        room_buttons(list, &font);
                     }
                     crate::menu_ui::spawn_menu_btn::<crate::menu_ui::NoMarker>(
                         list,
@@ -743,7 +806,7 @@ fn lobby(
     // While the keypad is open the rooms found are put away, so a room turning
     // up does not move the keys under a finger.
     for (slot, mut node) in &mut slots {
-        let want = if slot.0 < found && !coop.keypad { Display::Flex } else { Display::None };
+        let want = slot.display(found, coop.keypad);
         if node.display != want {
             node.display = want;
         }
@@ -993,6 +1056,77 @@ pub fn install(app: &mut App) {
         .add_systems(Startup, (setup_lobby, setup_mates.after(crate::play::setup_play)))
         .add_systems(Update, lobby.after(crate::menu_ui::MenuDrive))
         .add_systems(Update, (net_frame, badge, draw_mates).chain().after(crate::play::step_play).before(crate::play::sync_actors));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+    use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+    use bevy::ui::{ui_layout_system, ui_surface::UiSurface, update::propagate_ui_target_cameras};
+
+    #[test]
+    fn discovering_and_losing_rooms_keeps_the_same_touch_targets() {
+        // Exercise the real flex layout at the emulator's logical size, without a GPU.
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::app::TaskPoolPlugin::default(),
+            HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+            HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+        ))
+        .init_resource::<UiScale>()
+        .init_resource::<UiSurface>()
+        .init_resource::<bevy::text::TextPipeline>()
+        .init_resource::<bevy::text::FontCx>()
+        .init_resource::<bevy::text::RemSize>()
+        .init_resource::<bevy::text::ScaleCx>()
+        .add_systems(Startup, |mut commands: Commands| spawn_lobby(&mut commands, Handle::default(), true))
+        .add_systems(PostUpdate, (propagate_ui_target_cameras, bevy::ui::sync_font_size_to_em_size, ui_layout_system).chain())
+        .configure_sets(PostUpdate, (
+            PropagateSet::<ComputedUiTargetCamera>::default().after(propagate_ui_target_cameras).before(ui_layout_system),
+            PropagateSet::<ComputedUiRenderTargetInfo>::default().after(propagate_ui_target_cameras).before(ui_layout_system),
+        ));
+        let size = UVec2::new(1067, 480);
+        app.world_mut().spawn((Camera2d, Camera {
+            computed: ComputedCameraValues {
+                target_info: Some(RenderTargetInfo { physical_size: size, scale_factor: 1.0 }),
+                ..default()
+            },
+            viewport: Some(bevy::camera::Viewport { physical_size: size, ..default() }),
+            ..default()
+        }));
+        app.update();
+        for saved in [true, false] {
+            let mut baseline = None;
+            for found in [0, 1, ROOM_SLOTS, 2, 0] {
+                let w = app.world_mut();
+                for (slot, mut node) in w.query::<(&RoomSlot, &mut Node)>().iter_mut(w) {
+                    node.display = slot.display(found, false);
+                }
+                for mut node in w.query_filtered::<&mut Node, With<HostSaveSlot>>().iter_mut(w) {
+                    node.display = if saved { Display::Flex } else { Display::None };
+                }
+                app.update();
+                let w = app.world_mut();
+                let mut targets = Vec::new();
+                let mut visible_rooms = 0;
+                for (label, parent, room) in w.query::<(&Text, &ChildOf, Has<RoomLabel>)>().iter(w) {
+                    let n = w.get::<ComputedNode>(parent.parent()).unwrap();
+                    if room && n.size().y > 0.0 {
+                        visible_rooms += 1;
+                    }
+                    if matches!(label.0.as_str(), "建立房间（我当房主）" | "输入房主的地址加入" | "返回") {
+                        let centre = w.get::<UiGlobalTransform>(parent.parent()).unwrap().transform_point2(Vec2::ZERO);
+                        assert!(n.size().y >= 43.0 && (22.0..=458.0).contains(&centre.y));
+                        targets.push((label.0.clone(), centre, n.size()));
+                    }
+                }
+                assert_eq!(visible_rooms, found);
+                assert_eq!(targets.len(), 3);
+                assert_eq!(&targets, baseline.get_or_insert_with(|| targets.clone()));
+            }
+        }
+    }
 }
 
 /// Where a player who is not here is drawn on the tactical map.

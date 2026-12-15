@@ -279,6 +279,8 @@ pub fn apply_scenario(
     clock.flashlight_on = sim.flashlight_on;
 }
 
+pub(crate) const BUTTON_HEIGHT: f32 = 44.0;
+
 pub(crate) fn spawn_menu_btn<M: Component>(
     parent: &mut ChildSpawnerCommands,
     font: &Handle<Font>,
@@ -291,7 +293,7 @@ pub(crate) fn spawn_menu_btn<M: Component>(
     let mut ec = parent.spawn((
         Node {
             width: Val::Percent(100.0),
-            height: Val::Px(44.0),
+            height: Val::Px(BUTTON_HEIGHT),
             padding: UiRect::horizontal(Val::Px(16.0)),
             border: UiRect::all(Val::Px(1.5)),
             align_items: AlignItems::Center,
