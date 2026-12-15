@@ -594,6 +594,7 @@ fn spawn_pad(mut commands: Commands, assets: Res<AssetServer>) {
     // The game's own keys in a row in the top right corner, under the temperature,
     // clear of the big buttons however short the screen.
     let side = [
+        ("街坊", PadButton::Key(KeyCode::F3)),
         ("简报", PadButton::Brief),
         ("菜单", PadButton::Key(KeyCode::Escape)),
         ("地图", PadButton::Key(KeyCode::KeyM)),

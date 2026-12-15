@@ -36,6 +36,7 @@ pub fn merge(acc: &mut SimInput, new: &SimInput) {
         ($($f:ident),*) => { $( if new.$f.is_some() { acc.$f = new.$f; } )* };
     }
     newest!(
+        errand,
         select_barricade,
         build_at,
         command_militia_to,
@@ -72,7 +73,18 @@ mod tests {
     use sim::geom::P2;
 
     #[test]
-    fn a_press_waits_for_a_step_and_what_is_held_is_the_newest() {
+    fn errands_fire_only_on_the_requested_frame() {
+         use sim::district::{Place, Plan, Task};
+         let mut input=SimInput::default();
+         let plan=Plan {place:Place::Bicycle,task:Task::Store(1)};
+         merge(&mut input,&SimInput{errand:Some(plan),..Default::default()});
+         merge(&mut input,&SimInput::default());
+         assert_eq!(input.errand,Some(plan));
+         assert_eq!(held(&input).errand,None);
+     }
+
+     #[test]
+     fn a_press_waits_for_a_step_and_what_is_held_is_the_newest() {
         let mut acc = SimInput::default();
         merge(&mut acc, &SimInput { use_bandage: true, throw_grenade_at: Some(P2::new(1.0, 2.0)), wish_move: P2::new(1.0, 0.0), ..Default::default() });
         merge(&mut acc, &SimInput { wish_move: P2::new(0.0, 1.0), ..Default::default() });
