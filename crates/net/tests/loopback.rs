@@ -209,3 +209,27 @@ fn the_finder_lists_a_room_on_this_machine() {
         thread::sleep(Duration::from_millis(50));
     }
 }
+
+// Real socket and compressed world frames, including an edge-triggered transfer.
+#[test]
+fn a_guest_can_load_one_ration_and_see_the_parked_bike() {
+    use sim::district::{Place,Plan,Task};
+    let h=heihe();
+    let mut sim=WorldSim::with_seed(&h.city,41);
+    let mut host=Host::open_on("房主",local(0),false).unwrap();
+    let (mut guest,mut world)=join_while_hosting(&mut host,&mut sim,"东子").unwrap();
+    let id=guest.id as usize;
+    let mut events=Vec::new();
+    for (step,task) in [Task::Unfold,Task::Store(0),Task::Ride,Task::Park].into_iter().enumerate(){
+        guest.send(&SimInput{errand:Some(Plan{task,place:Place::Bicycle}),..Default::default()},None);
+        run(&mut host,&mut sim,&mut [(&mut guest,&mut world)],2.1,&mut events);
+        assert_eq!(sim.district.players[id].completed,step as u32+1,"{task:?}");
+        assert_eq!(world.errands().completed,step as u32+1);
+        assert_eq!(world.errands().bike.stock,sim.district.players[id].bike.stock);
+        assert_eq!(world.errands().bike.at,sim.district.players[id].bike.at);
+        assert_eq!(world.errands().bike.riding,task==Task::Ride);
+    }
+    assert_eq!(world.inv.food,0);
+    assert_eq!(world.errands().bike.stock,[1,0,0,0]);
+    assert!(sim.errands().bike.at.is_none());
+}

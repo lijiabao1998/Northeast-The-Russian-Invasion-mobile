@@ -92,6 +92,15 @@ const CARD_LEFT: f32 = STICK_ZONE + 8.0;
 const CARD_RIGHT: f32 = 10.0 + 4.0 * BTN + 3.0 * GAP + 10.0;
 const TOP_RIGHT_TOP: f32 = 20.0;
 
+/// The stick receives touches over its entire patch, including the invisible
+/// margin. Leave a gutter on both sides at the minimum logical width.
+pub(crate) fn household_span(window_width: f32) -> (f32, f32) {
+    let left = CARD_LEFT + 8.;
+    let available = (window_width - left - CARD_RIGHT).max(0.);
+    let width = available.min(388.);
+    (left + (available - width) * 0.5, width)
+}
+
 /// Where the mouse pointer goes when a finger stops pressing and starts scrolling:
 /// nowhere on the screen, so it lifts over no button.
 const OFF_SCREEN: Vec2 = Vec2::new(-100.0, -100.0);
@@ -594,6 +603,7 @@ fn spawn_pad(mut commands: Commands, assets: Res<AssetServer>) {
     // The game's own keys in a row in the top right corner, under the temperature,
     // clear of the big buttons however short the screen.
     let side = [
+        ("街坊", PadButton::Key(KeyCode::F3)),
         ("简报", PadButton::Brief),
         ("菜单", PadButton::Key(KeyCode::Escape)),
         ("地图", PadButton::Key(KeyCode::KeyM)),
@@ -758,6 +768,10 @@ fn read_fingers(
                         on_pad = true;
                         match *what {
                             PadButton::Key(k) => {
+                                if k == KeyCode::F3 {
+                                    pad.brief.close();
+                                    pad.drawer_open = false;
+                                }
                                 pad.held.push((finger, k));
                                 pad.taps.push(k);
                                 if in_drawer {
@@ -1530,6 +1544,16 @@ fn log_buttons(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn households_keep_both_thumb_zones_clear_at_large_text_sizes() {
+        for w in [crate::fit::MIN_WIDE, 869., 960., 1067., 1280., 1600.] {
+            let (left, width) = household_span(w);
+            assert!(left >= 8. + STICK_ZONE + 8.);
+            assert!(left + width <= w - 10. - 4. * BTN - 3. * GAP - 10.);
+            assert!((width - 22.) * 0.18 >= 58.);
+        }
+    }
 
     #[test]
     fn the_stick_walks_eight_ways_and_rests_in_the_middle() {
