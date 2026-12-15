@@ -85,11 +85,11 @@ pub const ABOVE_PAD: f32 = PAD_BOTTOM + ROWS * BTN + (ROWS - 1.0) * GAP + 10.0;
 const SIDE_TOP: f32 = 76.0;
 const SIDE_BTN: Vec2 = Vec2::new(52.0, 38.0);
 
-/// Where play.rs puts the HUD's boxes (logical pixels from the bottom, or from the
-/// top for the temperature); `stack_hud` moves them up from there as they need.
-const STATS_BOTTOM: f32 = 34.0;
-const RADIO_BOTTOM: f32 = 74.0;
-const PROMPT_BOTTOM: f32 = 124.0;
+pub(crate) mod brief;
+
+// Keep the stick and all four action columns clear, even at 860 × 480.
+const CARD_LEFT: f32 = STICK_ZONE + 8.0;
+const CARD_RIGHT: f32 = 10.0 + 4.0 * BTN + 3.0 * GAP + 10.0;
 const TOP_RIGHT_TOP: f32 = 20.0;
 
 /// Where the mouse pointer goes when a finger stops pressing and starts scrolling:
@@ -175,6 +175,7 @@ pub struct TouchPad {
     militia_tap: bool,
     /// The drawer of less used keys (更多) is open.
     pub drawer_open: bool,
+    pub(crate) brief: brief::Brief,
     /// The barricade kind 工事种类 last chose, 1 to 8 (0: none yet).
     kind: u8,
     /// Where a finger off the pad came down or moved to since the last frame, not
@@ -403,7 +404,9 @@ struct SideRow;
 
 /// One button.
 #[derive(Component, Clone, Copy)]
-enum PadButton {
+pub(crate) enum PadButton {
+    Brief,
+    Dismiss,
     Key(KeyCode),
     /// The mouse wheel, + closer.
     Zoom(f32),
@@ -589,7 +592,8 @@ fn spawn_pad(mut commands: Commands, assets: Res<AssetServer>) {
 
     // The game's own keys in a row in the top right corner, under the temperature,
     // clear of the big buttons however short the screen.
-    let side: [(&str, PadButton); 5] = [
+    let side = [
+        ("简报", PadButton::Brief),
         ("菜单", PadButton::Key(KeyCode::Escape)),
         ("地图", PadButton::Key(KeyCode::KeyM)),
         ("快进", PadButton::Key(KeyCode::Tab)),
@@ -672,6 +676,7 @@ enum Phase {
 /// Read the fingers (and the mouse) and work out what they hold.
 #[allow(clippy::too_many_arguments)]
 fn read_fingers(
+    play: Option<Res<PlayState>>,
     mut touches: MessageReader<TouchInput>,
     mut clicks: MessageReader<MouseButtonInput>,
     mut mouse: ResMut<ButtonInput<MouseButton>>,
@@ -764,7 +769,17 @@ fn read_fingers(
                                 pad.fire_tap = true;
                             }
                             PadButton::Militia => pad.militia_tap = true,
-                            PadButton::More => pad.drawer_open = !pad.drawer_open,
+                            PadButton::More => {
+                                pad.brief.close();
+                                pad.drawer_open = !pad.drawer_open;
+                            }
+                            PadButton::Brief => {
+                                pad.drawer_open = false;
+                                if let Some(play) = play.as_deref() {
+                                    pad.brief.advance(&play.sim);
+                                }
+                            }
+                            PadButton::Dismiss => pad.brief.close(),
                             PadButton::Kind => {
                                 pad.kind = pad.kind % 8 + 1;
                                 let k = KINDS[pad.kind as usize - 1];
@@ -1229,6 +1244,7 @@ fn show_pad(
             pad.held.clear();
             pad.fire_fingers.clear();
             pad.drawer_open = false;
+            pad.brief.close();
         }
     }
     let open = if pad.drawer_open { Visibility::Inherited } else { Visibility::Hidden };
@@ -1258,6 +1274,7 @@ fn show_context(
     let kind = (pad.kind > 0).then(|| format!("工事：{}", s.selected_barricade.label()));
     for (what, children) in &buttons {
         let label = match what {
+            PadButton::Brief => pad.brief.label(),
             PadButton::Kind => kind.as_deref().unwrap_or("工事种类"),
             PadButton::Key(KeyCode::KeyT) if s.fire_here().small() && s.inv.water == 0 => "缺水\n快撤",
             PadButton::Key(KeyCode::KeyT) if s.fire_here().small() => "T 扑火\n水 ×1",
@@ -1275,16 +1292,8 @@ fn show_context(
     }
 }
 
-/// The HUD's boxes keep clear of each other on a small screen, where their words
-/// wrap to more lines: along the bottom, the radio box sits on the body's numbers
-/// and the prompt on the radio box; in the top right corner, the game's own keys
-/// sit under the temperature, which can run to several lines, and text messages
-/// under the keys. Moved a frame after their words change.
-///
-/// The boxes' widths are set here too, as a share of the screen's logical width
-/// in pixels: a `Val::Percent` max width on a text box wraps the words at that
-/// share divided by the scale factor once more, so with the screen scaled for a
-/// phone they wrapped at about half the width they were given.
+/// Measure the weather block after layout. Bound all central cards by the
+/// actual free width between the two thumb zones, in logical pixels.
 fn stack_hud(
     mut roles: Query<(&crate::play::HudRole, &mut Node, &ComputedNode, &InheritedVisibility), Without<SideRow>>,
     side: Option<Single<&mut Node, With<SideRow>>>,
@@ -1294,23 +1303,9 @@ fn stack_hud(
     let Some(window) = window else { return };
     let (w, h) = (window.width(), window.height());
     let tall = |c: &ComputedNode| c.size().y * c.inverse_scale_factor();
-    let mut stats_top = STATS_BOTTOM;
-    let mut radio = None;
-    let mut corner = 0.0;
-    for (role, _, computed, vis) in &roles {
-        match role {
-            HudRole::Stats if vis.get() => stats_top = STATS_BOTTOM + tall(computed),
-            HudRole::RadioFeed if vis.get() => radio = Some(tall(computed)),
-            HudRole::TopRight => corner = TOP_RIGHT_TOP + tall(computed),
-            _ => {}
-        }
-    }
-    let radio_bottom = (stats_top + 8.0).max(RADIO_BOTTOM);
-    let prompt_bottom = match radio {
-        Some(h) => radio_bottom + h + 8.0,
-        None => radio_bottom,
-    }
-    .max(PROMPT_BOTTOM);
+    let corner = roles.iter()
+        .find(|(role, _, _, _)| matches!(role, HudRole::TopRight))
+        .map_or(0., |(_, _, c, _)| TOP_RIGHT_TOP + tall(c));
     // The keys go under the corner's words, but never down onto the buttons.
     let side_top = (corner + 8.0).max(SIDE_TOP).min(h - ABOVE_PAD - SIDE_BTN.y).round();
     let px = |v: f32| Val::Px(v.round());
@@ -1328,20 +1323,12 @@ fn stack_hud(
         match role {
             HudRole::Objective => keep!(node.max_width = share(0.46)),
             HudRole::TopRight => keep!(node.max_width = share(0.44)),
-            HudRole::Notice => {
-                keep!(node.width = share(0.5));
-                keep!(node.left = share(0.25));
+            HudRole::Notice | HudRole::Prompt | HudRole::Sms => {
+                let width = (w - CARD_LEFT - CARD_RIGHT).min(510.);
+                keep!(node.width = px(width));
+                keep!(node.left = px(((w - width) * 0.5).min(w - CARD_RIGHT - width)));
             }
-            HudRole::RadioFeed => {
-                keep!(node.max_width = share(0.44));
-                keep!(node.bottom = px(radio_bottom));
-            }
-            HudRole::Prompt => {
-                keep!(node.max_width = share(0.46));
-                keep!(node.bottom = px(prompt_bottom));
-            }
-            HudRole::Stats => keep!(node.max_width = share(0.64)),
-            HudRole::Sms => keep!(node.top = px(side_top + SIDE_BTN.y + 8.0)),
+            HudRole::Stats => keep!(node.max_width = px(w - CARD_RIGHT - 20.)),
             _ => {}
         }
     }
@@ -1387,7 +1374,8 @@ fn scroll_menus(
 }
 
 fn move_knob(pad: Res<TouchPad>, mut knob: Single<&mut UiTransform, With<StickKnob>>) {
-    knob.translation = Val2::px(pad.stick.x, pad.stick.y);
+    let next = Val2::px(pad.stick.x, pad.stick.y);
+    if knob.translation != next { knob.translation = next; }
 }
 
 /// A ring on the ground where the aim is: cyan on a spot, red on a soldier. Not
@@ -1445,6 +1433,7 @@ fn draw_aim(
 /// Opening the drawer counts as a change.
 #[allow(clippy::too_many_arguments)]
 fn log_buttons(
+    cards: Query<(&ComputedNode, &UiGlobalTransform, &InheritedVisibility), (With<crate::play::HudRole>, With<PadButton>)>,
     time: Res<Time<Real>>,
     screen: Option<Res<MenuScreen>>,
     pad: Res<TouchPad>,
@@ -1465,7 +1454,7 @@ fn log_buttons(
         (Some(MenuScreen::Lobby), Some(c)) => c.layout_key(),
         _ => String::new(),
     };
-    let key = format!("{:?} {}x{} {} {map_open} {lobby}", screen.as_deref(), window.width(), window.height(), pad.drawer_open);
+    let key = format!("{:?} {}x{} {} {map_open} {lobby} {}", screen.as_deref(), window.width(), window.height(), pad.drawer_open, pad.brief.page);
     let now = time.elapsed_secs();
     if last.as_ref().map(|(k, _)| k) != Some(&key) {
         *last = Some((key, now));
@@ -1494,6 +1483,12 @@ fn log_buttons(
     let head = format!("NEPAD screen={name} window={:.0}x{:.0}", window.width(), window.height());
     let mut said = 0;
     if name == "Playing" {
+        for (node, t, vis) in &cards {
+            if vis.get() && pad.brief.page > 0 {
+                let r = node_rect(node, t);
+                info!("{head} label=\"brief-card\" rect={:.0},{:.0},{:.0},{:.0} NEBRIEF page={}", r.min.x, r.min.y, r.max.x, r.max.y, pad.brief.page);
+            }
+        }
         if let Some(s) = stick {
             let r = node_rect(s.0, s.1);
             info!("{head} label=\"stick\" rect={:.0},{:.0},{:.0},{:.0}", r.min.x, r.min.y, r.max.x, r.max.y);
