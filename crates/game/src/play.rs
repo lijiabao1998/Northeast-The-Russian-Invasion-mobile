@@ -1130,8 +1130,11 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
             top: Val::Px(112.0),
             left: Val::Px(26.0),
             max_width: if touch { Val::Percent(46.0) } else { Val::Px(520.0) },
+            padding: if touch { UiRect::axes(Val::Px(9.), Val::Px(5.)) } else { default() },
+            border_radius: BorderRadius::all(Val::Px(6.)),
             ..default()
         },
+        BackgroundColor(if touch { Color::srgba(0.035, 0.064, 0.103, 0.82) } else { Color::NONE }),
         HudRole::Objective,
     ));
     commands.spawn((
@@ -1143,18 +1146,17 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
         HudRole::TopRight,
     ));
     if touch {
-        // On a phone the top of the screen is full on a small one: the warning is a
-        // dark box in the middle, above you, drawn over the other words.
+        // Warnings have a dedicated lane above the player.
         commands.spawn((
             Text::new(""),
-            tf(21.0),
+            tf(17.0),
             TextColor(Color::srgb(1.0, 0.82, 0.45)),
             TextShadow::default(),
             TextLayout::justify(Justify::Center),
             BackgroundColor(Color::srgba(0.03, 0.03, 0.04, 0.80)),
             Node {
                 position_type: PositionType::Absolute,
-                top: Val::Percent(30.0),
+                top: Val::Px(146.0),
                 left: Val::Percent(25.0),
                 width: Val::Percent(50.0),
                 padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
@@ -1176,10 +1178,21 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
     }
     commands.spawn((
         Text::new(""),
-        tf(20.0),
+        tf(if touch { 17.0 } else { 20.0 }),
         TextColor(Color::srgb(1.0, 0.92, 0.58)),
         TextShadow::default(),
-        Node { position_type: PositionType::Absolute, bottom: Val::Px(124.0), left: Val::Percent(22.0), max_width: narrow(56.0, 46.0), ..default() },
+        if touch {
+            Node {
+                position_type: PositionType::Absolute, bottom: Val::Px(70.), left: Val::Px(216.),
+                padding: UiRect::axes(Val::Px(12.), Val::Px(7.)),
+                border_radius: BorderRadius::all(Val::Px(9.)),
+                ..default()
+            }
+        } else {
+            Node { position_type: PositionType::Absolute, bottom: Val::Px(124.0), left: Val::Percent(22.0), max_width: Val::Percent(56.0), ..default() }
+        },
+        BackgroundColor(if touch { Color::srgba(0.035, 0.064, 0.103, 0.9) } else { Color::NONE }),
+        Pickable::IGNORE,
         HudRole::Prompt,
     ));
     commands.spawn((
@@ -1206,29 +1219,37 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
         tf(15.0),
         TextColor(Color::srgb(0.92, 0.94, 0.90)),
         TextShadow::default(),
-        Node { position_type: PositionType::Absolute, bottom: Val::Px(34.0), left: Val::Px(18.0), max_width: narrow(96.0, 64.0), ..default() },
+        Node {
+            position_type: PositionType::Absolute, bottom: Val::Px(34.0), left: Val::Px(18.0),
+            max_width: narrow(96.0, 64.0),
+            padding: if touch { UiRect::axes(Val::Px(8.), Val::Px(3.)) } else { default() },
+            border_radius: BorderRadius::all(Val::Px(6.)), ..default()
+        },
+        BackgroundColor(if touch { Color::srgba(0.035, 0.064, 0.103, 0.82) } else { Color::NONE }),
         HudRole::Stats,
     ));
-    commands.spawn((
+    let mut messages = commands.spawn((
         Text::new(""),
-        tf(15.0),
+        tf(if touch { 16. } else { 15. }),
         TextColor(Color::srgb(0.94, 0.97, 0.92)),
         TextShadow::default(),
-        BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.78)),
-        // On a phone the buttons fill the lower right: text messages hang under the
-        // game's own keys in the top right corner (touch.rs moves them there).
+        BackgroundColor(Color::srgba(0.03, 0.05, 0.08, if touch { 0.96 } else { 0.78 })),
         Node {
             position_type: PositionType::Absolute,
-            top: if touch { Val::Px(130.0) } else { Val::Auto },
+            top: if touch { Val::Px(205.0) } else { Val::Auto },
             bottom: if touch { Val::Auto } else { Val::Px(96.0) },
-            right: Val::Px(24.0),
+            right: if touch { Val::Auto } else { Val::Px(24.0) },
             padding: UiRect::all(Val::Px(12.0)),
-            max_width: Val::Px(340.0),
+            max_width: if touch { Val::Auto } else { Val::Px(340.0) },
+            border_radius: BorderRadius::all(Val::Px(if touch { 12. } else { 0. })),
             ..default()
         },
         Visibility::Hidden,
         HudRole::Sms,
     ));
+    if touch {
+        messages.insert((crate::touch::PadButton::Dismiss, GlobalZIndex(4)));
+    }
     commands.spawn((
         Text::new(""),
         tf(24.0),
@@ -1888,8 +1909,8 @@ fn upsert_pooled(
     seen.insert(key);
     if let Some(&e) = map.get(&key) {
         if let Ok((mut t, mut m, mut v)) = pool_q.get_mut(e) {
-            *t = tf;
-            *v = Visibility::Inherited;
+            t.set_if_neq(tf);
+            v.set_if_neq(Visibility::Inherited);
             if m.0 != mesh_h {
                 m.0 = mesh_h;
             }
@@ -1930,8 +1951,8 @@ fn upsert_slot(
     if let Some(tf) = active_tf {
         if let Some(e) = *slot {
             if let Ok((mut t, mut m, mut v)) = pool_q.get_mut(e) {
-                *t = tf;
-                *v = Visibility::Inherited;
+                t.set_if_neq(tf);
+                v.set_if_neq(Visibility::Inherited);
                 if m.0 != mesh_h {
                     m.0 = mesh_h;
                 }
@@ -1992,12 +2013,20 @@ pub fn sync_actors(
 ) {
     for (pa, mut tf, mut vis, mut mesh) in &mut peds {
         let Some(ped) = play.sim.pedestrians.get(pa.idx) else { continue };
-        *vis = if ped.hidden { Visibility::Hidden } else { Visibility::Inherited };
         if ped.hidden {
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         }
-        tf.translation = Vec3::new(ped.at.x, surface.at(ped.at), -ped.at.y);
-        tf.rotation = Quat::from_rotation_y(ped.facing + std::f32::consts::FRAC_PI_2);
+        let visible_again = vis.set_if_neq(Visibility::Inherited);
+        if surface.is_changed() || tf.is_added() || visible_again
+            || tf.translation.x != ped.at.x || tf.translation.z != -ped.at.y
+        {
+            tf.translation = Vec3::new(ped.at.x, surface.at(ped.at), -ped.at.y);
+        }
+        let rotation = Quat::from_rotation_y(ped.facing + std::f32::consts::FRAC_PI_2);
+        if tf.rotation != rotation {
+            tf.rotation = rotation;
+        }
         let anim = if play.sim.alert_stage >= 2 { AnimState::Run } else { AnimState::Walk };
         let variant = 10 + (pa.idx % 5) as u8;
         let actor = motion::Actor { state: anim, speed: 0.0, phase: ped.phase, low: false, vault: 0.0 };
@@ -2515,7 +2544,14 @@ pub fn sync_actors(
                 let side = if tr.id % 2 == 0 { 0.14 } else { -0.14 };
             let perp = P2::new(-tr.dir.y, tr.dir.x);
             let pos = tr.at.add(perp.mul(side));
-            let tf = Transform::from_xyz(pos.x, surface.at(pos) + 0.009, -pos.y)
+            // Footprints fade in place. Reuse the exact sample only while
+            // both the terrain and the track match, including after load.
+            let height = pools.tracks.get(&tr.id)
+                .and_then(|&e| pool_q.get(e).ok())
+                .filter(|(tf, mesh, _)| !surface.is_changed() && mesh.0 == atlas.track_mesh
+                    && tf.translation.x == pos.x && tf.translation.z == -pos.y)
+                .map_or_else(|| surface.at(pos) + 0.009, |(tf, _, _)| tf.translation.y);
+            let tf = Transform::from_xyz(pos.x, height, -pos.y)
                 .with_rotation(Quat::from_rotation_y(yaw + std::f32::consts::FRAC_PI_2))
                 .with_scale(Vec3::new(fade, 1.0, fade));
             upsert_pooled(&mut commands, &mut pools.tracks, &mut pool_q, tr.id, atlas.track_mesh.clone(), &mats.matte, tf, &mut seen);
@@ -2663,8 +2699,8 @@ pub fn sync_actors(
         let idx = barricade_mesh_idx(b.kind);
         if bi < pools.barricades.len() && pools.barricades[bi].1 == b.kind {
             if let Ok((mut t, _, mut v)) = pool_q.get_mut(pools.barricades[bi].0) {
-                *t = tf;
-                *v = Visibility::Inherited;
+                t.set_if_neq(tf);
+                v.set_if_neq(Visibility::Inherited);
             }
             continue;
         }
@@ -2981,6 +3017,7 @@ pub fn sync_hud(
     clock: Res<Clock>,
     interactive: Res<Interactive>,
     coop: Option<Res<crate::coop::Coop>>,
+    pad: Option<Res<crate::touch::TouchPad>>,
     mut q: Query<(&HudRole, &mut Text, &mut TextColor, &mut Visibility)>,
     mut speed_bar_q: Query<&mut Visibility, (With<SpeedBarRoot>, Without<HudRole>)>,
     mut speed_btns: Query<(&SpeedBtn, &mut BackgroundColor)>,
@@ -2991,43 +3028,78 @@ pub fn sync_hud(
     let active = play.started && *menu == MenuScreen::Playing;
     let show_speed = interactive.play && active && !s.dead && !s.sleeping && !s.passing;
     for mut v in &mut speed_bar_q {
-        *v = if show_speed { Visibility::Inherited } else { Visibility::Hidden };
+        v.set_if_neq(if show_speed { Visibility::Inherited } else { Visibility::Hidden });
     }
     if show_speed {
         for (btn, mut bg) in &mut speed_btns {
+            let next;
             if (btn.0 + 2.0).abs() < 0.01 {
-                bg.0 = if s.flashlight_on {
+                next = if s.flashlight_on {
                     Color::srgba(0.24, 0.50, 0.78, 0.94)
                 } else {
                     Color::srgba(0.05, 0.08, 0.13, 0.82)
                 };
             } else if btn.0 < 0.0 {
-                bg.0 = if play.paused {
+                next = if play.paused {
                     Color::srgba(0.72, 0.24, 0.16, 0.94)
                 } else {
                     Color::srgba(0.14, 0.36, 0.64, 0.92)
                 };
             } else if btn.0 == 0.0 {
-                bg.0 = Color::srgba(0.14, 0.24, 0.34, 0.88);
+                next = Color::srgba(0.14, 0.24, 0.34, 0.88);
             } else if !play.paused && (btn.0 - clock.speed).abs() < 0.1 {
-                bg.0 = Color::srgba(0.66, 0.20, 0.14, 0.94);
+                next = Color::srgba(0.66, 0.20, 0.14, 0.94);
             } else {
-                bg.0 = Color::srgba(0.05, 0.08, 0.13, 0.82);
+                next = Color::srgba(0.05, 0.08, 0.13, 0.82);
             }
+            if bg.0 != next { bg.0 = next; }
         }
         for mut pt in &mut pause_txt {
-            pt.0 = if play.paused {
+            let next: String = if play.paused {
                 "⏸ 已暂停 | P/Space 继续".into()
             } else {
                 "蓝方 BLUE | 暂停 P".into()
             };
+            let next = if crate::touch_wanted() { crate::touch::phone_words(&next).unwrap_or(next) } else { next };
+            if pt.0 != next { pt.0 = next; }
         }
         for mut ft in &mut fl_txt {
-            ft.0 = if s.flashlight_on { "手电 L: 开" } else { "手电 L: 关" }.into();
+            let next = if s.flashlight_on { "手电 L: 开" } else { "手电 L: 关" };
+            if ft.0 != next { ft.0 = next.into(); }
         }
     }
-    for (role, mut text, mut color, mut vis) in &mut q {
+    // Bevy re-shapes every changed Text. Compute the display value first
+    // and leave the component untouched while its glyphs stay the same.
+    for (role, mut shown, mut ink, mut visibility) in &mut q {
+        let mut text = Text::default();
+        let mut color = TextColor(ink.0);
+        let mut visible = Visibility::Hidden;
+        let vis = &mut visible;
         match role {
+            HudRole::Objective | HudRole::Prompt | HudRole::Stats | HudRole::Sms | HudRole::RadioFeed if pad.is_some() => {
+                let pad = pad.as_deref().unwrap();
+                let reading = pad.brief.current();
+                let walking = active && !s.dead && !s.sleeping && !s.passing;
+                if walking && !pad.drawer_open {
+                    use crate::touch::brief;
+                    text.0 = match role {
+                        HudRole::Objective => brief::objective(&s.objective_zh),
+                        HudRole::Prompt if reading.is_none() => brief::cue(s, play.paused),
+                        HudRole::Sms => reading.unwrap_or_default().to_owned(),
+                        HudRole::Stats => {
+                            let b = &s.body;
+                            let bleed = if b.bleeding { "  流血" } else { "" };
+                            let ill = if b.illness >= 5. { format!("  病 {:.0}", b.illness) } else { String::new() };
+                            format!("生命 {:.0}{bleed}   饱 {:.0}   水 {:.0}   困 {:.0}{ill}   绷带 {}  食物 {}  水 {}",
+                                b.hp, b.hunger, b.thirst, b.fatigue, s.inv.bandage, s.inv.food, s.inv.water)
+                        }
+                        _ => String::new(),
+                    };
+                    if !text.0.is_empty() {
+                        *vis = Visibility::Inherited;
+                    }
+                }
+            }
             HudRole::Objective => {
                 *vis = if active && !s.dead && !s.sleeping && !s.passing { Visibility::Inherited } else { Visibility::Hidden };
                 let bar = s.selected_barricade.label();
@@ -3139,6 +3211,7 @@ pub fn sync_hud(
             }
             HudRole::Notice => {
                 let fire = s.fire_notice();
+                let meter;
                 let msg = if let Some(ref warning) = fire {
                     warning.as_str()
                 } else if s.tank_lock_warning {
@@ -3161,9 +3234,8 @@ pub fn sync_hud(
                     let bars = (s.notice * 5.0).ceil() as usize;
                     let on = "▮".repeat(bars.min(5));
                     let off = "▯".repeat(5 - bars.min(5));
-                    text.0 = format!("有人在往这边看  {on}{off}");
-                    *vis = if active { Visibility::Inherited } else { Visibility::Hidden };
-                    continue;
+                    meter = format!("有人在往这边看  {on}{off}");
+                    meter.as_str()
                 } else {
                     ""
                 };
@@ -3308,18 +3380,19 @@ pub fn sync_hud(
                 }
             }
         }
-    }
-    // On a phone, words naming keys it has no button for name the buttons.
-    if crate::touch_wanted() {
-        for (_, mut text, _, _) in &mut q {
-            if let Some(said) = crate::touch::phone_words(&text.0) {
-                text.0 = said;
+        if visible != Visibility::Hidden {
+            if pad.is_some() && !matches!(role, HudRole::Prompt | HudRole::Sms) {
+                if let Some(words) = crate::touch::phone_words(&text.0) {
+                    text.0 = words;
+                }
+            }
+            if shown.0 != text.0 {
+                shown.0 = text.0;
+            }
+            if ink.0 != color.0 {
+                ink.0 = color.0;
             }
         }
-        for mut pt in &mut pause_txt {
-            if let Some(said) = crate::touch::phone_words(&pt.0) {
-                pt.0 = said;
-            }
-        }
+        visibility.set_if_neq(visible);
     }
 }

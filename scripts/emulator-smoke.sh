@@ -244,6 +244,32 @@ wait_for 'NEPAD screen=Playing .*label="stick"' 120 > /dev/null || fail "no stic
 sleep 10
 shot 2-playing
 
+# Use the reported button bounds. Reading and dismissing a page must
+# not aim at the street underneath it or interfere with the next gesture.
+if xy="$(centre Playing '简报')"; then
+  had="$(count 'NEPAD screen=Playing .*label="简报"')"
+  had_aim="$(count 'NEAIM at=')"
+  adb shell input tap $xy
+  if wait_for 'NEPAD screen=Playing .*label="下页"' 60 > /dev/null; then
+    shot 2-brief
+    xy="$(centre Playing '下页')"
+    adb shell input tap $xy
+    if wait_for 'NEBRIEF page=2' 60 > /dev/null; then
+      shot 2-brief-next
+    else
+      fail "tapping 下页 didn't advance the brief"
+    fi
+    read -r bx by <<< "$(centre Playing 'brief-card')"
+    adb shell input tap "$bx" "$by"
+    wait_for 'NEPAD screen=Playing .*label="简报"' 60 "$had" > /dev/null || fail "tapping the brief didn't close it"
+    (( $(count 'NEAIM at=') == had_aim )) || fail "a tap through the brief changed the street aim"
+  else
+    fail "tapping 简报 didn't open the first page"
+  fi
+else
+  fail "no NEPAD line for 简报"
+fi
+
 # 2. Tap the ground above the player (the camera keeps the player in the middle),
 # then hold 开火.
 read -r gx gy <<< "$(at 0.5 0.35)"
