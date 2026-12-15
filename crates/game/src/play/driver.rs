@@ -39,6 +39,34 @@ pub(crate) struct Driver {
     variant: u8,
     change: f32,
     pub landed: bool,
+    /// Scene heading lags a fast direction change. The simulation stays instantaneous.
+    pub heading: f32,
+    pub strike: Option<P2>,
+    scarf: [Spring; 2],
+    stop: f32,
+    // Start time, initial foot targets, index of the first boot to recover.
+    plant: Option<(f32, [[f32; 3]; 2], usize)>,
+    sink: Spring,
+    turn_phase: f32,
+}
+
+/// Closed form underdamped response to a held target. Stable even when a
+/// snapshot spans several frames. Both displacement and velocity survive a turn.
+#[derive(Default)]
+struct Spring {
+    x: f32,
+    v: f32,
+}
+impl Spring {
+    fn follow(&mut self, target: f32, dt: f32, rate: f32) -> f32 {
+        let a = self.x - target;
+        let b = a + self.v / rate;
+        let (s, c) = (dt * rate).sin_cos();
+        let k = (-dt * rate).exp();
+        self.x = target + k * (a * c + b * s);
+        self.v = k * rate * ((b - a) * c - (b + a) * s);
+        self.x
+    }
 }
 
 fn smooth(t: f32) -> f32 {
@@ -84,10 +112,11 @@ impl Driver {
             cooldown,
         );
         self.landed = false;
+        self.strike = None;
         let mut dt = 0.0;
         let mut delta = P2::default();
         let mut turn = 0.0;
-        if let Some((who, t, p, yaw, level, hp)) = self.last {
+        if let Some((who, t, p, _yaw, level, hp)) = self.last {
             let gap = time - t;
             if id != who || !(0.0..=0.5).contains(&gap) || p.dist(at) > gap * 12.0 + 0.12 {
                 *self = Self::default();
@@ -109,7 +138,6 @@ impl Driver {
                 if body.hp < hp {
                     self.wound = 1.0;
                 }
-                turn = (facing - yaw).sin().atan2((facing - yaw).cos());
             }
         }
         self.appearance = Some(appearance);
@@ -118,7 +146,23 @@ impl Driver {
             self.phase = actor.phase.rem_euclid(TAU);
         }
         let follow = |rate: f32| if first { 1.0 } else { 1.0 - (-rate * dt).exp() };
-        let dir = P2::new(facing.cos(), facing.sin());
+        let target = (facing - self.heading)
+            .sin()
+            .atan2((facing - self.heading).cos());
+        // Keep direct interaction responsive while the lower body catches up.
+        let max_yaw = if matches!(actor.state, Aim | Shoot) {
+            32.
+        } else {
+            15.
+        };
+        if first {
+            self.heading = facing;
+        } else {
+            turn = (target * follow(24.)).clamp(-max_yaw * dt, max_yaw * dt);
+            self.heading += turn;
+            self.heading = self.heading.sin().atan2(self.heading.cos());
+        }
+        let dir = P2::new(self.heading.cos(), self.heading.sin());
         let local = |v: P2| P2::new(dir.cross(v), dir.dot(v));
         let velocity = if dt > 0.0 {
             delta.mul(1.0 / dt)
@@ -141,11 +185,22 @@ impl Driver {
                 .add(self.previous.sub(velocity).mul(0.016))
                 .mul(1.0 - follow(11.0));
         }
+        let braking = ((self.previous.len() - actual) / 5.).clamp(0., 1.);
+        self.stop = (self.stop * (-10. * dt).exp() + braking).min(1.);
+        if actual > 0.06 || turn.abs() > 0.05 {
+            self.plant = None;
+        } else if self.previous.len() > 0.06 {
+            self.plant = self.previous_pose.and_then(|p| p.contacts).map(|feet| {
+                let first = usize::from(feet[1][1] > feet[0][1]);
+                (time, feet, first)
+            });
+        }
         self.previous = velocity;
         self.pivot +=
             ((-turn / dt.max(0.001) * 0.056).clamp(-0.62, 0.62) - self.pivot) * follow(16.0);
         self.pace += (if first { speed } else { actual } - self.pace) * follow(13.0);
-        let side = self.travel.x;
+        // Sideways lean must settle back to centre when the feet stop.
+        let side = self.travel.x * smooth(self.pace / 0.65);
         let stride = ((0.95 + 0.42 * self.pace)
             * (1.0 - 0.35 * side.abs())
             * if actor.low { 0.77 } else { 1.0 })
@@ -226,7 +281,40 @@ impl Driver {
             let shiver = cold * (time * 22.0 + id as f32).sin() * (0.5 + 0.5 * (time * 2.7).sin());
             let lean = local(self.impulse);
             let landing = (PI * self.landing).sin();
+            let loading =
+                self.sink
+                    .follow(if actor.low || clip == Crouch { 1. } else { 0. }, dt, 13.);
+            let weight = smooth(self.pace / 1.5);
+            let away = (self.phase - 0.24).sin() * weight;
+            let sprint = smooth((self.pace - 2.8) / 2.2);
+            let lag = self.scarf[0].follow(
+                (0.13 * weight + 0.72 * sprint - lean.y * 3.2
+                    + 0.14 * away
+                    + 0.13 * wind * (time * 4.7).sin())
+                .clamp(-0.09, 1.14),
+                dt,
+                9.,
+            );
+            let billow = self.scarf[1].follow(
+                0.10 * away + 0.94 * self.pivot - 0.28 * side + 0.09 * wind * (time * 3.4).cos(),
+                dt,
+                7.,
+            );
+            p.scarf = [lag.clamp(-0.10, 1.2), billow.clamp(-0.75, 0.75)];
             p.hip_yaw += self.pivot + side * 0.24;
+            p.body_z += -0.064 * away + 0.20 * self.pivot * weight - lean.x.clamp(-0.12, 0.12);
+            p.sp_x += (-2.45 * lean.y).clamp(-0.15, 0.21) + 0.13 * self.stop + 0.072 * loading;
+            p.hd_y -= 0.54 * self.pivot;
+            if matches!(clip, Walk | Run) {
+                let drive = (self.phase + 0.22).cos() * weight;
+                p.ua_l += 0.31 * drive * sprint;
+                p.ua_r -= 0.31 * drive * sprint;
+                p.ch_y += 0.12 * drive * sprint;
+                p.hd_y -= 0.07 * drive * sprint;
+            }
+            p.hd_x += 0.094 * self.stop - 0.048 * loading;
+            p.ua_lz += 0.29 * self.stop;
+            p.ua_rz -= 0.29 * self.stop;
             p.sp_y -= self.pivot * 0.73 + side * 0.21;
             p.ch_y -= self.pivot * 0.27;
             p.body_z += 0.053 * shiver - 0.10 * side + 0.15 * self.wound;
@@ -238,10 +326,15 @@ impl Driver {
             p.ua_r -= 0.22 * cold;
             p.la_r -= 0.54 * cold;
             p.hd_y += 0.11 * shiver;
-            p.hem = 0.13 * (self.phase - 0.7).sin() * smooth(self.pace / 3.0)
+            p.hem = 0.22 * lag
+                + 0.18 * self.stop
+                + 0.13 * (self.phase - 0.7).sin() * smooth(self.pace / 3.0)
                 + 0.09 * wind * (time * 3.1).sin();
             p.raise *= 1.0 - self.change;
-            p.drift = [lean.x.clamp(-0.10, 0.10), lean.y.clamp(-0.10, 0.10)];
+            p.drift = [
+                (lean.x + 0.043 * away).clamp(-0.10, 0.10),
+                (lean.y - 0.092 * loading).clamp(-0.15, 0.10),
+            ];
             if let Some(previous) = self.previous_pose {
                 blend(
                     &previous,
@@ -259,21 +352,46 @@ impl Driver {
                         - 0.065 * self.wound
                         - 0.045 * walk * self.phase.sin().powi(2),
                 );
-                if actor.low && clip != Crouch {
-                    p.hip_y = p.hip_y.min(0.76 + 0.16 * smooth(self.pace / 2.0));
-                }
+                // Yield at the knees on braking, then rise from a crouch
+                // without the previous one-frame cap on pelvis height.
+                p.hip_y = p
+                    .hip_y
+                    .min(0.924 - (0.17 - 0.11 * smooth(self.pace / 2.)) * loading);
+                p.hip_y -= 0.069 * self.stop + 0.026 * loading;
+                let swivel = (1. - walk) * smooth(self.pivot.abs() / 0.33);
+                self.turn_phase = (self.turn_phase + turn.abs() * 2.7).rem_euclid(TAU);
                 let mut feet = [[0.0; 3]; 2];
                 for (i, foot) in feet.iter_mut().enumerate() {
                     let sign = if i == 0 { 1.0 } else { -1.0 };
                     let u = (self.phase / TAU + 0.5 * i as f32).fract();
                     let swing = ((u - duty) / (1.0 - duty)).max(0.0);
                     let arc = (PI * swing).sin().powi(2);
-                    let along = stride * walk * (duty * 0.5 - u + smooth(swing));
+                    // Match stance speed through toe-off, then fold the heel under the knee.
+                    // A long flat swing reads as a split leap in the orthographic view.
+                    let arc_weight = (PI * swing).sin().max(0.);
+                    let along = stride
+                        * walk
+                        * (duty * 0.5 - u + smooth(swing))
+                        * (1. - (0.19 + 0.23 * run) * arc_weight);
                     let stance = P2::new(
                         sign * (0.13 + 0.05 * side.abs() * walk),
                         sign * (0.03 + side * 0.16 * walk),
                     );
                     let mut goal = stance.add(self.travel.mul(along));
+                    let mut recovery = 0.;
+                    if actual <= 0.06 {
+                        let neutral = P2::new(0.13 * sign, 0.03 * sign);
+                        goal = neutral;
+                        if let Some((start, feet, lead)) = self.plant {
+                            let [x, y, z] = feet[i];
+                            let u = ((time - start) / 0.175 - if i == lead { 0. } else { 1. })
+                                .clamp(0., 1.);
+                            let from = P2::new(x, z);
+                            goal = from.lerp(neutral, smooth(u));
+                            recovery = (y - 0.075) * (1. - smooth(u))
+                                + (PI * u).sin().max(0.) * (from.dist(neutral) * 0.35).min(0.093);
+                        }
+                    }
                     // Acquire an anchor at a real heel strike, never midway through
                     // a step on load or after the peer changes.
                     let held = actual > 0.06
@@ -293,10 +411,19 @@ impl Driver {
                     } else {
                         self.anchors[i] = None;
                     }
-                    let lift = (0.11 + 0.115 * run)
-                        * arc
-                        * walk
-                        * if i == 0 { 1.0 - 0.65 * hurt } else { 1.0 };
+                    if held && self.landed && u < 0.5 {
+                        self.strike = self.anchors[i];
+                    }
+                    // The toe leaves last, folds under the knee, then clears
+                    // the ground before the heel. No rotation on a planted sole.
+                    let moving = if actual > 0.06 { walk } else { 0. };
+                    p.toe_pitch[i] = arc * moving * (0.38 + run * 0.52) * (TAU * swing).sin();
+                    let lift = recovery
+                        + 0.085 * swivel * (sign * self.turn_phase.sin()).max(0.)
+                        + (0.11 + 0.15 * run)
+                            * arc
+                            * moving
+                            * if i == 0 { 1.0 - 0.65 * hurt } else { 1.0 };
                     *foot = [goal.x, 0.075 + lift, goal.y];
                 }
                 p.contacts = Some(feet);
@@ -435,6 +562,61 @@ mod tests {
             assert!(!d.landed);
         }
         assert!(d.pace < 0.001);
+    }
+    #[test]
+    fn brake_replants_one_boot_at_a_time_and_turn_is_rate_limited() {
+        let (body, inv) = (Body::default(), Inventory::default());
+        for hz in [30, 60, 120] {
+            let mut d = Driver::default();
+            let mut previous = Pose::default();
+            let mut min = 1.0_f32;
+            let mut max = 0.0_f32;
+            for n in 0..hz * 3 {
+                let t = n as f32 / hz as f32;
+                let mut input = seat(&body, &inv, t, P2::new(5.1, 0.));
+                input.at = P2::new(5.1 * t.min(1.), 0.);
+                input.actor.low = (1.48..2.12).contains(&t);
+                input.actor.state = if t < 1. {
+                    AnimState::Run
+                } else if input.actor.low {
+                    AnimState::Crouch
+                } else {
+                    AnimState::Idle
+                };
+                if t >= 1. {
+                    input.actor.speed = 0.;
+                }
+                if t >= 2.25 {
+                    input.facing = -3.1;
+                }
+                let yaw = d.heading;
+                let (_, p) = d.sample(input);
+                let turn = (yaw - d.heading).sin().atan2((yaw - d.heading).cos());
+                assert!(turn.abs() <= 15.001 / hz as f32);
+                // At t=1 the position has just advanced by the final running step.
+                if n == hz + 1 {
+                    let before = previous.contacts.unwrap();
+                    let after = p.contacts.unwrap();
+                    assert!(
+                        (0..2).any(|i| after[i][0] == before[i][0] && after[i][2] == before[i][2])
+                    );
+                    assert!(p.scarf[0] > 0.4);
+                }
+                if n > hz && t < 1.35 {
+                    let f = p.contacts.unwrap();
+                    assert!(f[0][1].min(f[1][1]) <= 0.07501);
+                }
+                if (1.8..2.1).contains(&t) {
+                    min = min.min(p.hip_y);
+                }
+                if t >= 2.6 {
+                    max = max.max(p.hip_y);
+                }
+                previous = p;
+            }
+            assert!(max - min > 0.20);
+            assert!((d.heading + 3.1).abs() < 0.01);
+        }
     }
     #[test]
     fn transition_and_fall_recover_without_popping_at_the_end() {

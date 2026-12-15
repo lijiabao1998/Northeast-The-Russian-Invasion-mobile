@@ -81,6 +81,9 @@ pub struct Pose {
     pub contacts: Option<[[f32;3];2]>,
     pub drift: [f32;2],
     pub hem: f32,
+    /// Trailing movement of the scarf, about the shoulder. Radians.
+    pub scarf: [f32;2],
+    pub toe_pitch: [f32;2],
     pub hip_yaw: f32,
     pub body_x: f32,
     pub body_z: f32,
@@ -522,7 +525,7 @@ fn emit(opts: &FigureOpts, joints:&[Frame;rig::BONES], mut owners:Option<&mut Ve
     let red_cloth = Rgb { r: 0.68, g: 0.12, b: 0.12 };
     let blue_iff = Rgb { r: 0.16, g: 0.56, b: 0.96 };
 
-    let [hips,hem,spine,chest,neck,head,_,_,_,_,_,_,ua_l,la_l,hand_l,ua_r,la_r,hand_r,pack]=*joints;
+    let [hips,hem,spine,chest,neck,head,_,_,_,_,_,_,ua_l,la_l,hand_l,ua_r,la_r,hand_r,pack,scarf]=*joints;
 
     // Pelvis & belted winter waist.
     add_lathe(&mut s, hips, &[(0.12, -0.09), (0.16 * k, -0.02), (0.155 * k, 0.07), (0.135 * k, 0.10)], 1.0, 0.70, 8, pants);
@@ -541,6 +544,16 @@ fn emit(opts: &FigureOpts, joints:&[Frame;rig::BONES], mut owners:Option<&mut Ve
     };
     add_lathe(&mut s, spine, &torso_rings, 1.0, 0.68, 8, coat);
 
+    if opts.role == Role::Civilian {
+        // Back yoke catches light from above in the normal camera.
+        add_box(&mut s,spine,[0.,0.294,-0.113],[0.262,0.086,0.057],coat.mix(fur,0.24));
+        // Storm flap, reinforced pocket welts, and the two seams on a padded parka.
+        let piping = coat.mix(Rgb { r:0.65, g:0.68, b:0.73 },0.18);
+        add_box(&mut s,spine,[0.0,0.205,0.126],[0.023,0.34,0.013],piping);
+        for side in [-1.,1.] {
+            add_box(&mut s,spine,[side*0.111,0.119,0.086],[0.084,0.026,0.032],piping);
+        }
+    }
     end(&s,2);
     add_box(&mut s, chest, [0.0, 0.03, 0.0], [0.40 * k, 0.11, 0.22], coat);
 
@@ -557,6 +570,15 @@ fn emit(opts: &FigureOpts, joints:&[Frame;rig::BONES], mut owners:Option<&mut Ve
         add_box(&mut s, pack, [-0.11, 0.14, -0.15], [0.014, 0.34, 0.014], trim_dark);
         end(&s,18);
     } else {
+        if opts.role == Role::Civilian {
+            end(&s,3);
+            // The knot follows the shoulder. The loose end has its own bone.
+            let wool=red_cloth.mix(fur,0.14);
+            add_box(&mut s,scarf,[0.,-0.178,0.],[0.129,0.38,0.042],wool);
+            add_box(&mut s,scarf,[0.,-0.313,0.],[0.133,0.032,0.047],wool.mix(Rgb{r:1.,g:0.68,b:0.38},0.61));
+            end(&s,19);
+            add_box(&mut s,chest,[-0.09,0.083,-0.091],[0.142,0.104,0.112],wool);
+        }
         // Warm scarf or fur collar.
         let collar = if opts.coat_upgrade { fur } else { red_cloth };
         add_box(&mut s, chest, [0.0, 0.085, 0.04], [0.21, 0.08, 0.20], collar);
@@ -594,6 +616,14 @@ fn emit(opts: &FigureOpts, joints:&[Frame;rig::BONES], mut owners:Option<&mut Ve
         add_lathe(&mut s, head, &[(0.110, 0.108), (0.108, 0.165), (0.072, 0.220), (0.0, 0.238)], 0.98, 1.06, 8, m_helmet);
         add_lathe(&mut s, head, &[(0.114, 0.120), (0.114, 0.155)], 0.98, 1.06, 8, blue_iff);
     } else {
+        // Cheekbones, brows, earflap lining and a visible bridge of the nose
+        // give the face a direction at the closest zoom.
+        let shade = skin.mix(fur,0.30);
+        add_box(&mut s,head,[0.,0.078,0.087],[0.031,0.047,0.034],shade);
+        for side in [-1.,1.] {
+            add_box(&mut s,head,[0.038*side,0.106,0.083],[0.026,0.015,0.013],trim_dark);
+            add_box(&mut s,head,[0.054*side,0.062,0.067],[0.033,0.024,0.016],skin.mix(red_cloth,0.22));
+        }
         // Northeast fur ushanka (雷鋒帽) with earflaps.
         let hat = fur;
         add_lathe(&mut s, head, &[(0.106, 0.12), (0.105, 0.19), (0.068, 0.238), (0.0, 0.248)], 0.98, 1.06, 8, hat);
@@ -613,6 +643,10 @@ fn emit(opts: &FigureOpts, joints:&[Frame;rig::BONES], mut owners:Option<&mut Ve
         add_lathe(&mut s, knee_j, &[(0.056 * k, -SHIN_LEN), (0.066 * k, 0.0)], 1.0, 1.0, 8, pants);
         end(&s,(i+1) as u16);
         add_box(&mut s, foot_j, [0.0, -0.035, 0.04], [0.115, 0.08, 0.23], boot);
+        if opts.role == Role::Civilian {
+            add_box(&mut s,foot_j,[0.0,0.032,0.0],[0.123,0.084,0.127],boot.mix(trim_dark,0.4));
+            add_box(&mut s,foot_j,[0.0,-0.060,0.04],[0.126,0.027,0.23],boot.mix(trim_dark,0.72));
+        }
         end(&s,(i+2) as u16);
     }
 
@@ -625,6 +659,9 @@ fn emit(opts: &FigureOpts, joints:&[Frame;rig::BONES], mut owners:Option<&mut Ve
     }
     end(&s,12);
     add_lathe(&mut s, la_l, &[(0.044 * k, -0.24), (0.050 * k, 0.0)], 1.0, 1.0, 8, arm_col);
+    if opts.role==Role::Civilian {
+        add_box(&mut s,la_l,[0.,-0.211,0.],[0.095,0.048,0.093],trim_dark);
+    }
     end(&s,13);
     add_box(&mut s, hand_l, [0.0, 0.0, 0.0], [0.065, 0.075, 0.085], if opts.coat_upgrade || soldier { trim_dark } else { skin });
     end(&s,14);
@@ -632,6 +669,9 @@ fn emit(opts: &FigureOpts, joints:&[Frame;rig::BONES], mut owners:Option<&mut Ve
     add_lathe(&mut s, ua_r, &[(0.050 * k, -0.27), (0.062 * k, 0.0)], 1.0, 1.0, 8, arm_col);
     end(&s,15);
     add_lathe(&mut s, la_r, &[(0.044 * k, -0.24), (0.050 * k, 0.0)], 1.0, 1.0, 8, arm_col);
+    if opts.role==Role::Civilian {
+        add_box(&mut s,la_r,[0.,-0.211,0.],[0.095,0.048,0.093],trim_dark);
+    }
     end(&s,16);
     let hand_col = if opts.coat_upgrade || soldier { trim_dark } else { skin };
     add_box(&mut s, hand_r, [0.0, 0.0, 0.0], [0.065, 0.075, 0.085], hand_col);

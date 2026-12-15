@@ -29,6 +29,7 @@ use std::collections::{HashMap, HashSet};
 pub(crate) mod motion;
 mod driver;
 pub(crate) mod skin;
+pub(crate) mod snow;
 
 const SPEED_LEVELS: [f32; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
 /// Game hours a real second while days pass at a glance: a day every two seconds.
@@ -265,7 +266,7 @@ pub fn install(app: &mut App, interactive: bool, combat_shots: bool) {
         .init_resource::<ActorPools>()
         .init_resource::<SpeedActionQueue>()
         .add_systems(Startup, setup_play.after(crate::setup))
-        .add_systems(PostStartup, skin::setup)
+        .add_systems(PostStartup, (skin::setup, snow::setup))
         .add_systems(PostUpdate, skin::apply.before(TransformSystems::Propagate));
 
     if interactive {
@@ -881,7 +882,7 @@ pub fn setup_play(
         burst_mesh: meshes.add(to_mesh(&build_prop_soup([1.5, 1.5, 1.5], Rgb { r: 1.0, g: 0.45, b: 0.1 }))),
         soot_mesh: meshes.add(to_mesh(&build_prop_soup([4.8, 0.04, 4.8], Rgb { r: 0.12, g: 0.10, b: 0.09 }))),
         crater_mesh: meshes.add(to_mesh(&build_crater_soup())),
-        track_mesh: meshes.add(to_mesh(&build_prop_soup([0.28, 0.03, 0.50], Rgb { r: 0.52, g: 0.60, b: 0.72 }))),
+        track_mesh: meshes.add(to_mesh(&snow::boot())),
         veh_track_mesh: meshes.add(to_mesh(&build_veh_track_soup())),
         smoke_puff_mesh: meshes.add(to_mesh(&build_smoke_soup())),
         flame_mesh: meshes.add(to_mesh(&build_flame_soup())),
@@ -1971,7 +1972,7 @@ fn barricade_mesh_idx(kind: BarricadeKind) -> usize {
 pub fn sync_actors(
     mut commands: Commands,
     time: Res<Time>,
-    mut smoke_acc: Local<f32>,
+    (mut smoke_acc, surface, walkers): (Local<f32>, Res<snow::Surface>, Query<&skin::Live>),
     heihe: Res<Heihe>,
     play: Res<PlayState>,
     atlas: Res<FigureAtlas>,
@@ -1995,7 +1996,7 @@ pub fn sync_actors(
         if ped.hidden {
             continue;
         }
-        tf.translation = Vec3::new(ped.at.x, 0.0, -ped.at.y);
+        tf.translation = Vec3::new(ped.at.x, surface.at(ped.at), -ped.at.y);
         tf.rotation = Quat::from_rotation_y(ped.facing + std::f32::consts::FRAC_PI_2);
         let anim = if play.sim.alert_stage >= 2 { AnimState::Run } else { AnimState::Walk };
         let variant = 10 + (pa.idx % 5) as u8;
@@ -2506,10 +2507,15 @@ pub fn sync_actors(
                 .with_scale(Vec3::new(1.0, 1.0, fade));
             upsert_pooled(&mut commands, &mut pools.tracks, &mut pool_q, tr.id, atlas.veh_track_mesh.clone(), &mats.matte, tf, &mut seen);
         } else {
-            let side = if tr.id % 2 == 0 { 0.14 } else { -0.14 };
+            // Detailed prints temporarily replace the coarse simulation marker.
+                // On reload the original history is still available, including remote tracks.
+                if tr.by_player && walkers.iter().any(|v| v.trail.covers(tr.at, play.sim.sim_time - tr.age)) {
+                    continue;
+                }
+                let side = if tr.id % 2 == 0 { 0.14 } else { -0.14 };
             let perp = P2::new(-tr.dir.y, tr.dir.x);
             let pos = tr.at.add(perp.mul(side));
-            let tf = Transform::from_xyz(pos.x, 0.025, -pos.y)
+            let tf = Transform::from_xyz(pos.x, surface.at(pos) + 0.009, -pos.y)
                 .with_rotation(Quat::from_rotation_y(yaw + std::f32::consts::FRAC_PI_2))
                 .with_scale(Vec3::new(fade, 1.0, fade));
             upsert_pooled(&mut commands, &mut pools.tracks, &mut pool_q, tr.id, atlas.track_mesh.clone(), &mats.matte, tf, &mut seen);

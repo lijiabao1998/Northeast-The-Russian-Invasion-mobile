@@ -23,6 +23,7 @@ use sim::{
 pub(crate) struct Live {
     slot: Option<usize>,
     driver: Driver,
+    pub(super) trail: super::snow::Trail,
 }
 impl Live {
     pub fn mate(slot: usize) -> Self {
@@ -106,15 +107,23 @@ pub(super) fn setup(
 pub(super) fn apply(
     play: Res<PlayState>,
     skins: Res<Skins>,
-    mut actors: Query<(&mut Live, &SkinnedMesh, &mut Mesh3d, &Visibility)>,
+    mut actors: Query<(Entity, &mut Live, &SkinnedMesh, &mut Mesh3d, &Visibility)>,
+    batch: Res<super::snow::Batch>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    surface: Res<super::snow::Surface>,
+    season: Res<crate::SeasonShown>,
     mut transforms: Query<&mut Transform>,
     mut audio: ResMut<crate::audio::AudioQueue>,
 ) {
     let sim = &play.sim;
-    for (mut view, rig, mut mesh, vis) in &mut actors {
+    let mut marks = sim::soup::Soup::default();
+    let winter = season.0.snow != sim::look::SnowCover::None;
+    for (entity, mut view, rig, mut mesh, vis) in &mut actors {
+        let mut outside = sim.active_interior.is_none();
         let input = if let Some(slot) = view.slot {
             if *vis == Visibility::Hidden {
                 view.driver = Driver::default();
+                view.trail = Default::default();
                 continue;
             }
             let Some(m) = sim
@@ -126,6 +135,7 @@ pub(super) fn apply(
                 continue;
             };
             let s = &m.seat;
+            outside = s.active_interior.is_none();
             Input {
                 id: m.id,
                 at: s.at,
@@ -164,6 +174,14 @@ pub(super) fn apply(
                 cooldown: sim.player_shoot_cd,
             }
         };
+        let (id, at, t, speed, vault) = (
+            input.id,
+            input.at,
+            input.time,
+            input.actor.speed,
+            input.actor.vault,
+        );
+        let alive = input.actor.state != sim::figure::AnimState::Dead;
         let (variant, pose) = view.driver.sample(input);
         if view.slot.is_none() && play.started && view.driver.landed {
             audio.footstep = Some(sim.player_speed > 4.2);
@@ -172,7 +190,45 @@ pub(super) fn apply(
         if mesh.0 != *handle {
             mesh.0 = handle.clone();
         }
-        for (&joint, frame) in rig.joints.iter().zip(rig::joints(opts, &pose)) {
+        let joints = rig::joints(opts, &pose);
+        // Diagnostic stills can place the camera actor away from the simulation.
+        // In live play both local and replicated seats use the same surface and yaw.
+        let mut root = transforms.get_mut(entity).expect("actor transform");
+        if play.started
+            && (root.translation.x - at.x).abs() < 0.001
+            && (root.translation.z + at.y).abs() < 0.001
+        {
+            let facing = view.driver.heading;
+            let contact = view.driver.strike;
+            root.rotation = Quat::from_rotation_y(facing + std::f32::consts::FRAC_PI_2);
+            if outside {
+                root.translation.y = surface.at(at) + super::vault_hop_y(vault);
+            }
+            let head = &joints[5];
+            let rot = Mat3::from_cols_array_2d(&head.rot).transpose();
+            let mouth = root
+                .transform_point(Vec3::from_array(head.pos) + rot * Vec3::new(0., 0.056, 0.097));
+            view.trail.draw(
+                &mut marks,
+                &surface,
+                super::snow::Sample {
+                    id,
+                    at,
+                    t,
+                    mouth,
+                    contact,
+                    speed,
+                    alive,
+                    winter,
+                    outdoors: outside,
+                    on_ground: pose.grounded,
+                    dir: sim::geom::P2::new(facing.cos(), facing.sin()),
+                },
+            );
+        } else {
+            view.trail = Default::default();
+        }
+        for (&joint, frame) in rig.joints.iter().zip(joints) {
             let mut t = transforms
                 .get_mut(joint)
                 .expect("joint lives with its actor");
@@ -181,6 +237,11 @@ pub(super) fn apply(
                 Transform::from_translation(Vec3::from_array(frame.pos))
                     .with_rotation(Quat::from_mat3(&basis).normalize()),
             );
+        }
+    }
+    if let Some(mut mesh) = meshes.get_mut(&batch.0) {
+        if !marks.pos.is_empty() || mesh.count_vertices() > 0 {
+            *mesh = crate::to_mesh(&marks);
         }
     }
 }
