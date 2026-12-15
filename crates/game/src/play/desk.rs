@@ -91,12 +91,14 @@ fn spawn(mut commands: Commands, assets: Res<AssetServer>) {
             Visibility::Hidden,
             Node {
                 position_type: PositionType::Absolute,
-                bottom: Val::Px(if phone() { 39. } else { 66. }),
+                // Stay above the one-line vitals strip. Take the extra room
+                // from the gaps on phones, preserving every button's hit box.
+                bottom: Val::Px(66.),
                 left: Val::Px(0.),
                 width: Val::Px(374.),
                 flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(6.),
-                padding: UiRect::all(Val::Px(10.)),
+                row_gap: Val::Px(if phone() { 3. } else { 6. }),
+                padding: UiRect::axes(Val::Px(10.), Val::Px(if phone() { 5. } else { 10. })),
                 border: UiRect::all(Val::Px(1.)),
                 border_radius: BorderRadius::all(Val::Px(13.)),
                 ..default()
@@ -198,7 +200,9 @@ fn read(
         && !map.is_some_and(|m| m.open)
         && !keys.just_pressed(KeyCode::F9)
         && !keys.just_pressed(KeyCode::KeyM)
-        && !pad.as_deref().is_some_and(|p| p.drawer_open);
+        && !pad
+            .as_deref()
+            .is_some_and(|p| p.drawer_open || p.brief.current().is_some());
     desk.block = desk.open || toggle;
     if !visible {
         if desk.open && s.errands().job.is_some() {
@@ -260,13 +264,12 @@ fn paint(
         return;
     }
     let w = window.width();
-    let width = if phone() {
-        (w - 475.).clamp(300., 388.)
+    let (x, width) = if phone() {
+        crate::touch::household_span(w)
     } else {
-        404.
+        (((w - 404.) * 0.5).max(2.), 404.)
     };
-    let x = ((w - width) * 0.5 - if phone() { 33. } else { 0. }).max(2.);
-    if node.left != Val::Px(x) {
+    if node.left != Val::Px(x) || node.width != Val::Px(width) {
         node.left = Val::Px(x);
         node.width = Val::Px(width)
     }
