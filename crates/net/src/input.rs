@@ -12,6 +12,11 @@ pub fn merge(acc: &mut SimInput, new: &SimInput) {
     acc.sprinting = new.sprinting;
     acc.interact_held = new.interact_held;
     acc.fire_at = new.fire_at;
+    // The height pointed at goes with whichever shot is fired: a rocket pressed
+    // once and not yet used keeps its own.
+    if acc.fire_rpg_at.is_none() || new.fire_rpg_at.is_some() {
+        acc.aim_h = new.aim_h;
+    }
     acc.clock_running = new.clock_running;
 
     acc.interact_just_pressed |= new.interact_just_pressed;
@@ -62,6 +67,7 @@ pub fn held(i: &SimInput) -> SimInput {
         sprinting: i.sprinting,
         interact_held: i.interact_held,
         fire_at: i.fire_at,
+        aim_h: i.aim_h,
         clock_running: i.clock_running,
         ..Default::default()
     }
@@ -71,6 +77,19 @@ pub fn held(i: &SimInput) -> SimInput {
 mod tests {
     use super::*;
     use sim::geom::P2;
+
+    #[test]
+    fn a_rocket_keeps_the_height_it_was_aimed_at() {
+        let mut acc = SimInput::default();
+        merge(&mut acc, &SimInput { fire_rpg_at: Some(P2::new(30.0, 0.0)), aim_h: Some(0.4), ..Default::default() });
+        merge(&mut acc, &SimInput { wish_move: P2::new(0.0, 1.0), ..Default::default() });
+        assert_eq!((acc.fire_rpg_at.is_some(), acc.aim_h), (true, Some(0.4)));
+        merge(&mut acc, &SimInput { fire_at: Some(P2::new(9.0, 0.0)), aim_h: Some(1.0), ..Default::default() });
+        assert_eq!(acc.aim_h, Some(0.4));
+        let mut acc = held(&acc);
+        merge(&mut acc, &SimInput { fire_at: Some(P2::new(9.0, 0.0)), aim_h: Some(1.0), ..Default::default() });
+        assert_eq!(acc.aim_h, Some(1.0));
+    }
 
     #[test]
     fn errands_fire_only_on_the_requested_frame() {

@@ -28,7 +28,7 @@ pub const GAME_PORT: u16 = 47431;
 /// Hosts say they are there with UDP broadcasts to this port.
 pub const BEACON_PORT: u16 = 47432;
 /// Bumped when the messages change; a host and a guest must agree.
-pub const NET_VERSION: u32 = 2; // D2: per-floor fire and the guest's Douse command.
+pub const NET_VERSION: u32 = 3; // D3: rounds in flight, broken vehicles, the height aimed at.
 /// How often the host sends the world.
 pub const FRAMES_PER_SECOND: f64 = 20.0;
 

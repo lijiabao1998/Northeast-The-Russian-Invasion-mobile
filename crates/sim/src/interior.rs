@@ -476,6 +476,17 @@ impl Interior {
 }
 
 impl Interior {
+    /// Where to stand to shoot out, on a storey: by the windows.
+    pub fn posts(&self, floor: u8) -> Vec<P2> {
+        if floor == 0 || self.num_floors <= 1 {
+            return self.firing_spots.clone();
+        }
+        crate::shot::upper_windows(self, crate::walls::Side::Front)
+            .into_iter()
+            .map(|(a, b)| self.to_world((a + b) * 0.5, 0.9))
+            .collect()
+    }
+
     pub fn to_local(&self, p: P2) -> (f32, f32) {
         let d = p.sub(self.origin);
         (d.dot(self.u), d.dot(self.v))
@@ -1113,6 +1124,34 @@ impl Interior {
                     emit_wall(&mut m.static_solid, self.half_w - wing * 0.5, 0.0, wing, 0.26, front_h * 0.65, scorch_col);
                 } else {
                     emit_cut(&mut m.static_solid, Some(WS::Front), 0.0, 0.0, self.half_w * 2.0 + 0.24, 0.26, front_h.min(0.68), wall_col);
+                }
+                // The windows of this storey: the ways out for a shot (crate::shot).
+                // The front is cut low for the camera, so each stands on it as a
+                // frame with its glass; on a wall drawn whole it is set in it.
+                let frame_col = Rgb { r: 0.82, g: 0.84, b: 0.84 };
+                for (side, at_v, inward, wall_h) in [(WS::Front, 0.0, 1.0, front_h.min(0.68)), (WS::Back, self.depth, -1.0, back_h)] {
+                    if side == WS::Front && breached {
+                        continue;
+                    }
+                    for (a, b) in crate::shot::upper_windows(self, side) {
+                        let holed = self.scars.iter().any(|s| {
+                            s.floor == fl && s.side == side && s.open > 0
+                                && crate::walls::cell(self, side, s.cell).is_some_and(|c| c.lo < b && c.hi > a)
+                        });
+                        if holed {
+                            continue;
+                        }
+                        let (cu, span) = ((a + b) * 0.5, b - a);
+                        let sill = if wall_h > 1.5 { 0.95 } else { wall_h + 0.05 };
+                        let face = at_v + inward * if wall_h > 1.5 { 0.16 } else { 0.0 };
+                        let tall = if wall_h > 1.5 { 1.45 } else { 0.95 };
+                        m.window_glass.boxed(self.to_world(cu, face), floor_top + sill, [span, tall, 0.04], yaw, Rgb { r: 0.45, g: 0.62, b: 0.75 });
+                        m.static_solid.boxed(self.to_world(cu, face + inward * 0.06), floor_top + sill - 0.05, [span + 0.20, 0.06, 0.34], yaw, frame_col);
+                        for u in [a, cu, b] {
+                            m.static_solid.boxed(self.to_world(u, face), floor_top + sill, [0.07, tall, 0.09], yaw, frame_col);
+                        }
+                        m.static_solid.boxed(self.to_world(cu, face), floor_top + sill + tall, [span + 0.07, 0.06, 0.09], yaw, frame_col);
+                    }
                 }
                 if two_room {
                     for b in &self.walk_walls {

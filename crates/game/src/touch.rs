@@ -41,7 +41,6 @@ use bevy::{
         touch::{TouchInput, TouchPhase},
         ButtonState, InputSystems,
     },
-    light::NotShadowCaster,
     picking::{
         input::PointerInputSettings,
         pointer::{Location, PointerAction, PointerButton, PointerId, PointerInput},
@@ -50,7 +49,7 @@ use bevy::{
     prelude::*,
     window::{AppLifecycle, PrimaryWindow, WindowRef},
 };
-use sim::{geom::P2, interior::FLOOR_H};
+use sim::geom::P2;
 
 use crate::{
     map_ui::{MapImage, TacticalMap},
@@ -89,7 +88,7 @@ pub(crate) mod brief;
 
 // Keep the stick and all four action columns clear, even at 860 × 480.
 const CARD_LEFT: f32 = STICK_ZONE + 8.0;
-const CARD_RIGHT: f32 = 10.0 + 4.0 * BTN + 3.0 * GAP + 10.0;
+pub(crate) const CARD_RIGHT: f32 = 10.0 + 4.0 * BTN + 3.0 * GAP + 10.0;
 const TOP_RIGHT_TOP: f32 = 20.0;
 
 /// The stick receives touches over its entire patch, including the invisible
@@ -147,7 +146,7 @@ pub fn install(app: &mut App) {
         .add_systems(Update, apply_gestures.before(crate::map_ui::MapUpdate).after(crate::play::step_play))
         .add_systems(Update, save_when_hidden)
         .add_systems(Update, scroll_menus)
-        .add_systems(Update, (show_pad, show_context, move_knob, draw_aim, log_buttons).after(crate::play::step_play))
+        .add_systems(Update, (show_pad, show_context, move_knob, log_buttons).after(crate::play::step_play))
         .add_systems(PostUpdate, stack_hud.after(bevy::ui::UiSystems::Layout));
 }
 
@@ -297,12 +296,37 @@ pub struct TouchAim {
     pub world: Option<P2>,
     /// The soldier the aim follows, if the tap landed on one.
     pub lock: Option<u32>,
+    /// The place on a vehicle the aim follows, if the tap landed on one.
+    pub grip: Option<Grip>,
     /// 开火 is held, or was tapped since the last frame.
     pub fire: bool,
     /// 民兵 was tapped: send one of them to the aim. `play.rs` clears it.
     pub militia: bool,
     /// The aim before the finger now down set it, in case a pinch takes it back.
-    before: Option<(Option<P2>, Option<u32>)>,
+    before: Option<(Option<P2>, Option<u32>, Option<Grip>)>,
+}
+
+/// A place on a vehicle: the track, the tail, the turret, wherever the finger was.
+#[derive(Clone, Copy, Debug)]
+pub struct Grip {
+    pub id: u32,
+    /// From its middle, along the hull and to its left, metres.
+    on: P2,
+    pub h: f32,
+}
+
+impl Grip {
+    fn new(t: &sim::survival::TankUnit, at: P2, h: f32) -> Grip {
+        let d = at.sub(t.at);
+        let (s, c) = t.hull_yaw.sin_cos();
+        Grip { id: t.id, on: P2::new(d.x * c + d.y * s, d.y * c - d.x * s), h }
+    }
+
+    /// Where it is now.
+    fn at(&self, t: &sim::survival::TankUnit) -> P2 {
+        let (s, c) = t.hull_yaw.sin_cos();
+        t.at.add(P2::new(self.on.x * c - self.on.y * s, self.on.x * s + self.on.y * c))
+    }
 }
 
 /// The keys the stick presses: up, down, left and right of the screen, the way
@@ -402,10 +426,6 @@ struct Drawer;
 
 #[derive(Component)]
 struct InDrawer;
-
-/// The ring on the ground where the aim is.
-#[derive(Component)]
-struct AimRing;
 
 /// The row of the game's own keys in the top right corner.
 #[derive(Component)]
@@ -1045,9 +1065,10 @@ fn apply_gestures(
     let tap = gest.map_tap.take();
     let ended = gest.ended.take();
     if std::mem::take(&mut gest.undo_aim) {
-        if let Some((world, lock)) = aim.before.take() {
+        if let Some((world, lock, grip)) = aim.before.take() {
             aim.world = world;
             aim.lock = lock;
+            aim.grip = grip;
             info!("NEAIM undone by a pinch");
         }
     }
@@ -1125,6 +1146,7 @@ fn press_keys(
 fn resolve_aim(
     mut pad: ResMut<TouchPad>,
     mut aim: ResMut<TouchAim>,
+    heihe: Res<crate::Heihe>,
     play: Option<Res<PlayState>>,
     screen: Option<Res<MenuScreen>>,
     map: Option<Res<TacticalMap>>,
@@ -1133,7 +1155,7 @@ fn resolve_aim(
     let tap = pad.aim_screen.take();
     let stick_began = std::mem::take(&mut pad.stick_began);
     if std::mem::take(&mut pad.aim_began) {
-        aim.before = Some((aim.world, aim.lock));
+        aim.before = Some((aim.world, aim.lock, aim.grip));
     }
     aim.fire = !pad.fire_fingers.is_empty() || std::mem::take(&mut pad.fire_tap);
     if std::mem::take(&mut pad.militia_tap) {
@@ -1147,6 +1169,7 @@ fn resolve_aim(
         if !play.started {
             aim.world = None;
             aim.lock = None;
+            aim.grip = None;
         }
         return;
     }
@@ -1154,25 +1177,35 @@ fn resolve_aim(
 
     if let (Some(at), false, Some(eye)) = (tap, map_open, eye) {
         if !SPEED_BAR.contains(at) {
-            if let Some(ground) = crate::play::ground_at(eye.0, eye.1, at) {
-                match soldier_near(&play.sim, ground, LOCK_REACH) {
-                    Some((id, there)) => {
-                        aim.lock = Some(id);
-                        aim.world = Some(there);
-                    }
-                    None => {
-                        aim.lock = None;
-                        aim.world = Some(ground);
-                    }
+            // On a vehicle, or on a soldier, or near enough to a vehicle.
+            let on = crate::gunnery::pointed_at(&play.sim, &heihe.ground, eye.0, eye.1, at, false);
+            if let Some(on) = on {
+                aim.lock = None;
+                aim.grip = None;
+                let man = if on.vehicle.is_none() { soldier_near(&play.sim, on.at, LOCK_REACH) } else { None };
+                let wheel = match (on.vehicle, man) {
+                    (None, None) => crate::gunnery::pointed_at(&play.sim, &heihe.ground, eye.0, eye.1, at, true).filter(|p| p.vehicle.is_some()),
+                    (Some(_), _) => Some(on),
+                    _ => None,
+                };
+                if let Some((id, there)) = man {
+                    aim.lock = Some(id);
+                    aim.world = Some(there);
+                } else if let Some((p, t)) = wheel.and_then(|p| play.sim.tanks.iter().find(|t| Some(t.id) == p.vehicle).map(|t| (p, t))) {
+                    aim.grip = Some(Grip::new(t, p.at, p.h.unwrap_or(0.95)));
+                    aim.world = Some(p.at);
+                } else {
+                    aim.world = Some(on.at);
                 }
-                let w = aim.world.unwrap_or(ground);
-                match aim.lock {
-                    Some(id) => info!("NEAIM at={:.1},{:.1} lock={id}", w.x, w.y),
-                    None => info!("NEAIM at={:.1},{:.1} lock=none", w.x, w.y),
+                let w = aim.world.unwrap_or(on.at);
+                match (aim.lock, aim.grip) {
+                    (Some(id), _) => info!("NEAIM at={:.1},{:.1} lock={id}", w.x, w.y),
+                    (None, Some(g)) => info!("NEAIM at={:.1},{:.1} lock=vehicle{} h={:.1}", w.x, w.y, g.id, g.h),
+                    (None, None) => info!("NEAIM at={:.1},{:.1} lock=none", w.x, w.y),
                 }
             }
         }
-    } else if stick_began && aim.lock.is_none() {
+    } else if stick_began && aim.lock.is_none() && aim.grip.is_none() {
         // Setting off again: a point on the ground was for where you stood.
         aim.world = None;
     }
@@ -1183,6 +1216,16 @@ fn resolve_aim(
             Some(s) => aim.world = Some(s.at),
             None => {
                 aim.lock = None;
+                aim.world = None;
+                info!("NEAIM cleared");
+            }
+        }
+    }
+    if let Some(g) = aim.grip {
+        match play.sim.tanks.iter().find(|t| t.id == g.id && t.hp > 0.0) {
+            Some(t) => aim.world = Some(g.at(t)),
+            None => {
+                aim.grip = None;
                 aim.world = None;
                 info!("NEAIM cleared");
             }
@@ -1391,54 +1434,6 @@ fn scroll_menus(
 fn move_knob(pad: Res<TouchPad>, mut knob: Single<&mut UiTransform, With<StickKnob>>) {
     let next = Val2::px(pad.stick.x, pad.stick.y);
     if knob.translation != next { knob.translation = next; }
-}
-
-/// A ring on the ground where the aim is: cyan on a spot, red on a soldier. Not
-/// white, which the militia stand on, nor amber, which vanished under the
-/// streetlights on the emulator.
-#[allow(clippy::too_many_arguments)]
-fn draw_aim(
-    mut commands: Commands,
-    aim: Res<TouchAim>,
-    play: Option<Res<PlayState>>,
-    screen: Option<Res<MenuScreen>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut ring: Query<(&mut Transform, &mut Visibility, &mut MeshMaterial3d<StandardMaterial>), With<AimRing>>,
-    mut colours: Local<Option<(Handle<StandardMaterial>, Handle<StandardMaterial>)>>,
-) {
-    let (spot, soldier) = colours
-        .get_or_insert_with(|| {
-            let mat = |c: Color| StandardMaterial { base_color: c, unlit: true, alpha_mode: AlphaMode::Blend, ..default() };
-            (materials.add(mat(Color::srgba(0.30, 0.92, 1.0, 0.95))), materials.add(mat(Color::srgba(1.0, 0.22, 0.16, 0.95))))
-        })
-        .clone();
-    let Ok((mut tf, mut vis, mut mat)) = ring.single_mut() else {
-        commands.spawn((
-            AimRing,
-            Mesh3d(meshes.add(Torus::new(0.68, 0.95))),
-            MeshMaterial3d(spot),
-            Transform::default(),
-            Visibility::Hidden,
-            NotShadowCaster,
-        ));
-        return;
-    };
-    let playing = screen.as_deref().is_none_or(|s| *s == MenuScreen::Playing);
-    let (Some(play), Some(at), true) = (play, aim.world, playing) else {
-        *vis = Visibility::Hidden;
-        return;
-    };
-    let floor = aim
-        .lock
-        .and_then(|id| play.sim.squads.iter().flat_map(|g| g.men.iter()).find(|s| s.id == id))
-        .map_or(0, |s| s.floor);
-    tf.translation = Vec3::new(at.x, floor as f32 * FLOOR_H + 0.06, -at.y);
-    *vis = Visibility::Inherited;
-    let want = if aim.lock.is_some() { soldier } else { spot };
-    if mat.0 != want {
-        mat.0 = want;
-    }
 }
 
 /// After the screen changes and has been still for half a second, log where its

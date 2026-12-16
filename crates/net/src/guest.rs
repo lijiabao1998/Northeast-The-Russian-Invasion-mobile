@@ -236,6 +236,7 @@ fn add_fx(into: &mut TickOutput, fx: &TickOutput) {
     into.tracers.extend(fx.tracers.iter().cloned());
     into.explosions.extend(fx.explosions.iter().cloned());
     into.breaks.extend(fx.breaks.iter().cloned());
+    into.impacts.extend(fx.impacts.iter().cloned());
     into.mortar_whistle |= fx.mortar_whistle;
     into.shout_stoy |= fx.shout_stoy;
     into.door_breach_thud |= fx.door_breach_thud;

@@ -12,10 +12,21 @@ use crate::forces::{exposure, Forces, Gait, Light, TIME_SCALE};
 use crate::geom::{hash01, nearest_on_segment, P2};
 use crate::interior::{build_interiors, DoorStyle, Interior, InteriorKind, RoomZone, FLOOR_H};
 use crate::look::Rgb;
+use crate::armour::{Charge, Hit};
+use crate::ballistics::{By, Load};
+use crate::shot::{Kind, Spot, MUZZLE_M};
 use crate::walk::Ground;
 use std::collections::BTreeSet;
 
+#[path = "rounds.rs"]
+mod rounds;
+#[path = "strike.rs"]
+mod strike;
+pub use rounds::{Aim, Bar, ImpactFx, ImpactKind};
+
 pub const START_HOUR: f32 = 16.0;
+/// How high a vehicle's gun is over the street, metres.
+const TURRET_M: f32 = 1.9;
 pub const CROSSING_HOUR: f32 = 17.0 + 36.0 / 60.0;
 pub const BLACKOUT_HOUR: f32 = 19.5;
 pub const HEAT_OFF_HOUR: f32 = 21.0;
@@ -838,6 +849,9 @@ pub struct VehicleWreck {
     pub hull_yaw: f32,
     pub turret_yaw: f32,
     pub smoke_ttl: f32,
+    /// How it ended (crate::armour): the turret off, burnt out, left standing.
+    #[serde(default)]
+    pub ending: crate::armour::Ending,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -1019,6 +1033,9 @@ pub struct TankUnit {
     pub salvo_left: u8,
     /// Seconds it has wanted to move and could not.
     pub stuck_t: f32,
+    /// What is broken in it (crate::armour).
+    #[serde(default)]
+    pub hurt: crate::armour::Hurt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1182,6 +1199,8 @@ pub struct Seat {
     pub warned_thirst: bool,
     pub warned_river: bool,
     pub last_track: P2,
+    #[serde(default)]
+    pub sway: f32,
 }
 
 impl Default for Seat {
@@ -1228,6 +1247,7 @@ impl Default for Seat {
             warned_thirst: false,
             warned_river: false,
             last_track: P2::new(0.0, 0.0),
+            sway: 0.0,
         }
     }
 }
@@ -1288,12 +1308,19 @@ pub struct TracerFx {
     pub from: [f32; 3],
     pub to: [f32; 3],
     pub friendly: bool,
+    /// The piece of its way that starts at the gun: one shot has one of these.
+    pub muzzle: bool,
+    /// A rocket, with its motor burning.
+    pub rocket: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ExplosionFx {
     pub at: P2,
     pub radius: f32,
+    /// How high over the street it went off, metres.
+    #[serde(default)]
+    pub h: f32,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1313,6 +1340,9 @@ pub struct TickOutput {
     /// Walls, doors and furniture that broke this step (crate::walls).
     #[serde(default)]
     pub breaks: Vec<crate::walls::BreakFx>,
+    /// Where rounds met something this step.
+    #[serde(default)]
+    pub impacts: Vec<ImpactFx>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -1358,6 +1388,10 @@ pub struct SimInput {
     /// Commands from the 「家」 panel (crate::home), in the order given.
     #[serde(default)]
     pub home: Vec<crate::home::HomeCmd>,
+    /// The height `fire_at` (or the rocket's target) is pointed at, when it is on
+    /// something that stands up from the street: a vehicle's turret, its tracks.
+    #[serde(default)]
+    pub aim_h: Option<f32>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -1540,6 +1574,12 @@ pub struct WorldSim {
     /// when the world first steps; never saved.
     #[serde(skip)]
     pub beyond: Vec<crate::walls::RoomBeyond>,
+    /// How unsteady the player's aim is: 0 settled, 1 walking (crate::ballistics).
+    #[serde(default)]
+    pub player_sway: f32,
+    /// Rounds on their way.
+    #[serde(default)]
+    pub rounds: Vec<crate::ballistics::Round>,
 }
 
 const PED_COATS: [Rgb; 5] = [
@@ -1759,6 +1799,8 @@ impl WorldSim {
             seat_id: 0,
             seat_hit: [false; 4],
             beyond: Vec::new(),
+            player_sway: 0.0,
+            rounds: Vec::new(),
             purse: Default::default(),
             market: Default::default(),
             people: Default::default(),
@@ -1832,10 +1874,10 @@ impl WorldSim {
         };
         let name = self.militia[i].name;
         if let Some(intr) = self.interiors.iter().find(|it| it.contains(dest)) {
+            let m = &self.militia[i];
             let spot = intr
-                .firing_spots
-                .iter()
-                .copied()
+                .posts(if intr.contains(m.at) { m.floor } else { 0 })
+                .into_iter()
                 .min_by(|a, b| a.dist(dest).total_cmp(&b.dist(dest)))
                 .unwrap_or(dest);
             self.militia[i].order = MilitiaOrder::Garrison(spot);
@@ -3578,6 +3620,7 @@ impl WorldSim {
 
         // 5. Pedestrians, combat, autonomous militia & active grenades.
         self.step_pedestrians(city, ground, dt);
+        self.settle_aim(dt);
         self.step_combat_actions(city, ground, forces, input, &mut out);
         // 5b. The other players' turns of steps 2 to 5 (co-op).
         if !self.mates.is_empty() {
@@ -3596,6 +3639,8 @@ impl WorldSim {
             self.step_squads_for_mates(city, ground, forces, dt, &mut out);
         }
         self.step_grenades(forces, dt, &mut out);
+        // 6b. The rounds in the air, everyone's.
+        self.step_rounds(forces, dt, &mut out);
         if self.dead {
             return out;
         }
@@ -3818,6 +3863,7 @@ impl WorldSim {
         swap(&mut self.warned_thirst, &mut s.warned_thirst);
         swap(&mut self.warned_river, &mut s.warned_river);
         swap(&mut self.last_player_track, &mut s.last_track);
+        swap(&mut self.player_sway, &mut s.sway);
     }
 
     /// A new mate's seat, or a fallen one's when they get up: beside the host, on
@@ -3911,6 +3957,8 @@ impl WorldSim {
     fn settle_mate_out(&mut self, k: usize, mo: TickOutput, out: &mut TickOutput) {
         out.tracers.extend(mo.tracers);
         out.explosions.extend(mo.explosions);
+        out.breaks.extend(mo.breaks);
+        out.impacts.extend(mo.impacts);
         out.mortar_whistle |= mo.mortar_whistle;
         out.shout_stoy |= mo.shout_stoy;
         out.door_breach_thud |= mo.door_breach_thud;
@@ -3949,6 +3997,7 @@ impl WorldSim {
                 if !self.life_step(&input, dt, ground) && !self.errands().bike.riding {
                     self.step_interactions(&input, dt, &mut mo);
                 }
+                self.settle_aim(dt);
                 self.step_combat_actions(city, ground, forces, &input, &mut mo);
             }
             self.toggle_seat(k);
@@ -4167,7 +4216,7 @@ impl WorldSim {
         }
     }
 
-    fn push_wreck(&mut self, dead: TankUnit) {
+    fn push_wreck(&mut self, dead: TankUnit, ending: crate::armour::Ending) {
         if self.wrecks.len() >= 24 {
             let drop_n = self.wrecks.len() - 23;
             self.wrecks.drain(0..drop_n);
@@ -4178,9 +4227,12 @@ impl WorldSim {
             at: dead.at,
             hull_yaw: dead.hull_yaw,
             turret_yaw: dead.turret_yaw,
-            smoke_ttl: 120.0,
+            smoke_ttl: if ending == crate::armour::Ending::Left { 0.0 } else { 120.0 },
+            ending,
         });
-        self.push_smoke_cloud(dead.at, 4.5, 16.0, true);
+        if ending != crate::armour::Ending::Left {
+            self.push_smoke_cloud(dead.at, 4.5, 16.0, true);
+        }
     }
 
     pub fn nearest_enterable_door(&self, p: P2, max_dist: f32) -> Option<(usize, P2, P2)> {
@@ -5574,11 +5626,10 @@ impl WorldSim {
             let idx = self.next_militia_idx % self.militia.len();
             self.next_militia_idx += 1;
             let at = self.player_at;
+            let on = self.militia[idx].floor;
             let garrison_spot = self.active_interior.and_then(|i_idx| {
-                self.interiors[i_idx]
-                    .firing_spots
-                    .get(idx % self.interiors[i_idx].firing_spots.len().max(1))
-                    .copied()
+                let posts = self.interiors[i_idx].posts(on);
+                posts.get(idx % posts.len().max(1)).copied()
             });
             let (name, mode_tag) = {
                 let m = &mut self.militia[idx];
@@ -5643,26 +5694,15 @@ impl WorldSim {
                     }
                     self.mark_hands(w.uses_ammo());
                     self.player_shoot_cd = w.cooldown();
-                    let dir = target.sub(self.player_at).norm();
-                    let yaw = if dir.len() > 0.05 { dir.y.atan2(dir.x) } else { self.player_facing };
-                    self.player_facing = yaw;
-                    let range = w.range();
-                    let ray_end = self.player_at.add(P2::new(yaw.cos(), yaw.sin()).mul(range));
-                    let from_y = self.player_floor as f32 * FLOOR_H + 1.35;
-
-                    if let Some(i_idx) = self.active_interior {
-                        if !self.interiors[i_idx].contains(target) {
-                            self.interiors[i_idx].curtains_closed = false;
-                            let mid = self.player_at.lerp(ray_end, 0.14);
-                            self.shatter_windows_near(mid, 5.5, out);
-                        }
-                    }
-
                     if w == PrimaryWeapon::EwJammer {
+                        let dir = target.sub(self.player_at).norm();
+                        let yaw = if dir.len() > 0.05 { dir.y.atan2(dir.x) } else { self.player_facing };
+                        self.player_facing = yaw;
+                        let range = w.range();
+                        let from_y = self.player_floor as f32 * FLOOR_H + 1.35;
                         // Electronic-warfare drone gun knocks out radio Recon Drones, radio FPVs & Lancets!
                         let mut jam_pt = self.player_at.add(P2::new(yaw.cos(), yaw.sin()).mul(35.0));
                         let mut jam_y = 6.0;
-                        let mut jammed_any = false;
                         if self.drone.active
                             && self.drone.at.dist(self.player_at) <= range
                             && in_arc(yaw, self.player_at, self.drone.at, 32.0)
@@ -5670,7 +5710,6 @@ impl WorldSim {
                             self.drone.active = false;
                             jam_pt = self.drone.at;
                             jam_y = self.drone.altitude;
-                            jammed_any = true;
                             self.say("电磁干扰命中！俄军侦察无人机失控坠毁！", "Recon drone jammed out of sky!");
                         }
                         if let Some(fpv) = &self.fpv {
@@ -5681,7 +5720,6 @@ impl WorldSim {
                                     self.say("抗干扰光纤 FPV 免疫电磁波！快按 N 切 Saiga-12 霰弹或步枪打下它！", "Fibre-optic FPV immune to EW! Shoot it with Saiga-12!");
                                 } else {
                                     self.fpv = None;
-                                    jammed_any = true;
                                     self.say("反制成功！无线电 FPV 无人机被电磁压制坠落！", "Radio FPV jammed!");
                                 }
                             }
@@ -5691,7 +5729,6 @@ impl WorldSim {
                                 jam_pt = lan.at;
                                 jam_y = lan.height;
                                 self.lancet = None;
-                                jammed_any = true;
                                 self.say("电磁干扰击落「柳叶刀-3」巡飞弹！", "Lancet-3 loitering munition jammed!");
                             }
                         }
@@ -5699,289 +5736,33 @@ impl WorldSim {
                             from: [self.player_at.x, from_y, -self.player_at.y],
                             to: [jam_pt.x, jam_y, -jam_pt.y],
                             friendly: true,
+                            muzzle: true,
+                            rocket: false,
                         });
-                        let _ = jammed_any;
                     } else {
-                        // Shoot down aerial drones first if inside aim ray (or shotgun 22° cone).
-                        let is_shotgun = w == PrimaryWeapon::Saiga12;
-                        let mut hit_air = false;
-                        if self.drone.active
-                            && self.drone.at.dist(self.player_at) <= range
-                            && ((is_shotgun && in_arc(yaw, self.player_at, self.drone.at, 22.0))
-                                || nearest_on_segment(self.drone.at, self.player_at, ray_end).dist(self.drone.at) < 3.6)
-                        {
-                            out.tracers.push(TracerFx {
-                                from: [self.player_at.x, from_y, -self.player_at.y],
-                                to: [self.drone.at.x, self.drone.altitude, -self.drone.at.y],
-                                friendly: true,
-                            });
-                            self.drone.active = false;
-                            hit_air = true;
-                            self.say("击落高空俄军侦察无人机！", "Shot down Russian recon drone!");
-                        }
-                        if let Some(fpv) = &self.fpv {
-                            if fpv.at.dist(self.player_at) <= range
-                                && ((is_shotgun && in_arc(yaw, self.player_at, fpv.at, 24.0))
-                                    || nearest_on_segment(fpv.at, self.player_at, ray_end).dist(fpv.at) < 3.5)
-                            {
-                                out.tracers.push(TracerFx {
-                                    from: [self.player_at.x, from_y, -self.player_at.y],
-                                    to: [fpv.at.x, fpv.height, -fpv.at.y],
-                                    friendly: true,
-                                });
-                                self.fpv = None;
-                                hit_air = true;
-                                self.say("凌空击碎来袭 FPV 自杀无人机！", "Shot down incoming FPV drone!");
-                            }
-                        }
-                        if let Some(lan) = &self.lancet {
-                            if lan.at.dist(self.player_at) <= range
-                                && ((is_shotgun && in_arc(yaw, self.player_at, lan.at, 22.0))
-                                    || nearest_on_segment(lan.at, self.player_at, ray_end).dist(lan.at) < 3.5)
-                            {
-                                out.tracers.push(TracerFx {
-                                    from: [self.player_at.x, from_y, -self.player_at.y],
-                                    to: [lan.at.x, lan.height, -lan.at.y],
-                                    friendly: true,
-                                });
-                                self.lancet = None;
-                                hit_air = true;
-                                self.say("击落来袭「柳叶刀-3」巡飞弹！", "Shot down Lancet-3!");
-                            }
-                        }
-
-                        if !hit_air {
-                            if self.gunfire_reveal_timer <= 0.0 && self.under_fire_for > 0.0 {
-                                self.add_suspicion("fired_at_troops", 1.0);
-                            }
-                            self.gunfire_reveal_timer = 5.5;
-                            let mut hit_pt = ray_end;
-                            let mut hit_floor = 0u8;
-                            let mut hit_soldier: Option<(usize, usize)> = None;
-                            let mut hit_tank: Option<usize> = None;
-                            let mut best_t = f32::MAX;
-
-                            for (ti, t) in self.tanks.iter().enumerate() {
-                                if t.hp <= 0.0
-                                    || t.faction == Faction::Pla
-                                    || !ground.clear_shot_from_interior(&self.interiors, self.active_interior, self.player_at, t.at)
-                                {
-                                    continue;
-                                }
-                                let q = nearest_on_segment(t.at, self.player_at, ray_end);
-                                let d_ray = q.dist(t.at);
-                                let dist = q.dist(self.player_at);
-                                if d_ray < 2.3 && dist < best_t {
-                                    best_t = dist;
-                                    hit_pt = t.at;
-                                    hit_floor = 0;
-                                    hit_tank = Some(ti);
-                                }
-                            }
-
-                            for (gi, g) in self.squads.iter().enumerate() {
-                                for (si, s) in g.men.iter().enumerate() {
-                                    if s.hp <= 0.0 {
-                                        continue;
-                                    }
-                                    let los_ok = if s.floor == self.player_floor
-                                        && self.interiors.iter().any(|it| it.contains(self.player_at) && it.contains(s.at))
-                                    {
-                                        true
-                                    } else if s.floor != self.player_floor
-                                        && self.interiors.iter().any(|it| it.contains(self.player_at) && it.contains(s.at) && it.is_slab_intact(self.player_floor.max(s.floor), s.at))
-                                    {
-                                        false
-                                    } else {
-                                        ground.clear_shot_from_interior(&self.interiors, self.active_interior, self.player_at, s.at)
-                                    };
-                                    if !los_ok {
-                                        continue;
-                                    }
-                                    let q = nearest_on_segment(s.at, self.player_at, ray_end);
-                                    let t = q.dist(self.player_at);
-                                    let hit_w = if is_shotgun { 2.6 } else { 1.15 };
-                                    if q.dist(s.at) < hit_w && t < best_t {
-                                        best_t = t;
-                                        hit_pt = s.at;
-                                        hit_floor = s.floor;
-                                        hit_soldier = Some((gi, si));
-                                        hit_tank = None;
-                                    }
-                                }
-                            }
-                            if let Some((gi, si)) = hit_soldier {
-                                let dist = self.player_at.dist(hit_pt);
-                                let light = light_at(city, self.hour, self.blackout, false, self.player_at, &self.fire_barrels);
-                                let w_mul = match w {
-                                    PrimaryWeapon::Qbu191 => 1.35,
-                                    PrimaryWeapon::Qbz191 => 1.10,
-                                    PrimaryWeapon::Ak74m => 1.05,
-                                    PrimaryWeapon::Pkm => 0.85,
-                                    PrimaryWeapon::Saiga12 => if dist <= 18.0 { 1.35 } else { 0.35 },
-                                    PrimaryWeapon::EwJammer => 0.0,
-                                };
-                                let move_mul = if self.player_gait != Gait::Still { 0.65 } else { 1.0 };
-                                let dark_mul = if light == Light::NightDark && !self.flashlight_on { 0.65 } else { 1.0 };
-                                let fog_fl_mul = if self.flashlight_on && self.fog_density >= 0.35 && dist <= 26.0 { 1.12 } else { 1.0 };
-                                let cover_mul = if self.squads[gi].men[si].in_cover { 0.55 } else { 1.0 };
-                                let chance = (forces.hit_chance(dist) * w_mul * move_mul * dark_mul * fog_fl_mul * cover_mul).clamp(0.05, 0.88);
-                                let roll = self.next_rand(17);
-                                let spread_roll = self.next_rand(18);
-                                if roll < chance {
-                                    out.tracers.push(TracerFx {
-                                        from: [self.player_at.x, from_y, -self.player_at.y],
-                                        to: [hit_pt.x, hit_floor as f32 * FLOOR_H + 1.2, -hit_pt.y],
-                                        friendly: true,
-                                    });
-                                    let dmg = if is_shotgun { 56.0 } else { w.damage() };
-                                    self.damage_soldier(gi, si, dmg);
-                                } else {
-                                    let miss_pt = hit_pt.add(P2::new((roll - 0.5) * 3.4, (spread_roll - 0.5) * 3.4));
-                                    out.tracers.push(TracerFx {
-                                        from: [self.player_at.x, from_y, -self.player_at.y],
-                                        to: [miss_pt.x, hit_floor as f32 * FLOOR_H + 1.2, -miss_pt.y],
-                                        friendly: true,
-                                    });
-                                }
-                                self.alert_squads_near(hit_pt, self.player_at, forces);
-                            } else {
-                                out.tracers.push(TracerFx {
-                                    from: [self.player_at.x, from_y, -self.player_at.y],
-                                    to: [hit_pt.x, hit_floor as f32 * FLOOR_H + 1.2, -hit_pt.y],
-                                    friendly: true,
-                                });
-                                if let Some(ti) = hit_tank {
-                                    let kind = self.tanks[ti].kind;
-                                    if kind.is_heavy_armor() {
-                                        self.say(
-                                            &format!("轻武器在 {} 复合装甲上跳弹！按 F 切重型反坦(HJ-12/PF-98/RPG)或高楼抛 V 燃烧瓶！", kind.label()),
-                                            "Small arms ricocheted! Use AT weapon (F) or Molotov (V)!",
-                                        );
-                                    } else {
-                                        let chip = if w == PrimaryWeapon::Qbu191 { 15.0 } else { 7.5 };
-                                        self.tanks[ti].hp = (self.tanks[ti].hp - chip).max(0.0);
-                                        if self.tanks[ti].hp <= 0.0 {
-                                            let dead = self.tanks.remove(ti);
-                                            let pos = dead.at;
-                                            self.push_wreck(dead);
-                                            out.explosions.push(ExplosionFx { at: pos, radius: 5.0 });
-                                            self.say(&format!("轻武器穿透击毁了 {}！", kind.label()), "Light vehicle knocked out!");
-                                        }
-                                    }
-                                    self.alert_squads_near(hit_pt, self.player_at, forces);
-                                } else {
-                                    self.alert_squads_near(self.player_at, self.player_at, forces);
-                                }
-                            }
-                        }
+                        let light = light_at(city, self.hour, self.blackout, false, self.player_at, &self.fire_barrels);
+                        self.fire_gun(ground, forces, light, target, input.aim_h, out);
                     }
                 }
             }
         }
 
         if let Some(target) = input.fire_rpg_at {
-            let mut chosen_at = self.inv.active_at;
-            if self.inv.at_ammo(chosen_at) == 0 {
-                if let Some(&avail) = AtWeapon::ALL.iter().find(|&&a| self.inv.at_ammo(a) > 0) {
-                    chosen_at = avail;
-                    self.inv.active_at = avail;
-                }
-            }
-            if self.inv.at_ammo(chosen_at) > 0 && self.player_shoot_cd <= 0.0 {
-                self.inv.consume_at(chosen_at);
-                self.mark_hands(true);
-                self.player_shoot_cd = 0.72;
-                let dir = target.sub(self.player_at).norm();
-                if dir.len() > 0.05 {
-                    self.player_facing = dir.y.atan2(dir.x);
-                }
-                let max_d = if chosen_at == AtWeapon::Hj12 {
-                    target.dist(self.player_at).clamp(4.0, 120.0)
-                } else {
-                    target.dist(self.player_at).clamp(4.0, 82.0)
-                };
-                let mut impact = self.player_at.add(dir.mul(max_d));
-                let mut impact_floor = 0u8;
-                let mut direct_tank: Option<usize> = None;
-                let mut best_t = f32::MAX;
-                for (ti, t) in self.tanks.iter().enumerate() {
-                    if t.hp <= 0.0 || t.faction == Faction::Pla {
-                        continue;
-                    }
-                    if chosen_at.is_top_attack() {
-                        // HJ-12 locks onto closest enemy armored vehicle near cursor within 22m!
-                        let cd = t.at.dist(target);
-                        if cd <= 22.0 && cd < best_t && self.player_at.dist(t.at) <= 125.0 {
-                            best_t = cd;
-                            impact = t.at;
-                            direct_tank = Some(ti);
-                        }
-                    } else {
-                        let q = nearest_on_segment(t.at, self.player_at, impact);
-                        let dist = q.dist(self.player_at);
-                        if q.dist(t.at) < 2.8
-                            && dist < best_t
-                            && ground.clear_shot_from_interior(&self.interiors, self.active_interior, self.player_at, t.at)
-                        {
-                            best_t = dist;
-                            impact = t.at;
-                            direct_tank = Some(ti);
-                        }
+            if self.inv.total_at_ammo() > 0 {
+                if self.player_shoot_cd <= 0.0 {
+                    let light = light_at(city, self.hour, self.blackout, false, self.player_at, &self.fire_barrels);
+                    if self.fire_rocket(ground, forces, light, target, input.aim_h, out) {
+                        self.player_shoot_cd = 0.72;
                     }
                 }
-                if direct_tank.is_none()
-                    && self.player_floor > 0
-                    && self.active_interior.is_some_and(|i| self.interiors[i].contains(target))
-                {
-                    impact_floor = self.player_floor;
-                }
-                let origin_y = self.player_floor as f32 * FLOOR_H + if chosen_at.is_top_attack() { 3.8 } else { 1.45 };
-                if let Some(i_idx) = self.active_interior {
-                    if !self.interiors[i_idx].contains(impact) {
-                        self.interiors[i_idx].curtains_closed = false;
-                        self.shatter_windows_near(self.player_at.lerp(impact, 0.14), 5.5, out);
-                    }
-                }
-                out.tracers.push(TracerFx {
-                    from: [self.player_at.x, origin_y, -self.player_at.y],
-                    to: [impact.x, impact_floor as f32 * FLOOR_H + 1.0, -impact.y],
-                    friendly: true,
-                });
-                out.tank_cannon = true;
-                if let Some(ti) = direct_tank {
-                    self.tanks[ti].hp -= chosen_at.direct_tank_dmg();
-                }
-                if chosen_at == AtWeapon::RpoShmel {
-                    self.add_fire(impact, THERMOBARIC_FIRE_S);
-                }
-                let wall = crate::walls::weapon_mul(match chosen_at {
-                    AtWeapon::Rpg7 => "rpg7",
-                    AtWeapon::Pf98 => "pf98",
-                    AtWeapon::Hj12 => "hj12",
-                    AtWeapon::RpoShmel => "shmel",
-                });
-                self.explode_on_walls(
-                    impact,
-                    impact_floor,
-                    chosen_at.radius(),
-                    chosen_at.splash_dmg(),
-                    chosen_at.structural_dmg(),
-                    wall,
-                    false,
-                    forces,
-                    true,
-                    out,
-                );
-                self.gunfire_reveal_timer = 5.5;
-                self.say(&format!("发射 {}！", chosen_at.label()), "AT rocket fired!");
-                self.alert_squads_near(impact, self.player_at, forces);
-            } else if self.inv.total_at_ammo() == 0 {
+            } else {
                 self.say("没有反坦克弹药了！搜海兰街边防武器库或按 R 呼叫解放军！", "No AT rockets left!");
             }
         }
 
-        if let Some(target) = input.throw_grenade_at {
+        let throws = input.throw_grenade_at.or(input.throw_smoke_at).or(input.throw_molotov_at);
+        let walled_in = throws.is_some_and(|t| self.throw_is_walled_in(ground, t, out));
+        if let Some(target) = input.throw_grenade_at.filter(|_| !walled_in) {
             if self.inv.grenades > 0 {
                 self.inv.grenades -= 1;
                 let max_r = forces.num_or("grenade", "throw_m", 22.0).max(24.0);
@@ -6019,7 +5800,7 @@ impl WorldSim {
             }
         }
 
-        if let Some(target) = input.throw_smoke_at {
+        if let Some(target) = input.throw_smoke_at.filter(|_| !walled_in) {
             if self.inv.smoke_grenades > 0 {
                 self.inv.smoke_grenades -= 1;
                 let dist = target.dist(self.player_at).min(26.0);
@@ -6063,20 +5844,17 @@ impl WorldSim {
             }
         }
 
-        if let Some(target) = input.throw_molotov_at {
+        if let Some(target) = input.throw_molotov_at.filter(|_| !walled_in) {
             if self.inv.molotov > 0 {
                 self.inv.molotov -= 1;
                 let max_range = if self.player_floor >= 1 { 28.0 } else { 24.0 };
                 let dist = target.dist(self.player_at).min(max_range);
                 let dir = target.sub(self.player_at).norm();
                 let drop = self.player_at.add(dir.mul(dist));
-                let top_attack = self.player_floor >= 1 && self.tanks.iter().any(|t| t.faction == Faction::Russia && t.at.dist(drop) <= 6.0);
-                let dmg = if top_attack { 150.0 } else { 75.0 };
-                self.explode_at_floor(drop, 0, 6.0, dmg, 0.0, false, forces, true, out);
+                let on = self.bottle_on_vehicle(drop, self.standing_floor() >= 1);
+                self.explode_past(drop, 0, 6.0, 75.0, 0.0, 1.0, false, forces, true, on, out);
                 self.add_fire(drop, MOLOTOV_FIRE_S);
-                if top_attack {
-                    self.say("从高楼俯掷燃烧瓶命中坦克引擎盖（2×顶攻伤害）！", "Top-attack Molotov hit tank engine deck (2x damage)!");
-                } else {
+                if on.is_none() {
                     self.say("燃烧瓶炸开！火焰烤化了路面。", "Molotov exploded!");
                 }
                 self.alert_squads_near(drop, self.player_at, forces);
@@ -6339,7 +6117,7 @@ impl WorldSim {
     }
 
     fn step_militia(&mut self, ground: &Ground, forces: &Forces, dt: f32, out: &mut TickOutput) {
-        let mut shots: Vec<(P2, u8, usize, usize, bool)> = Vec::new();
+        let mut shots: Vec<(u32, P2, u8, usize, usize)> = Vec::new();
         let mut blood_spawns: Vec<(P2, f32)> = Vec::new();
         let mut rescue_ticks: Vec<(u32, &'static str, f32)> = Vec::new();
         let target_player_floor = if self.active_interior.is_some() { self.player_floor } else { 0 };
@@ -6352,18 +6130,9 @@ impl WorldSim {
         let squads = &self.squads;
         let player_at = self.player_at;
         let sandbag_mul = forces.num_or("rifle", "cover_mul", 0.45);
-        let has_militia_los = |a: P2, fa: u8, b: P2, fb: u8| -> bool {
-            let intr_a = interiors.iter().position(|it| it.contains(a));
-            let intr_b = interiors.iter().position(|it| it.contains(b));
-            if fa != fb {
-                if let (Some(ia), Some(ib)) = (intr_a, intr_b) {
-                    if ia == ib && interiors[ia].is_slab_intact(fa.max(fb), b) {
-                        return false;
-                    }
-                }
-            }
-            ground.clear_shot_from_interior(interiors, intr_a, a, b)
-        };
+        // They see and shoot by the same openings (crate::shot).
+        let has_militia_los =
+            |a: P2, fa: u8, b: P2, fb: u8| -> bool { ground.clear_between(interiors, a, fa, b, fb, Kind::Shot) };
 
         let downed_targets: Vec<(u32, P2, u8)> = self
             .militia
@@ -6557,7 +6326,7 @@ impl WorldSim {
                 && Self::static_cover_mul(barricades, craters, wrecks, sandbag_mul, m.at) < 0.8;
 
             if m.fire_cd <= 0.0 {
-                let mut best: Option<(usize, usize, f32, P2, bool)> = None;
+                let mut best: Option<(usize, usize, f32, P2)> = None;
                 for (gi, g) in squads.iter().enumerate() {
                     for (si, s) in g.men.iter().enumerate() {
                         if s.hp <= 0.0 {
@@ -6565,18 +6334,18 @@ impl WorldSim {
                         }
                         let dist = m.at.dist(s.at);
                         if dist < 58.0
-                            && has_militia_los(m.at, m.floor, s.at, s.floor)
                             && best.map(|b| dist < b.2).unwrap_or(true)
+                            && has_militia_los(m.at, m.floor, s.at, s.floor)
                         {
-                            best = Some((gi, si, dist, s.at, s.in_cover));
+                            best = Some((gi, si, dist, s.at));
                         }
                     }
                 }
-                if let Some((gi, si, _, target, target_cov)) = best {
+                if let Some((gi, si, _, target)) = best {
                     m.fire_cd = 1.1;
                     let dir = target.sub(m.at).norm();
                     m.facing = dir.y.atan2(dir.x);
-                    shots.push((m.at, m.floor, gi, si, target_cov));
+                    shots.push((m.id, m.at, m.floor, gi, si));
                 }
             }
         }
@@ -6601,26 +6370,8 @@ impl WorldSim {
             }
         }
 
-        for (from, from_floor, gi, si, target_cov) in shots {
-            let Some((target, to_floor)) = self.squads.get(gi).and_then(|g| g.men.get(si)).map(|s| (s.at, s.floor)) else { continue };
-            let dist = from.dist(target);
-            let mut p = (forces.hit_chance(dist) * 1.25).clamp(0.15, 0.72);
-            if target_cov {
-                p *= 0.55;
-            }
-            let roll = self.next_rand(19);
-            let hit = roll < p;
-            let miss_off = if hit { P2::default() } else { P2::new((roll - 0.5) * 2.2, 0.7) };
-            let to = target.add(miss_off);
-            out.tracers.push(TracerFx {
-                from: [from.x, from_floor as f32 * FLOOR_H + 1.35, -from.y],
-                to: [to.x, to_floor as f32 * FLOOR_H + 1.25, -to.y],
-                friendly: true,
-            });
-            if hit {
-                self.damage_soldier(gi, si, 24.0);
-                self.alert_squads_near(target, from, forces);
-            }
+        for (id, from, floor, gi, si) in shots {
+            self.militia_shot(ground, id, from, floor, gi, si, out);
         }
     }
 
@@ -6904,16 +6655,7 @@ impl WorldSim {
         let mut enemy_grenades: Vec<(P2, P2, u8)> = Vec::new();
         let player_floor = if self.active_interior.is_some() { self.player_floor } else { 0 };
         let los_floors = |a: P2, fa: u8, b: P2, fb: u8, is_shoot: bool| -> bool {
-            if fa != fb {
-                if let (Some(ia), Some(ib)) = (
-                    interiors.iter().position(|it| it.contains(a)),
-                    interiors.iter().position(|it| it.contains(b)),
-                ) {
-                    if ia == ib && interiors[ia].is_slab_intact(fa.max(fb), b) && interiors[ia].is_slab_intact(fa.max(fb), a) {
-                        return false;
-                    }
-                }
-            } else if fa == 0 {
+            if fa == 0 && fb == 0 {
                 if Self::wrecks_block_los_slice(wrecks_ref, a, b) {
                     return false;
                 }
@@ -6924,7 +6666,7 @@ impl WorldSim {
                     return false;
                 }
             }
-            ground.clear_line_with_interiors(interiors, a, b, is_shoot)
+            ground.clear_between(interiors, a, fa, b, fb, if is_shoot { Kind::Shot } else { Kind::Look })
         };
 
         for g in &mut self.squads {
@@ -7467,11 +7209,8 @@ impl WorldSim {
             }
         }
         for (mi, dmg, from, from_floor, to, to_floor) in militia_hits {
-            out.tracers.push(TracerFx {
-                from: [from.x, from_floor as f32 * FLOOR_H + 1.35, -from.y],
-                to: [to.x, to_floor as f32 * FLOOR_H + 1.25, -to.y],
-                friendly: false,
-            });
+            let (from, to) = (Spot::on_floor(from, from_floor, MUZZLE_M), Spot::on_floor(to, to_floor, 1.25));
+            self.seen_shot(ground, Load::R545, By::Enemy, from, to, dmg > 0.0, out);
             if dmg > 0.0 {
                 self.damage_militia(mi, dmg);
             }
@@ -7481,15 +7220,8 @@ impl WorldSim {
             any_engaged = true;
         }
         for (dmg, from, from_floor, to, hit) in hits_on_player {
-            out.tracers.push(TracerFx {
-                from: [from.x, from_floor as f32 * FLOOR_H + 1.35, -from.y],
-                to: [to.x, player_floor as f32 * FLOOR_H + 1.2, -to.y],
-                friendly: false,
-            });
-            if self.active_interior.is_some() {
-                let mid = from.lerp(to, 0.72);
-                self.shatter_windows_near(mid, 4.0, out);
-            }
+            let (from, to) = (Spot::on_floor(from, from_floor, MUZZLE_M), Spot::on_floor(to, player_floor, 1.2));
+            self.seen_shot(ground, Load::R545, By::Enemy, from, to, hit, out);
             if hit && dmg > 0.0 {
                 out.player_hit = true;
                 let roll = self.next_rand(51);
@@ -7899,7 +7631,6 @@ impl WorldSim {
         let lancet_rad = forces.num_or("lancet", "blast_radius_m", 5.2);
         let lancet_dmg = forces.num_or("lancet", "wound_hp", 65.0);
         let lancet_sdmg = forces.num_or("lancet", "structural_dmg", 125.0);
-        let lancet_admg = forces.num_or("lancet", "armor_dmg", 190.0);
         let lancet_cd = forces.num_or("lancet", "cooldown_s", 75.0);
 
         if let Some(mut lan) = self.lancet.take() {
@@ -7912,12 +7643,11 @@ impl WorldSim {
             if d.len() < 1.8 {
                 let impact = lan.target;
                 if let Some(tid) = lan.hit_tank_id {
-                    if let Some(t) = self.tanks.iter_mut().find(|t| t.id == tid) {
-                        t.hp -= lancet_admg;
-                    }
+                    let mm = crate::armour::get().num("weapon", "lancet_ce");
+                    self.charge_on_vehicle(tid, Hit::roof(), Charge { mm, solid: false, tandem: false }, false);
                 }
                 let wall = crate::walls::weapon_mul("lancet");
-                self.explode_on_walls(impact, 0, lancet_rad, lancet_dmg, lancet_sdmg, wall, false, forces, false, out);
+                self.explode_past(impact, 0, lancet_rad, lancet_dmg, lancet_sdmg, wall, false, forces, false, lan.hit_tank_id, out);
                 self.say("「柳叶刀-3」巡飞弹俯冲爆炸！", "Russian Lancet-3 struck!");
             } else {
                 lan.at = lan.at.add(d.norm().mul(lancet_spd * dt));
@@ -7950,11 +7680,25 @@ impl WorldSim {
             let d = ffpv.target.sub(ffpv.at);
             if d.len() < 1.8 {
                 let imp = ffpv.target;
-                if let Some(t) = self.tanks.iter_mut().find(|t| t.hp > 0.0 && t.faction == Faction::Russia && t.at.dist(imp) <= 4.0) {
-                    t.hp -= 120.0;
+                let on = self
+                    .tanks
+                    .iter()
+                    .find(|t| t.hp > 0.0 && t.faction == Faction::Russia && t.at.dist(imp) <= 4.0)
+                    .map(|t| t.id);
+                if let Some(id) = on {
+                    // The pilot goes for what is thin: the engine deck, the turret's
+                    // roof, the tracks to stop it.
+                    let hit = match self.next_rand(87) {
+                        r if r < 0.40 => Hit::deck(),
+                        r if r < 0.75 => Hit::roof(),
+                        _ => Hit::track(),
+                    };
+                    let mm = crate::armour::get().num("weapon", "fpv_ce");
+                    self.charge_on_vehicle(id, hit, Charge { mm, solid: false, tandem: false }, true);
+                } else {
+                    self.say("我方自杀 FPV 俯冲爆炸！", "Friendly FPV drone went off!");
                 }
-                self.explode_on_walls(imp, 0, 5.5, 160.0, 140.0, crate::walls::weapon_mul("fpv"), false, forces, true, out);
-                self.say("我方自杀 FPV 精准命中俄军目标顶甲爆炸！", "Friendly FPV drone hit target!");
+                self.explode_past(imp, 0, 5.5, 160.0, 140.0, crate::walls::weapon_mul("fpv"), false, forces, true, on, out);
             } else {
                 ffpv.at = ffpv.at.add(d.norm().mul(34.0 * dt));
                 ffpv.height = if d.len() < 18.0 { (ffpv.height - dt * 14.0).max(1.0) } else { (ffpv.height + dt * 5.0).min(16.0) };
@@ -7971,6 +7715,11 @@ impl WorldSim {
             d += std::f32::consts::TAU;
         }
         d
+    }
+
+    /// The streets the patrols and the vehicles use, each a line of points.
+    pub fn roads(&self) -> &[Vec<P2>] {
+        &self.patrol_roads
     }
 
     pub fn spawn_tank_wave_at(&mut self, kind: VehicleKind, route_hint: P2, forces: &Forces) {
@@ -8021,6 +7770,7 @@ impl WorldSim {
             mg_cd: 1.5,
             salvo_left: 0,
             stuck_t: 0.0,
+            hurt: Default::default(),
         });
     }
 
@@ -8096,7 +7846,8 @@ impl WorldSim {
         }
 
         self.tank_lock_warning = false;
-        let mut cannon_shots: Vec<(P2, P2, u8, f32, f32, f32, f32, bool)> = Vec::new();
+        // `(shooter, from, at, floor, radius, harm, structural, wall_mul, friendly, vehicle)`
+        let mut cannon_shots: Vec<(VehicleKind, P2, P2, u8, f32, f32, f32, f32, bool, Option<u32>)> = Vec::new();
         let mut mg_shots: Vec<(P2, P2, u8, bool, Option<usize>, Option<(usize, usize)>, f32, f32)> = Vec::new();
         let player_floor = if self.active_interior.is_some() { self.player_floor } else { 0 };
         let snapshot: Vec<(usize, Faction, P2, f32)> = self
@@ -8133,6 +7884,12 @@ impl WorldSim {
             let v_mg_hit = vnum("mg_hit_p", 0.36);
             let v_mg_range = vnum("mg_range_m", 62.0);
             let v_slew = vnum("turret_slew_rps", if kind.is_heavy_armor() { 1.35 } else { 2.0 });
+            // What is broken in it (crate::armour): tyres gone, a turret turned by
+            // hand, nobody at the wheel or the gun, sights they cannot see through.
+            let hurt = self.tanks[ti].hurt.clone();
+            let v_spd = v_spd * crate::armour::get().num("after", "flat_mul").powi(hurt.tyres as i32);
+            let v_slew = if hurt.drive_out { v_slew * 0.15 } else { v_slew };
+            let unmanned = hurt.gunner_s > 0.0 || hurt.blind_s > 0.0 || hurt.ended.is_some();
 
             // Concrete blocks all armor; BarbedWire/hedgehogs stall & damage wheeled/light armor; trenches aren't shoved aside.
             let mut blocked_by_barricade = false;
@@ -8191,7 +7948,7 @@ impl WorldSim {
             }
 
             // PGZ-09 anti-air radar tracks & downs enemy drones / FPVs / Lancet-3 within 120m!
-            if kind.is_aa() {
+            if kind.is_aa() && !unmanned && !hurt.gun_out {
                 let air_tgt: Option<(u8, P2, f32)> = self
                     .lancet
                     .as_ref()
@@ -8220,6 +7977,8 @@ impl WorldSim {
                             from: [tat.x, 1.9, -tat.y],
                             to: [ap.x, ay, -ap.y],
                             friendly: true,
+                            muzzle: true,
+                            rocket: false,
                         });
                         match akind {
                             2 => {
@@ -8244,10 +8003,12 @@ impl WorldSim {
             // `(tgt_at, tgt_floor, is_player, militia_idx, soldier_pair, dist)`
             let veh_sight_range = if faction == Faction::Pla { 122.0 } else { v_range.max(92.0) };
             let mut best_target: Option<(P2, u8, bool, Option<usize>, Option<(usize, usize)>, f32)> = None;
-            let clear_veh_los = |a: P2, b: P2| -> bool {
-                !Self::wrecks_block_los_slice(&self.wrecks, a, b)
+            let mut best_vehicle: Option<u32> = None;
+            let clear_veh_los = |a: P2, b: P2, fb: u8| -> bool {
+                !unmanned
+                    && !Self::wrecks_block_los_slice(&self.wrecks, a, b)
                     && !Self::smoke_blocks_los_slice(&self.smoke_clouds, a, b)
-                    && ground.clear_line_with_interiors(&self.interiors, a, b, false)
+                    && ground.trace(&self.interiors, Spot::new(a, TURRET_M), Spot::on_floor(b, fb, 1.2)).clear(Kind::Look)
             };
             for &(other_i, other_f, other_at, _) in &snapshot {
                 if other_i == ti || other_f == faction {
@@ -8256,8 +8017,9 @@ impl WorldSim {
                 let vd = tat.dist(other_at);
                 if vd <= veh_sight_range
                     && best_target.as_ref().is_none_or(|b| vd < b.5)
-                    && clear_veh_los(tat, other_at)
+                    && clear_veh_los(tat, other_at, 0)
                 {
+                    best_vehicle = Some(self.tanks[other_i].id);
                     best_target = Some((other_at, 0, false, None, None, vd));
                 }
             }
@@ -8271,8 +8033,9 @@ impl WorldSim {
                         let sd = tat.dist(s.at);
                         if sd <= 88.0
                             && best_target.as_ref().is_none_or(|b| sd < b.5)
-                            && clear_veh_los(tat, s.at)
+                            && clear_veh_los(tat, s.at, 0)
                         {
+                            best_vehicle = None;
                             best_target = Some((s.at, 0, false, None, Some((gi, si)), sd));
                         }
                     }
@@ -8293,8 +8056,9 @@ impl WorldSim {
                 if pd <= v_range
                     && player_exposed
                     && best_target.as_ref().is_none_or(|b| pd < b.5)
-                    && clear_veh_los(tat, self.player_at)
+                    && clear_veh_los(tat, self.player_at, player_floor)
                 {
+                    best_vehicle = None;
                     best_target = Some((self.player_at, player_floor, true, None, None, pd));
                 }
                 for (mi, m) in self.militia.iter().enumerate() {
@@ -8304,8 +8068,9 @@ impl WorldSim {
                     let md = tat.dist(m.at);
                     if md <= v_range * 0.85
                         && best_target.as_ref().is_none_or(|b| md < b.5)
-                        && clear_veh_los(tat, m.at)
+                        && clear_veh_los(tat, m.at, m.floor)
                     {
+                        best_vehicle = None;
                         best_target = Some((m.at, m.floor, false, Some(mi), None, md));
                     }
                 }
@@ -8327,11 +8092,15 @@ impl WorldSim {
                     && (self.player_at.dist(tgt_at) < close_m
                         || self.militia.iter().any(|m| m.hp > 0.0 && m.at.dist(tgt_at) < close_m));
 
-                if self.tanks[ti].salvo_left > 0 && self.tanks[ti].cannon_cd <= 0.0 && !danger_close {
+                if hurt.gun_out {
+                    self.tanks[ti].lock_timer = 0.0;
+                    self.tanks[ti].locked_target = None;
+                    self.tanks[ti].salvo_left = 0;
+                } else if self.tanks[ti].salvo_left > 0 && self.tanks[ti].cannon_cd <= 0.0 && !danger_close {
                     self.tanks[ti].salvo_left -= 1;
                     self.tanks[ti].cannon_cd = if self.tanks[ti].salvo_left > 0 { 0.45 } else { v_cd };
                     let scatter = P2::new((self.next_rand(97) - 0.5) * 6.0, (self.next_rand(98) - 0.5) * 6.0);
-                    cannon_shots.push((tat, tgt_at.add(scatter), tgt_floor, v_rad, v_dmg, v_sdmg, v_wall, is_friendly_tank));
+                    cannon_shots.push((kind, tat, tgt_at.add(scatter), tgt_floor, v_rad, v_dmg, v_sdmg, v_wall, is_friendly_tank, None));
                 } else if diff.abs() <= 0.35 && self.tanks[ti].cannon_cd <= 0.0 && !danger_close {
                     let prev_lock = self.tanks[ti].lock_timer;
                     self.tanks[ti].lock_timer += dt;
@@ -8353,7 +8122,7 @@ impl WorldSim {
                         } else {
                             self.tanks[ti].cannon_cd = v_cd;
                         }
-                        cannon_shots.push((tat, tgt_at, tgt_floor, v_rad, v_dmg, v_sdmg, v_wall, is_friendly_tank));
+                        cannon_shots.push((kind, tat, tgt_at, tgt_floor, v_rad, v_dmg, v_sdmg, v_wall, is_friendly_tank, best_vehicle));
                     }
                 } else {
                     self.tanks[ti].lock_timer = (self.tanks[ti].lock_timer - dt * 0.5).max(0.0);
@@ -8373,7 +8142,8 @@ impl WorldSim {
                 self.tanks[ti].turret_yaw += diff.clamp(-1.0 * dt, 1.0 * dt);
             }
 
-            if !blocked_by_barricade && !engaging_hold && self.tanks[ti].lock_timer <= 0.05 && self.tanks[ti].salvo_left == 0 && !self.tanks[ti].waypoints.is_empty() {
+            let can_drive = !hurt.stopped && hurt.driver_s <= 0.0 && hurt.ended.is_none();
+            if can_drive && !blocked_by_barricade && !engaging_hold && self.tanks[ti].lock_timer <= 0.05 && self.tanks[ti].salvo_left == 0 && !self.tanks[ti].waypoints.is_empty() {
                 let wi = self.tanks[ti].wp_idx.min(self.tanks[ti].waypoints.len() - 1);
                 let wp = self.tanks[ti].waypoints[wi];
                 if tat.dist(wp) < 2.8 {
@@ -8422,17 +8192,32 @@ impl WorldSim {
             }
         }
 
-        for (from, to, t_floor, rad, dmg, sdmg, wall_mul, is_friendly) in cannon_shots {
+        for (kind, from, to, t_floor, rad, dmg, sdmg, wall_mul, is_friendly, vehicle) in cannon_shots {
             out.tank_cannon = true;
-            // A round at someone in a room goes off on the wall in its way
-            // (crate::walls), unless it comes in through a window or a hole.
-            let to = crate::walls::first_wall(&self.interiors, from, to, t_floor).unwrap_or(to);
+            let muzzle = Spot::new(from, TURRET_M);
+            // On another vehicle it lands somewhere on it (crate::armour). At someone
+            // in a room it goes off on the wall in its way, unless it comes in through
+            // a window or a hole (crate::shot).
+            let on = vehicle.and_then(|id| self.shell_on_vehicle(kind, from, id, out));
+            let (at, floor) = match on {
+                Some(at) => (at, 0),
+                None => {
+                    let end = Spot::on_floor(to, t_floor, 1.1);
+                    let at = ground.burst_short(&self.interiors, muzzle, end).unwrap_or(end);
+                    (at, if t_floor == 0 { 0 } else { (at.h / FLOOR_H).max(0.0) as u8 })
+                }
+            };
             out.tracers.push(TracerFx {
-                from: [from.x, 1.9, -from.y],
-                to: [to.x, t_floor as f32 * FLOOR_H + 1.1, -to.y],
+                from: muzzle.world(),
+                to: at.world(),
                 friendly: is_friendly,
+                muzzle: true,
+                rocket: kind.is_thermobaric(),
             });
-            self.explode_on_walls(to, t_floor, rad, dmg, sdmg, wall_mul, false, forces, is_friendly, out);
+            let struck = if on.is_some() { vehicle } else { None };
+            // Solid shot into armour has no burst of its own.
+            let (rad, sdmg) = if on.is_some() && kind.is_heavy_armor() && !kind.is_thermobaric() { (3.0, 0.0) } else { (rad, sdmg) };
+            self.explode_past(at.at, floor, rad, dmg, sdmg, wall_mul, false, forces, is_friendly, struck, out);
         }
 
         for (from, to, t_floor, is_friendly, militia_idx, soldier_pair, mg_dmg, mg_hit_p) in mg_shots {
@@ -8440,11 +8225,8 @@ impl WorldSim {
             let miss = P2::new((roll - 0.5) * 2.2, (self.next_rand(95) - 0.5) * 2.2);
             let hit = roll < mg_hit_p;
             let impact = if hit { to } else { to.add(miss) };
-            out.tracers.push(TracerFx {
-                from: [from.x, 1.8, -from.y],
-                to: [impact.x, t_floor as f32 * FLOOR_H + 1.1, -impact.y],
-                friendly: is_friendly,
-            });
+            let by = if is_friendly { By::Pla } else { By::Enemy };
+            self.seen_shot(ground, Load::R762, by, Spot::new(from, TURRET_M), Spot::on_floor(impact, t_floor, 1.1), hit, out);
             if hit {
                 if let Some((gi, si)) = soldier_pair {
                     self.damage_soldier(gi, si, 26.0);
@@ -8459,15 +8241,8 @@ impl WorldSim {
                 }
             }
         }
-        let mut wire_dead = Vec::new();
-        for ti in (0..self.tanks.len()).rev() {
-            if self.tanks[ti].hp <= 0.0 {
-                wire_dead.push(self.tanks.remove(ti));
-            }
-        }
-        for dead in wire_dead {
-            self.push_wreck(dead);
-        }
+        self.step_hurt(dt);
+        self.bury_vehicles(out);
     }
 
     /// Rooms the town has gained since a save was made (D1 added the two flats
@@ -8592,7 +8367,27 @@ impl WorldSim {
         friendly: bool,
         out: &mut TickOutput,
     ) {
-        out.explosions.push(ExplosionFx { at, radius });
+        self.explode_past(at, target_floor, radius, raw_dmg, structural_dmg, wall_mul, use_mortar_table, forces, friendly, None, out);
+    }
+
+    /// The same, for a round that landed on a vehicle: what it did to that one
+    /// (`struck`) has been worked out (strike.rs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn explode_past(
+        &mut self,
+        at: P2,
+        target_floor: u8,
+        radius: f32,
+        raw_dmg: f32,
+        structural_dmg: f32,
+        wall_mul: f32,
+        use_mortar_table: bool,
+        forces: &Forces,
+        friendly: bool,
+        struck: Option<u32>,
+        out: &mut TickOutput,
+    ) {
+        out.explosions.push(ExplosionFx { at, radius, h: target_floor as f32 * FLOOR_H + 0.8 });
         // Cover as it was before this blast: its own crater must not shelter anyone from it.
         let player_defilade = self.defilade_blast_mul(self.player_at);
         let mate_defilade: Vec<f32> = self.mates.iter().map(|m| self.defilade_blast_mul(m.seat.at)).collect();
@@ -8651,54 +8446,8 @@ impl WorldSim {
             }
         }
 
-        let mut destroyed = Vec::new();
-        for (ti, tank) in self.tanks.iter_mut().enumerate() {
-            let target_match = if friendly {
-                tank.faction == Faction::Russia
-            } else {
-                tank.faction == Faction::Pla
-            };
-            if target_match && tank.at.dist(at) <= radius {
-                tank.hp -= raw_dmg.max(85.0);
-                if tank.hp <= 0.0 {
-                    destroyed.push((ti, tank.kind));
-                }
-            }
-        }
-        let mut cookoffs = Vec::new();
-        for (ti, kind) in destroyed.into_iter().rev() {
-            let dead = self.tanks.remove(ti);
-            let kill_at = dead.at;
-            self.push_wreck(dead);
-            out.explosions.push(ExplosionFx { at: kill_at, radius: 7.5 });
-            if kind.faction() == Faction::Russia {
-                self.inv.scrap += 6;
-                self.inv.ammo += 12;
-                if kind.is_thermobaric() {
-                    cookoffs.push(kill_at);
-                } else {
-                    self.say(
-                        &format!("击毁一辆俄军{}！车体爆燃（废铁×6、弹药×12）！", kind.label()),
-                        "Russian armoured vehicle knocked out!",
-                    );
-                }
-            } else {
-                self.say(&format!("一架我方{}被击毁！", kind.label()), "PLA vehicle lost!");
-            }
-        }
-        for cp in cookoffs {
-            out.explosions.push(ExplosionFx { at: cp, radius: 12.0 });
-            out.tank_cannon = true;
-            self.blast_rooms(cp, 0, 11.5, 260.0, 1.0, out);
-            for gi in 0..self.squads.len() {
-                for si in 0..self.squads[gi].men.len() {
-                    if self.squads[gi].men[si].at.dist(cp) <= 11.0 {
-                        self.damage_soldier(gi, si, 140.0);
-                    }
-                }
-            }
-            self.say("TOS-1A「喷火坦克」殉爆！温压弹药库发生惊天连环爆炸！", "TOS-1A catastrophic ammunition cook-off!");
-        }
+        self.blast_on_vehicles(at, radius, raw_dmg, structural_dmg, friendly, struck);
+        self.bury_vehicles(out);
 
         if !self.dead {
             self.apply_slab_gravity(out);
@@ -9386,26 +9135,34 @@ mod tests {
         assert_eq!(sim.player_floor, 0, "destroyed 2F slab must drop actor down to 1F");
         assert!(sim.body.hp < hp_before, "falling through destroyed floor slab must deal injury");
 
-        // 4. Verify top-attack Molotov from upper floor deals 2x damage to T-72B3 tank & RPG-7 kills it.
-        // The previous case can now destroy the landing too. This separate
-        // upper-floor case needs the intact building it started with.
+        // 4. Petrol from the window above a tank, and a rocket. The previous case can
+        // now destroy the landing too: this one needs the intact building again.
         let mut sim = WorldSim::new(&city);
         assert!(sim.interiors[idx].stairs_to(1));
-        let ground_y = sim.interiors[idx].front_door.outside.add(P2::new(0.0, -5.0));
-        sim.spawn_tank_wave_at(VehicleKind::T72B3, ground_y, &forces);
-        let t_pos = sim.interiors[idx].front_door.outside.add(P2::new(2.0, -2.0));
+        let window = crate::shot::upper_windows(&sim.interiors[idx], crate::walls::Side::Front)[0];
+        let mid = (window.0 + window.1) * 0.5;
+        sim.spawn_tank_wave_at(VehicleKind::T72B3, sim.interiors[idx].front_door.outside, &forces);
+        // Its engine deck (the rear third) under the window.
+        let t_pos = sim.interiors[idx].to_world(mid, -6.0);
         sim.tanks[0].at = t_pos;
-        sim.tanks[0].hp = 320.0;
-        sim.player_at = sim.interiors[idx].stairwell_world();
+        sim.tanks[0].hull_yaw = 0.0;
+        let deck = t_pos.add(P2::new(-2.2, 0.0));
+        sim.tanks[0].waypoints.clear();
         sim.player_floor = 1;
-        sim.inv.molotov = 1;
-        sim.tick(&city, &ground, &forces, &SimInput { throw_molotov_at: Some(t_pos), ..Default::default() }, 0.05);
-        assert!(sim.tanks[0].hp <= 175.0, "top-attack Molotov from 2F should deal >= 150 dmg, hp={}", sim.tanks[0].hp);
-
-        sim.inv.rpg = 1;
-        sim.player_shoot_cd = 0.0;
-        sim.tick(&city, &ground, &forces, &SimInput { fire_rpg_at: Some(t_pos), ..Default::default() }, 0.05);
-        assert!(sim.tanks.is_empty(), "RPG-7 direct hit must finish damaged T-72B3 tank");
+        sim.inv.molotov = 8;
+        // From the stairwell there is no way out for it: it stays in the hand.
+        sim.player_at = sim.interiors[idx].to_world(sim.interiors[idx].half_w - 0.3, sim.interiors[idx].depth * 0.6);
+        sim.active_interior = Some(idx);
+        let side = sim.interiors[idx].to_world(sim.interiors[idx].half_w + 9.0, sim.interiors[idx].depth * 0.6);
+        sim.tick(&city, &ground, &forces, &SimInput { throw_molotov_at: Some(side), ..Default::default() }, 0.05);
+        assert_eq!(sim.inv.molotov, 8, "thrown at a wall");
+        sim.player_at = sim.interiors[idx].to_world(mid, 0.8);
+        let mut thrown = 0;
+        while sim.inv.molotov > 0 && sim.tanks.first().is_some_and(|t| t.hurt.fire_s <= 0.0) {
+            sim.tick(&city, &ground, &forces, &SimInput { throw_molotov_at: Some(deck), ..Default::default() }, 0.05);
+            thrown += 1;
+        }
+        assert!(sim.tanks.first().is_none_or(|t| t.hurt.fire_s > 0.0), "{thrown} bottles on the engine deck and no fire");
     }
 
     #[test]
@@ -9447,11 +9204,18 @@ mod tests {
         let ground = Ground::new_with_interiors(&city, &sim.interiors);
         let forces = load_forces();
 
-        let idx = sim.interiors.iter().position(|it| it.num_floors >= 2).unwrap();
-        let fd_out = sim.interiors[idx].front_door.outside;
-        // Stand sideways deep inside room so the oblique shot passes through the building's own front wall.
-        let pat = sim.interiors[idx].to_world(-sim.interiors[idx].half_w * 0.45, sim.interiors[idx].depth * 0.55);
-        let s_out = ground.step(fd_out.add(P2::new(6.0, 2.0)), fd_out.add(P2::new(6.0, 2.0)), 0.35);
+        // A room upstairs with a window on open ground.
+        let (idx, mid, s_out) = (0..sim.interiors.len())
+            .filter(|&i| sim.interiors[i].num_floors >= 2 && sim.interiors[i].half_w > 2.4)
+            .find_map(|i| {
+                let r = &sim.interiors[i];
+                let (a, b) = crate::shot::upper_windows(r, crate::walls::Side::Front)[0];
+                let mid = (a + b) * 0.5;
+                let out = r.to_world(mid, -14.0);
+                ground.clear_between(&sim.interiors, r.to_world(mid, 0.8), 1, out, 0, Kind::Shot).then_some((i, mid, out))
+            })
+            .unwrap();
+        let pat = sim.interiors[idx].to_world(mid, 0.8);
         sim.player_at = pat;
         sim.active_interior = Some(idx);
         sim.player_floor = 1;
@@ -9486,10 +9250,20 @@ mod tests {
         sim.tick(&city, &ground, &forces, &SimInput { fire_at: Some(sim.drone.at), ..Default::default() }, 0.05);
         assert!(!sim.drone.active, "player shooting out of 2F window must down recon drone");
 
-        // 2. Fire burst from 2F window through own wall/window at outdoor soldier!
-        for _ in 0..8 {
+        // 2. Back in the room the sill and the floor are in the way, and the round
+        // stays in the building.
+        sim.player_at = sim.interiors[idx].to_world(sim.interiors[idx].half_w - 0.3, sim.interiors[idx].depth * 0.7);
+        for _ in 0..4 {
             sim.player_shoot_cd = 0.0;
             sim.tick(&city, &ground, &forces, &SimInput { fire_at: Some(s_out), ..Default::default() }, 0.05);
+        }
+        assert_eq!(sim.squads[0].men[0].hp, 60.0, "shot through the building's own wall");
+
+        // 3. From the window he can be hit.
+        sim.player_at = pat;
+        for _ in 0..12 {
+            sim.player_shoot_cd = 0.0;
+            sim.tick(&city, &ground, &forces, &SimInput { fire_at: Some(s_out), ..Default::default() }, 0.25);
         }
         assert!(sim.squads[0].men[0].hp < 60.0, "player shooting out of building must damage outdoor soldier, hp={}", sim.squads[0].men[0].hp);
     }
@@ -9544,14 +9318,30 @@ mod tests {
         assert!(sim.tanks.iter().find(|t| t.kind == VehicleKind::T90M).is_none_or(|t| t.hp < t90_hp0), "ZTZ-99A must engage T-90M");
 
         // 3. TOS-1A thermobaric cook-off & HJ-12 verification.
-        let pos_tos = sim.player_at.add(P2::new(10.0, 0.0));
+        let (here, pos_tos) = sim.patrol_roads.iter()
+            .filter(|r| r.len() >= 2 && r[0].dist(r[1]) > 40.0)
+            .map(|r| (r[0], r[0].lerp(r[1], 34.0 / r[0].dist(r[1]))))
+            .find(|(a, b)| ground.clear_between(&sim.interiors, *a, 0, *b, 0, Kind::Shot))
+            .expect("a long open road");
+        sim.player_at = here;
         sim.tanks.clear();
+        sim.wrecks.clear();
         sim.spawn_tank_wave_at(VehicleKind::Tos1A, pos_tos, &forces);
         sim.tanks[0].at = pos_tos;
+        sim.tanks[0].waypoints.clear();
+        sim.tanks[0].hurt.gun_out = true;
         sim.inv.active_at = AtWeapon::Hj12;
+        sim.inv.hj12 = 3;
         sim.player_shoot_cd = 0.0;
         sim.tick(&city, &ground, &forces, &SimInput { fire_rpg_at: Some(pos_tos), ..Default::default() }, 0.05);
-        assert!(sim.tanks.is_empty(), "HJ-12 top-attack + splash (380+140 dmg) must destroy TOS-1A & trigger cook-off");
+        assert_eq!(sim.tanks.len(), 1, "it takes time to get there");
+        assert_eq!(sim.rounds.len(), 1);
+        for k in 0..120 {
+            let fire = (k % 30 == 29).then_some(pos_tos);
+            sim.tick(&city, &ground, &forces, &SimInput { fire_rpg_at: fire, ..Default::default() }, 0.1);
+            sim.body.hp = 100.0;
+        }
+        assert!(sim.tanks.is_empty(), "three HJ-12 on the launcher box of a TOS-1A");
     }
 
     #[test]
@@ -10325,7 +10115,7 @@ mod tests {
         sim.spawn_tank_wave_at(VehicleKind::Btr82A, wreck_pos, &forces);
         sim.tanks[0].at = wreck_pos;
         sim.tanks[0].hp = 40.0;
-        sim.explode_at_floor(wreck_pos, 0, 5.0, 120.0, 0.0, false, &forces, true, &mut out);
+        sim.explode_at_floor(wreck_pos, 0, 5.0, 120.0, 140.0, false, &forces, true, &mut out);
         assert!(sim.tanks.is_empty());
         assert_eq!(sim.wrecks.len(), 1, "destroyed vehicle must persist as VehicleWreck");
         assert!(sim.wreck_cover_mul(wreck_pos) < 0.5);
@@ -11006,7 +10796,7 @@ mod tests {
         // A wreck 6 m up the road.
         let wreck_ti = russian_tank_at(&mut sim, &forces, a.add(dir.mul(6.0)));
         let dead = sim.tanks.remove(wreck_ti);
-        sim.push_wreck(dead);
+        sim.push_wreck(dead, Default::default());
         let id = sim.tanks[0].id;
         let mut turned = false;
         for _ in 0..80 {
@@ -11320,7 +11110,7 @@ mod tests {
         let (a, dir) = open_street(&city, &ground, 40.0);
         let wreck_ti = russian_tank_at(&mut sim, &forces, a.sub(dir.mul(0.5)));
         let dead = sim.tanks.remove(wreck_ti);
-        sim.push_wreck(dead);
+        sim.push_wreck(dead, Default::default());
         let ti = russian_tank_at(&mut sim, &forces, a);
         sim.tanks[ti].waypoints = vec![a, a.add(dir.mul(30.0))];
         sim.tanks[ti].wp_idx = 1;

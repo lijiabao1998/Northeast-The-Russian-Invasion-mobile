@@ -153,6 +153,8 @@ pub struct AudioQueue {
     pub whistle: bool,
     pub explosions: Vec<f32>,
     pub gunfire: u32,
+    /// A rocket leaving its tube.
+    pub rocket: bool,
     pub sms: bool,
     pub door_action: bool,
     pub door_thud: bool,
@@ -269,6 +271,7 @@ fn flush_queue(
         q.whistle = false;
         q.explosions.clear();
         q.gunfire = 0;
+        q.rocket = false;
         q.sms = false;
         q.door_action = false;
         q.door_thud = false;
@@ -329,6 +332,14 @@ fn flush_queue(
                     .with_speed(2.4),
             ));
         }
+    }
+
+    if queue.rocket {
+        queue.rocket = false;
+        commands.spawn((
+            AudioPlayer(bank.boom.clone()),
+            PlaybackSettings::DESPAWN.with_volume(Volume::Linear(0.42)).with_speed(1.6),
+        ));
     }
 
     if queue.sms {

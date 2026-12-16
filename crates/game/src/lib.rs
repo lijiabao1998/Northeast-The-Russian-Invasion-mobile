@@ -14,6 +14,7 @@ mod debris;
 mod facade;
 mod fit;
 mod graphics;
+mod gunnery;
 mod home_ui;
 mod map_ui;
 mod menu_ui;
@@ -332,6 +333,7 @@ pub fn run() {
     if interactive || interior_dir.is_some() || combat_dir.is_some() {
         debris::install(&mut app);
         facade::install(&mut app);
+        gunnery::install(&mut app);
     }
     if touch_wanted() {
         touch::install(&mut app);

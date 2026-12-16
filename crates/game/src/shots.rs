@@ -30,6 +30,8 @@ use sim::{
     },
 };
 
+mod guns;
+
 pub(crate) struct View {
     pub(crate) name: &'static str,
     pub(crate) at: P2,
@@ -329,6 +331,7 @@ fn configure_combat_scene(
                 hull_yaw: -1.1,
                 turret_yaw: -0.7,
                 smoke_ttl: 30.0,
+                ending: sim::armour::Ending::Broken,
             });
             for vi in 0..4 {
                 let vp = step(wreck_at.add(P2::new(vi as f32 * 0.9, vi as f32 * 1.45 + 1.5)));
@@ -489,9 +492,9 @@ fn configure_combat_scene(
             }
 
             let tracers = vec![
-                TracerFx { from: [m1.x, 1.35, -m1.y], to: [s1.x, 1.3, -s1.y], friendly: true },
-                TracerFx { from: [s2.x, 1.35, -s2.y], to: [b1.x, 0.9, -b1.y], friendly: false },
-                TracerFx { from: [m2.x, 1.35, -m2.y], to: [s3.x, 1.2, -s3.y], friendly: true },
+                TracerFx { from: [m1.x, 1.35, -m1.y], to: [s1.x, 1.3, -s1.y], friendly: true, muzzle: true, rocket: false },
+                TracerFx { from: [s2.x, 1.35, -s2.y], to: [b1.x, 0.9, -b1.y], friendly: false, muzzle: true, rocket: false },
+                TracerFx { from: [m2.x, 1.35, -m2.y], to: [s3.x, 1.2, -s3.y], friendly: true, muzzle: true, rocket: false },
             ];
             let cursor = Some(step(c.add(P2::new(-1.2, 4.0))));
 
@@ -738,7 +741,8 @@ fn run_combat(
     }
 
     if plan.frames == SETTLE - 2 && (!pending_tracers.is_empty() || !pending_bursts.is_empty()) {
-        spawn_fx(&mut commands, atlas, &pending_tracers, &pending_bursts);
+        spawn_fx(&mut commands, atlas, &[], &pending_bursts);
+        crate::gunnery::spawn_rounds(&mut commands, atlas, &pending_tracers, 0.3);
         pending_tracers.clear();
         pending_bursts.clear();
     }
@@ -885,7 +889,7 @@ struct InteriorPlan {
     frames: u32,
 }
 
-const INTERIOR_NAMES: [&str; 25] = [
+const INTERIOR_NAMES: [&str; 29] = [
     "01_shop_interior_lit",
     "02_blackout_ambush_indoor",
     "03_player_home_stove",
@@ -911,6 +915,10 @@ const INTERIOR_NAMES: [&str; 25] = [
     "23_first_smoke",
     "24_fire_upstairs",
     "25_stairwell_down",
+    "26_upstairs_window",
+    "27_wall_in_the_way",
+    "28_rocket_on_a_tank",
+    "29_how_they_end",
 ];
 
 fn retarget_interior(mut commands: Commands, seed: Option<Res<InteriorPlanSeed>>) {
@@ -932,6 +940,7 @@ fn configure_interior_scene(
     sim: &mut WorldSim,
     clock: &mut Clock,
     breaks: &mut Vec<sim::walls::BreakFx>,
+    aim: &mut Option<crate::gunnery::Pointed>,
 ) -> (P2, f32, Vec<TracerFx>) {
     use sim::interior::InteriorKind;
     *sim = WorldSim::new(&heihe.city);
@@ -943,6 +952,7 @@ fn configure_interior_scene(
     sim.body.coat_bonus = 0.35;
 
     match idx {
+        25..=28 => guns::scene(idx - 25, heihe, forces, sim, clock, aim),
         22..=24 => {
             // D2. Use the real clock for every stage of the same fire.
             let eye = P2::new(sim::cutaway::EYE_OFFSET[0], -sim::cutaway::EYE_OFFSET[2]).norm();
@@ -1129,8 +1139,8 @@ fn configure_interior_scene(
             let y2 = sim::interior::FLOOR_H + 1.35;
             let tracers = if let Some(sp0) = spots.first() {
                 vec![
-                    TracerFx { from: [sp0.x, y2, -sp0.y], to: [s_pos1.x, 1.3, -s_pos1.y], friendly: true },
-                    TracerFx { from: [s_pos2.x, 1.35, -s_pos2.y], to: [pat.x, y2, -pat.y], friendly: false },
+                    TracerFx { from: [sp0.x, y2, -sp0.y], to: [s_pos1.x, 1.3, -s_pos1.y], friendly: true, muzzle: true, rocket: false },
+                    TracerFx { from: [s_pos2.x, 1.35, -s_pos2.y], to: [pat.x, y2, -pat.y], friendly: false, muzzle: true, rocket: false },
                 ]
             } else {
                 Vec::new()
@@ -1324,9 +1334,10 @@ fn configure_interior_scene(
             // door between the rooms taken off for boards; a cupboard broken up
             // for the stove; a third hole half knocked through (the yellow ring).
             // 21: 11:30 the same day on the street in front: a T-72's round and a
-            // second one upstairs went off on the front wall (crate::walls::first_wall),
+            // second one upstairs went off on the front wall (Ground::burst_short),
             // holes and soot on the shell and brick in the street.
             // 22: 13:10, in front of the party wall with the 动手 panel open.
+            use sim::shot::Spot;
             use sim::walls::{self as w, Beyond, Side};
             let still = sim::survival::SimInput { clock_running: true, ..Default::default() };
             sim.hour = sim::survival::DAWN_HOUR + 0.001;
@@ -1494,7 +1505,7 @@ fn configure_interior_scene(
                             let floor = 1 + (k % 2) as u8;
                             let on = w::cell_point(intr, c, 0.0);
                             let street = on.add(out_dir.mul(60.0)).add(intr.u.mul(8.0));
-                            let at = w::first_wall(&sim.interiors, street, on.sub(out_dir.mul(1.5)), floor)?;
+                            let at = heihe.ground.burst_short(&sim.interiors, Spot::new(street, 1.9), Spot::on_floor(on.sub(out_dir.mul(1.5)), floor, 1.1))?.at;
                             (at.dist(on) < 0.6).then_some((street, at, floor))
                         })
                         .collect();
@@ -1510,7 +1521,7 @@ fn configure_interior_scene(
                 if let Some((j, picks)) = target {
                     for (street, at, floor) in picks {
                         sim.explode_on_walls(at, floor, 7.8, 95.0, sdmg, wall, false, forces, false, &mut out);
-                        tracers.push(TracerFx { from: [street.x, 1.9, -street.y], to: [at.x, floor as f32 * sim::interior::FLOOR_H + 1.1, -at.y], friendly: false });
+                        tracers.push(TracerFx { from: [street.x, 1.9, -street.y], to: [at.x, floor as f32 * sim::interior::FLOOR_H + 1.1, -at.y], friendly: false, muzzle: true, rocket: false });
                     }
                     let intr = &sim.interiors[j];
                     pat = intr.front_door.outside.add(w::outward(intr, Side::Front).mul(3.0));
@@ -1862,7 +1873,7 @@ fn run_interior(
     atlas: Option<Res<FigureAtlas>>,
     mut screen: Option<ResMut<MenuScreen>>,
     mut panel: Option<ResMut<crate::home_ui::HomePanel>>,
-    (mut debris, mut clear_debris): (Option<ResMut<crate::debris::Breaks>>, Option<ResMut<crate::debris::ClearDebris>>),
+    (mut debris, mut clear_debris, floating): (Option<ResMut<crate::debris::Breaks>>, Option<ResMut<crate::debris::ClearDebris>>, Query<Entity, With<crate::play::TransientFx>>),
 ) {
     let Some(mut plan) = plan else { return };
     let (Some(play), Some(atlas)) = (play.as_deref_mut(), atlas.as_deref()) else {
@@ -1889,8 +1900,16 @@ fn run_interior(
     }
 
     if plan.frames == 0 {
+        // The last picture's smoke stays in the last picture.
+        for e in &floating {
+            commands.entity(e).despawn();
+        }
         let mut thrown = Vec::new();
-        let (pat, zoom, tracers) = configure_interior_scene(plan.index, &heihe, &play.forces, &mut play.sim, &mut clock, &mut thrown);
+        let mut aim = None;
+        let (pat, zoom, tracers) = configure_interior_scene(plan.index, &heihe, &play.forces, &mut play.sim, &mut clock, &mut thrown, &mut aim);
+        play.cursor_world = aim.map(|a| a.at);
+        play.aim_h = aim.and_then(|a| a.h);
+        play.aim_vehicle = aim.and_then(|a| a.vehicle);
         if let Some(d) = debris.as_deref_mut() {
             d.0.extend(thrown);
         }
@@ -1931,7 +1950,7 @@ fn run_interior(
     }
 
     if plan.frames == SETTLE - 2 && !pending_tracers.is_empty() {
-        spawn_fx(&mut commands, atlas, &pending_tracers, &[]);
+        crate::gunnery::spawn_rounds(&mut commands, atlas, &pending_tracers, 0.3);
         pending_tracers.clear();
     }
 

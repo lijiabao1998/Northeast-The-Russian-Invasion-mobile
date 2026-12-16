@@ -73,6 +73,9 @@ pub struct PlayState {
     pub paused: bool,
     pub forces: sim::forces::Forces,
     pub cursor_world: Option<P2>,
+    /// The height pointed at and the vehicle it is on (gunnery.rs).
+    pub aim_h: Option<f32>,
+    pub aim_vehicle: Option<u32>,
     pub preview_barricade: bool,
     pub click_cooldown: f32,
     pub flashlight_yaw: f32,
@@ -112,6 +115,7 @@ pub struct FigureAtlas {
     pub flame_mat: Handle<StandardMaterial>,
     pub ember_mesh: Handle<Mesh>,
     pub wheel_mesh: Handle<Mesh>,
+    pub loose_track_mesh: Handle<Mesh>,
     pub snow_mesh: Handle<Mesh>,
     pub ring_mesh: Handle<Mesh>,
     /// A seller's folding table at the morning market.
@@ -206,6 +210,8 @@ pub struct ActorPools {
     rides: HashMap<u32, living::Ride>,
     tank_turrets: HashMap<u32, Entity>,
     tank_lasers: HashMap<u32, Entity>,
+    tank_tracks: HashMap<u32, Entity>,
+    tank_fires: HashMap<u32, Entity>,
     ghost_preview: Option<Entity>,
     door_ring: Option<Entity>,
     entry_ring: Option<Entity>,
@@ -230,9 +236,9 @@ pub struct ActorPools {
 
 #[derive(Component)]
 pub struct TransientFx {
-    ttl: f32,
-    vel: Vec3,
-    grow: f32,
+    pub ttl: f32,
+    pub vel: Vec3,
+    pub grow: f32,
 }
 
 #[derive(Component)]
@@ -304,6 +310,22 @@ fn build_stall_soup() -> Soup {
     s.boxed(P2::default(), 0.72, [1.4, 0.05, 0.7], 0.0, board);
     s.boxed(P2::new(-0.3, 0.0), 0.77, [0.6, 0.18, 0.5], 0.0, goods);
     s.boxed(P2::new(0.35, 0.05), 0.77, [0.5, 0.12, 0.45], 0.0, tarp);
+    s
+}
+
+/// A track run off its wheels, lying beside the vehicle: links along +Z, the end
+/// of it bunched up.
+fn build_loose_track_soup() -> Soup {
+    let mut s = Soup::default();
+    for k in 0..17 {
+        let z = -1.9 + k as f32 * 0.24;
+        let bend = ((k as f32 - 11.0).max(0.0) * 0.13).powi(2);
+        let shade = if k % 2 == 0 { 0.12 } else { 0.17 };
+        s.boxed(P2::new(bend, -z), 0.0, [0.50, 0.07 + (k % 3) as f32 * 0.015, 0.20], bend * 0.5, Rgb { r: shade, g: shade, b: shade + 0.01 });
+    }
+    for (x, z, h) in [(0.40f32, 2.15f32, 0.16f32), (0.10, 2.22, 0.10), (0.55, 1.95, 0.22)] {
+        s.boxed(P2::new(x, -z), h, [0.48, 0.07, 0.20], x * 2.0, Rgb { r: 0.15, g: 0.15, b: 0.16 });
+    }
     s
 }
 
@@ -912,6 +934,7 @@ pub fn setup_play(
             ..default()
         }),
         ember_mesh: meshes.add(to_mesh(&build_prop_soup([1.45, 0.65, 1.85], Rgb { r: 1.0, g: 0.42, b: 0.10 }))),
+        loose_track_mesh: meshes.add(to_mesh(&build_loose_track_soup())),
         wheel_mesh: meshes.add(to_mesh(&build_prop_soup([0.36, 0.82, 0.82], Rgb { r: 0.10, g: 0.11, b: 0.12 }))),
         snow_mesh: meshes.add(to_mesh(&build_prop_soup([0.09, 0.09, 0.09], Rgb { r: 1.0, g: 1.0, b: 1.0 }))),
         ring_mesh: meshes.add(to_mesh(&build_ring_soup())),
@@ -1041,6 +1064,8 @@ pub fn setup_play(
         paused: false,
         forces: seed.0.clone(),
         cursor_world: None,
+        aim_h: None,
+        aim_vehicle: None,
         preview_barricade: false,
         click_cooldown: 0.0,
         flashlight_yaw: init_yaw,
@@ -1283,10 +1308,6 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
     ));
 }
 
-fn mouse_ground(cam: &Camera, cam_tf: &GlobalTransform, window: &Window) -> Option<P2> {
-    ground_at(cam, cam_tf, window.cursor_position()?)
-}
-
 /// The point on the ground under a point on the screen (logical pixels).
 pub fn ground_at(cam: &Camera, cam_tf: &GlobalTransform, screen: Vec2) -> Option<P2> {
     let ray = cam.viewport_to_world(cam_tf, screen).ok()?;
@@ -1307,27 +1328,13 @@ pub fn spawn_fx(
     tracers: &[TracerFx],
     explosions: &[ExplosionFx],
 ) {
-    for t in tracers {
-        let a = Vec3::from_array(t.from);
-        let b = Vec3::from_array(t.to);
-        let mid = (a + b) * 0.5;
-        let len = a.distance(b).max(0.2);
-        let look = Transform::from_translation(mid)
-            .looking_at(b, Vec3::Y)
-            .with_scale(Vec3::new(1.0, 1.0, len));
-        commands.spawn((
-            Mesh3d(atlas.tracer_mesh.clone()),
-            MeshMaterial3d(atlas.fire_mat.clone()),
-            look,
-            TransientFx { ttl: 0.10, vel: Vec3::ZERO, grow: 0.0 },
-        ));
-    }
+    crate::gunnery::spawn_rounds(commands, atlas, tracers, 0.0);
     for e in explosions {
         let scale = (e.radius * 0.28).clamp(0.8, 3.0);
         commands.spawn((
             Mesh3d(atlas.burst_mesh.clone()),
             MeshMaterial3d(atlas.fire_mat.clone()),
-            Transform::from_xyz(e.at.x, 0.8, -e.at.y).with_scale(Vec3::splat(scale)),
+            Transform::from_xyz(e.at.x, e.h.max(0.8), -e.at.y).with_scale(Vec3::splat(scale)),
             PointLight {
                 color: Color::srgb(1.0, 0.5, 0.15),
                 intensity: 120_000.0,
@@ -1337,6 +1344,10 @@ pub fn spawn_fx(
             },
             TransientFx { ttl: 0.35, vel: Vec3::Y * 1.4, grow: 1.5 },
         ));
+        // Upstairs the soot is on the wall (facade.rs), not on the street.
+        if e.h > 2.5 {
+            continue;
+        }
         commands.spawn((
             Mesh3d(atlas.soot_mesh.clone()),
             MeshMaterial3d(atlas.soot_mat.clone()),
@@ -1555,9 +1566,12 @@ pub fn step_play(
 
     // With touch controls the aim is where a finger last put it (touch.rs);
     // otherwise it is under the mouse.
-    let aim = match touch.as_deref() {
-        Some(t) => t.world,
-        None => mouse_ground(eye_q.1, eye_q.2, &window),
+    let (aim, aim_h, aim_vehicle) = match touch.as_deref() {
+        Some(t) => (t.world, t.grip.map(|g| g.h), t.grip.map(|g| g.id)),
+        None => window
+            .cursor_position()
+            .and_then(|c| crate::gunnery::pointed_at(&play.sim, &heihe.ground, eye_q.1, eye_q.2, c, false))
+            .map_or((None, None, None), |p| (Some(p.at), p.h, p.vehicle)),
     };
     let touch_fire = touch.as_deref().is_some_and(|t| t.fire);
     let touch_militia = touch.as_deref_mut().is_some_and(|t| std::mem::take(&mut t.militia));
@@ -1567,6 +1581,8 @@ pub fn step_play(
     }
     let touch_militia_to = if touch_militia && !map_open { aim } else { None };
     play.cursor_world = aim;
+    play.aim_h = aim_h;
+    play.aim_vehicle = aim_vehicle;
     if let Some(c) = aim {
         let d = c.sub(play.sim.player_at);
         if d.len() > 0.35 {
@@ -1683,6 +1699,7 @@ pub fn step_play(
             None
         },
         fire_rpg_at: if !map_open && keys.just_pressed(KeyCode::KeyF) { aim } else { None },
+        aim_h,
         throw_molotov_at: if !map_open && keys.just_pressed(KeyCode::KeyV) { aim } else { None },
         throw_grenade_at: if !map_open && keys.just_pressed(KeyCode::KeyY) { aim } else { None },
         throw_smoke_at: if !map_open && keys.just_pressed(KeyCode::KeyO) { aim } else { None },
@@ -1809,6 +1826,7 @@ pub fn step_play(
                     sprinting: input.sprinting,
                     interact_held: input.interact_held,
                     fire_at: input.fire_at,
+                    aim_h: input.aim_h,
                     clock_running: input.clock_running,
                     ..Default::default()
                 }
@@ -1820,6 +1838,7 @@ pub fn step_play(
             fx.tracers.extend(out.tracers);
             fx.explosions.extend(out.explosions);
             fx.breaks.extend(out.breaks);
+            fx.impacts.extend(out.impacts);
             fx.footstep |= out.footstep;
             fx.mortar_whistle |= out.mortar_whistle;
             fx.sms_arrived |= out.sms_arrived;
@@ -1882,8 +1901,13 @@ pub fn step_play(
     if fx.slab_collapse {
         audio_q.slab_collapse = true;
     }
-    if !fx.tracers.is_empty() {
-        audio_q.gunfire = audio_q.gunfire.saturating_add(fx.tracers.len() as u32);
+    // One sound to a shot, however many pieces its way is drawn in.
+    for t in fx.tracers.iter().filter(|t| t.muzzle) {
+        if t.rocket {
+            audio_q.rocket = true;
+        } else {
+            audio_q.gunfire = audio_q.gunfire.saturating_add(1);
+        }
     }
     for e in &fx.explosions {
         audio_q.explosions.push(e.at.dist(play.sim.player_at));
@@ -1925,9 +1949,17 @@ pub fn step_play(
 
 
     spawn_fx(&mut commands, &atlas, &fx.tracers, &fx.explosions);
+    crate::gunnery::spawn_impacts(&mut commands, &atlas, &fx.impacts);
     if let Some(b) = breaks.as_deref_mut() {
         b.0.append(&mut fx.breaks);
     }
+}
+
+/// Over a vehicle's engine, on the map.
+fn engine_at(t: &sim::survival::TankUnit) -> P2 {
+    let s = sim::armour::shape(t.kind);
+    let z = if s.engine_front { s.hull.z1 * 0.62 } else { s.hull.z0 * 0.62 };
+    t.at.add(P2::new(t.hull_yaw.cos(), t.hull_yaw.sin()).mul(z))
 }
 
 pub(crate) fn vault_hop_y(vault_t: f32) -> f32 {
@@ -2668,19 +2700,38 @@ pub fn sync_actors(
     let mut seen_wemb = HashSet::new();
     let mut seen_wwhl = HashSet::new();
     for w in &play.sim.wrecks {
+        use sim::armour::Ending;
         let mi = w.kind.index();
-        let hull_tf = Transform::from_xyz(w.at.x, -0.05, -w.at.y)
-            .with_rotation(Quat::from_euler(EulerRot::YXZ, w.hull_yaw + std::f32::consts::FRAC_PI_2, 0.04, 0.06));
-        upsert_pooled(&mut commands, &mut pools.wrecks_hull, &mut pool_q, w.id, atlas.tank_hull_meshes[mi].clone(), &atlas.wreck_charred_mat, hull_tf, &mut seen);
+        // Left by its crew it stands there whole; the others are burnt black.
+        let stands = w.ending == Ending::Left;
+        let skin = if stands { &mats.matte } else { &atlas.wreck_charred_mat };
+        let (sunk, pitch, roll) = if stands { (0.0, 0.0, 0.0) } else { (-0.05, 0.04, 0.06) };
+        let hull_tf = Transform::from_xyz(w.at.x, sunk, -w.at.y)
+            .with_rotation(Quat::from_euler(EulerRot::YXZ, w.hull_yaw + std::f32::consts::FRAC_PI_2, pitch, roll));
+        upsert_pooled(&mut commands, &mut pools.wrecks_hull, &mut pool_q, w.id, atlas.tank_hull_meshes[mi].clone(), skin, hull_tf, &mut seen);
 
         let turret_y = w.kind.turret_mount_y();
-        let turret_tf = Transform::from_xyz(w.at.x, turret_y - 0.04, -w.at.y)
-            .with_rotation(Quat::from_euler(EulerRot::YXZ, w.turret_yaw + std::f32::consts::FRAC_PI_2 + 0.3, -0.06, 0.05));
-        upsert_pooled(&mut commands, &mut pools.wrecks_turret, &mut pool_q, w.id, atlas.tank_turret_meshes[mi].clone(), &atlas.wreck_charred_mat, turret_tf, &mut seen_wtur);
+        let turret_tf = if w.ending == Ending::Ammo {
+            // Its ammunition went: the turret lies beside it, on its roof.
+            let side = if w.id % 2 == 0 { 1.0 } else { -1.0 };
+            let a = w.hull_yaw + side * (1.25 + (w.id % 5) as f32 * 0.2);
+            let p = w.at.add(P2::new(a.cos(), a.sin()).mul(3.7));
+            Transform::from_xyz(p.x, 0.70, -p.y)
+                .with_rotation(Quat::from_euler(EulerRot::YXZ, w.turret_yaw + 2.2 * side, 0.10, std::f32::consts::PI - 0.22))
+        } else if stands {
+            hull_tf.mul_transform(Transform::from_xyz(0.0, turret_y, 0.0).with_rotation(Quat::from_rotation_y(w.turret_yaw - w.hull_yaw)))
+        } else {
+            Transform::from_xyz(w.at.x, turret_y - 0.04, -w.at.y)
+                .with_rotation(Quat::from_euler(EulerRot::YXZ, w.turret_yaw + std::f32::consts::FRAC_PI_2 + 0.3, -0.06, 0.05))
+        };
+        upsert_pooled(&mut commands, &mut pools.wrecks_turret, &mut pool_q, w.id, atlas.tank_turret_meshes[mi].clone(), skin, turret_tf, &mut seen_wtur);
 
         if w.smoke_ttl > 0.0 {
             let emb_tf = Transform::from_xyz(w.at.x, turret_y * 0.52, -w.at.y);
             upsert_pooled(&mut commands, &mut pools.wrecks_ember, &mut pool_q, w.id, atlas.ember_mesh.clone(), &atlas.ember_mat, emb_tf, &mut seen_wemb);
+        }
+        if stands {
+            continue;
         }
         let wheel_off = P2::new((w.id as f32 * 1.7).cos() * 2.5, (w.id as f32 * 2.3).sin() * 2.5);
         let wp = w.at.add(wheel_off);
@@ -2770,11 +2821,15 @@ pub fn sync_actors(
                 }
             }
             for t in &play.sim.tanks {
-                if t.hp > 0.0 && t.hp < t.kind.max_hp() * 0.45 && t.at.dist(play.sim.player_at) <= 130.0 {
+                // The engine smokes when it has stopped it, and when it is on fire.
+                let engine = t.hurt.stopped && !t.hurt.track;
+                let burning = t.hurt.fire_s > 0.0;
+                if t.hp > 0.0 && (engine || burning || t.hp < t.kind.max_hp() * 0.45) && t.at.dist(play.sim.player_at) <= 130.0 {
+                    let tail = if engine || burning { engine_at(t) } else { t.at };
                     commands.spawn((
                         Mesh3d(atlas.smoke_puff_mesh.clone()),
                         MeshMaterial3d(atlas.smoke_dark_mat.clone()),
-                        Transform::from_xyz(t.at.x, 1.35, -t.at.y).with_scale(Vec3::splat(0.85)),
+                        Transform::from_xyz(tail.x, 1.35, -tail.y).with_scale(Vec3::splat(if burning { 1.05 } else { 0.85 })),
                         TransientFx { ttl: 1.5, vel: Vec3::new(0.35, 1.7, -0.2), grow: 0.35 },
                     ));
                 }
@@ -2872,9 +2927,31 @@ pub fn sync_actors(
     let mut seen_hulls = HashSet::new();
     let mut seen_turrets = HashSet::new();
     let mut seen_lasers = HashSet::new();
+    let mut seen_tracks = HashSet::new();
+    let mut seen_fires = HashSet::new();
     for t in &play.sim.tanks {
         let mi = t.kind.index();
-        let hull_tf=pools.rides.entry(t.id).or_default().update(t.at,t.hull_yaw,play.sim.sim_time,&surface);
+        let mut hull_tf=pools.rides.entry(t.id).or_default().update(t.at,t.hull_yaw,play.sim.sim_time,&surface);
+        if t.hurt.track {
+            // Off its track it sits down on that side, and the track lies beside it.
+            let shape = sim::armour::shape(t.kind);
+            let side = if t.id % 2 == 0 { 1.0 } else { -1.0 };
+            let (mesh, lie) = if shape.wheels {
+                (&atlas.wheel_mesh, Transform::from_xyz(side * (shape.gear.x + 0.75), 0.20, 1.1).with_rotation(Quat::from_rotation_z(1.45)))
+            } else {
+                (&atlas.loose_track_mesh, Transform::from_xyz(side * (shape.gear.x + 0.42), 0.02, 0.6).with_rotation(Quat::from_rotation_y(if side < 0.0 { std::f32::consts::PI } else { 0.0 })))
+            };
+            upsert_pooled(&mut commands, &mut pools.tank_tracks, &mut pool_q, t.id, mesh.clone(), &mats.matte, hull_tf.mul_transform(lie), &mut seen_tracks);
+            hull_tf = hull_tf.mul_transform(Transform::from_rotation(Quat::from_rotation_z(-side * 0.028)));
+        }
+        if t.hurt.fire_s > 0.0 {
+            let at = engine_at(t);
+            let p = time.elapsed_secs() + t.id as f32;
+            let tf = Transform::from_xyz(at.x, sim::armour::shape(t.kind).hull.y1 - 0.05, -at.y)
+                .with_rotation(Quat::from_rotation_y(p.sin() * 0.3))
+                .with_scale(Vec3::new(0.95, 0.80 + 0.14 * (p * 9.0).sin(), 0.95));
+            upsert_pooled(&mut commands, &mut pools.tank_fires, &mut pool_q, t.id, atlas.flame_mesh.clone(), &atlas.flame_mat, tf, &mut seen_fires);
+        }
         upsert_pooled(&mut commands, &mut pools.tank_hulls, &mut pool_q, t.id, atlas.tank_hull_meshes[mi].clone(), &mats.matte, hull_tf, &mut seen_hulls);
 
         let turret_y = t.kind.turret_mount_y();
@@ -2900,6 +2977,8 @@ pub fn sync_actors(
     prune_pool(&mut commands, &mut pools.tank_hulls, &seen_hulls);
     prune_pool(&mut commands, &mut pools.tank_turrets, &seen_turrets);
     prune_pool(&mut commands, &mut pools.tank_lasers, &seen_lasers);
+    prune_pool(&mut commands, &mut pools.tank_tracks, &seen_tracks);
+    prune_pool(&mut commands, &mut pools.tank_fires, &seen_fires);
 
     let ghost_idx = barricade_mesh_idx(play.sim.selected_barricade);
     let ghost_tf = if play.preview_barricade && !play.sim.dead {

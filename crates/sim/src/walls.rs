@@ -908,75 +908,6 @@ pub fn draw_scars(intr: &Interior, floor: u8, soup: &mut crate::soup::Soup, floo
     }
 }
 
-/// Where a round fired from `from` (outside) at `to` (in a room, on `floor`)
-/// meets the room's wall, if it does not come in through an opening: it bursts
-/// there, on the outside of the wall, a hand's breadth short of it. `None`
-/// when it comes in through a window, an open or broken door or a hole, or
-/// `to` is in no room. Direct-fire rounds (tank and BMP cannon, rockets) go
-/// off on the first thing they hit; they do not reach the man behind the wall.
-pub fn first_wall(interiors: &[Interior], from: P2, to: P2, floor: u8) -> Option<P2> {
-    let intr = interiors.iter().find(|r| r.contains(to) && (floor as usize) < r.num_floors.max(1) as usize)?;
-    if intr.contains(from) {
-        return None;
-    }
-    let (u0, v0) = intr.to_local(from);
-    let (u1, v1) = intr.to_local(to);
-    let (du, dv) = (u1 - u0, v1 - v0);
-    // Liang-Barsky: where the line comes into the room's rectangle.
-    let mut t_in = 0.0f32;
-    let mut side = Side::Front;
-    for (p, q, s) in [
-        (-du, u0 + intr.half_w, Side::Left),
-        (du, intr.half_w - u0, Side::Right),
-        (-dv, v0, Side::Front),
-        (dv, intr.depth - v0, Side::Back),
-    ] {
-        if p.abs() < 1e-6 {
-            continue;
-        }
-        let t = q / p;
-        if p < 0.0 && t > t_in {
-            t_in = t;
-            side = s;
-        }
-    }
-    if t_in <= 0.0 || t_in >= 1.0 {
-        return None;
-    }
-    let (ue, ve) = (u0 + du * t_in, v0 + dv * t_in);
-    let along = if side.runs_along_u() { ue } else { ve };
-    if floor == 0 {
-        if side == Side::Front {
-            if intr.windows.iter().any(|w| along >= w.u_a.min(w.u_b) && along <= w.u_a.max(w.u_b)) {
-                return None;
-            }
-            let d = &intr.front_door;
-            if (d.open || d.destroyed) && (along - d.u_center).abs() <= d.width * 0.5 {
-                return None;
-            }
-        }
-        if side == Side::Back {
-            if let Some(d) = &intr.back_door {
-                if (d.open || d.destroyed) && (along - d.u_center).abs() <= d.width * 0.5 {
-                    return None;
-                }
-            }
-        }
-    }
-    let hole = intr.scars.iter().any(|s| {
-        s.floor == floor && s.side == side && s.see_through() && cell(intr, side, s.cell).is_some_and(|c| {
-            let (a, b) = s.span(&c);
-            along >= a && along <= b
-        })
-    });
-    if hole {
-        return None;
-    }
-    let len = (du * du + dv * dv).sqrt().max(0.01);
-    let back = (0.12 / len).min(t_in);
-    Some(intr.to_world(u0 + du * (t_in - back), v0 + dv * (t_in - back)))
-}
-
 /// Height of a storey, for drawing holes on upper floors.
 pub fn storey_base(floor: u8) -> f32 {
     floor as f32 * FLOOR_H
@@ -1127,6 +1058,10 @@ pub(crate) mod tests {
         // Aimed at someone on the floor above, at a stretch of the front wall
         // (your flat's ground floor is all windows and the door: a round aimed
         // there comes in through the glass).
+        let shell = |sim: &crate::survival::WorldSim, from: P2, to: P2, floor: u8| {
+            use crate::shot::Spot;
+            h.ground.burst_short(&sim.interiors, Spot::new(from, 1.9), Spot::on_floor(to, floor, 1.1)).map(|s| s.at)
+        };
         let intr = &sim.interiors[home];
         let out_dir = outward(intr, Side::Front);
         let (street, inside, at) = cells(intr, Side::Front)
@@ -1135,8 +1070,8 @@ pub(crate) mod tests {
             .find_map(|c| {
                 let on = cell_point(intr, c, 0.0);
                 let (street, inside) = (on.add(out_dir.mul(60.0)), on.sub(out_dir.mul(1.5)));
-                assert!(first_wall(&sim.interiors, street, inside, 0).is_none(), "downstairs it comes in through the glass");
-                let at = first_wall(&sim.interiors, street, inside, 1)?;
+                assert!(shell(&sim, street, inside, 0).is_none(), "downstairs it comes in through the glass");
+                let at = shell(&sim, street, inside, 1)?;
                 (at.dist(on) < 0.3).then_some((street, inside, at))
             })
             .expect("a stretch of front wall on the street upstairs");
@@ -1156,12 +1091,12 @@ pub(crate) mod tests {
         sim.explode_on_walls(at, 1, 7.8, 95.0, sdmg, weapon_mul("t72b3"), false, &h.forces, false, &mut out);
         assert!(front(&sim).iter().any(|s| s.open == 2 && s.floor == 1), "a breach on the second");
         // The third comes in through the hole.
-        assert!(first_wall(&sim.interiors, street, inside, 1).is_none(), "through the hole");
+        assert!(shell(&sim, street, inside, 1).is_none(), "through the hole");
     }
 
     /// The thresholds and the weapons against destruction.md's table of
     /// explosive hits on walls (hits on one spot, the burst 0.12 m off the wall
-    /// as first_wall leaves it).
+    /// as Ground::burst_short leaves it).
     #[test]
     fn hits_to_hole_each_wall_follow_the_research() {
         let t = get();

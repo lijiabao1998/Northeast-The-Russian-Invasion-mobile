@@ -222,6 +222,29 @@ impl VehicleKind {
         }
     }
 
+    /// Its row in data/armour.json.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::T72B3 => "t72b3",
+            Self::T80Bvm => "t80bvm",
+            Self::T90M => "t90m",
+            Self::T62M => "t62m",
+            Self::Tos1A => "tos1a",
+            Self::Bmpt => "bmpt",
+            Self::Bmp3 => "bmp3",
+            Self::Btr82A => "btr82a",
+            Self::Bmd4M => "bmd4m",
+            Self::TigrM => "tigr_m",
+            Self::Ztz99A => "ztz99a",
+            Self::Ztz96B => "ztz96b",
+            Self::Ztq15 => "ztq15",
+            Self::Zbd04A => "zbd04a",
+            Self::Zbl08 => "zbl08",
+            Self::Pgz09 => "pgz09",
+            Self::Csk181 => "csk181",
+        }
+    }
+
     pub const fn forces_key(self) -> Option<&'static str> {
         match self {
             Self::T72B3 => Some("t72b3"),

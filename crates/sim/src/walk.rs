@@ -10,7 +10,8 @@ const CELL: f32 = 24.0;
 
 pub struct Ground {
     rings: Vec<Vec<P2>>,
-    ring_bids: Vec<i64>,
+    /// How high each building stands, metres.
+    ring_tops: Vec<f32>,
     /// cell -> rings whose bounding box touches it
     grid: HashMap<(i32, i32), Vec<u32>>,
     enterable: HashMap<u32, Vec<usize>>,
@@ -36,7 +37,7 @@ impl Ground {
         }
 
         let mut rings = Vec::new();
-        let mut ring_bids = Vec::new();
+        let mut ring_tops = Vec::new();
         let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
         let mut enterable = HashMap::new();
         for b in city.buildings.iter().filter(|b| b.solid) {
@@ -57,11 +58,11 @@ impl Ground {
                 }
             }
             rings.push(b.footprint.clone());
-            ring_bids.push(b.id);
+            ring_tops.push(b.height);
         }
         Ground {
             rings,
-            ring_bids,
+            ring_tops,
             grid,
             enterable,
             bank: city.bank.clone(),
@@ -103,6 +104,41 @@ impl Ground {
             }
         }
         best
+    }
+
+    /// The buildings whose outlines a line may touch (each once).
+    pub(crate) fn rings_near(&self, a: P2, b: P2) -> Vec<u32> {
+        let steps = (a.dist(b) / 8.0).ceil().max(1.0) as usize;
+        let mut ids: Vec<u32> = Vec::new();
+        let mut last = None;
+        for s in 0..=steps {
+            let p = a.lerp(b, s as f32 / steps as f32);
+            let at = (cell(p.x), cell(p.y));
+            if last == Some(at) {
+                continue;
+            }
+            last = Some(at);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(list) = self.grid.get(&(at.0 + dx, at.1 + dy)) {
+                        ids.extend_from_slice(list);
+                    }
+                }
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// A building's outline and how high it stands.
+    pub(crate) fn ring(&self, id: u32) -> (&[P2], f32) {
+        (&self.rings[id as usize], self.ring_tops[id as usize])
+    }
+
+    /// The rooms you can enter in a building.
+    pub(crate) fn rooms_of(&self, id: u32) -> &[usize] {
+        self.enterable.get(&id).map_or(&[], |l| l.as_slice())
     }
 
     pub fn solid_count(&self) -> usize {
@@ -296,34 +332,6 @@ impl Ground {
 
     /// Line-of-sight & gunfire trace accounting for enterable windows, partition walls, closed doors, and curtains.
     pub fn clear_line_with_interiors(&self, interiors: &[Interior], a: P2, b: P2, ignore_curtains: bool) -> bool {
-        self.trace_clear(interiors, None, a, b, ignore_curtains)
-    }
-
-    /// Fire trace allowing shots fired from inside `shooter_intr` toward any outdoor target
-    /// to pass cleanly out of the shooter's building (windows/balconies/rooftops) while still
-    /// colliding against all other solid buildings along the street.
-    pub fn clear_shot_from_interior(
-        &self,
-        interiors: &[Interior],
-        shooter_intr: Option<usize>,
-        from: P2,
-        to: P2,
-    ) -> bool {
-        let skip_bid = shooter_intr
-            .and_then(|i| interiors.get(i))
-            .filter(|intr| !intr.contains(to))
-            .map(|intr| intr.building_id);
-        self.trace_clear(interiors, skip_bid, from, to, true)
-    }
-
-    fn trace_clear(
-        &self,
-        interiors: &[Interior],
-        skip_bid: Option<i64>,
-        a: P2,
-        b: P2,
-        ignore_curtains: bool,
-    ) -> bool {
         let len = a.dist(b);
         if len < 0.05 {
             return true;
@@ -338,9 +346,6 @@ impl Ground {
                     let Some(ids) = self.grid.get(&(cx + dx, cy + dy)) else { continue };
                     for &id in ids {
                         if !checked.insert(id) {
-                            continue;
-                        }
-                        if skip_bid == Some(self.ring_bids[id as usize]) {
                             continue;
                         }
                         let spans = spans_inside(a, b, &self.rings[id as usize]);
