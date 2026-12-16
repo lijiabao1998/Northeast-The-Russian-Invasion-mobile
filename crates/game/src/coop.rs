@@ -12,7 +12,7 @@
 
 use crate::menu_ui::{MenuAction, MenuScreen};
 use crate::play::{skin::Live, PlayState};
-use crate::{Clock, Eye, Heihe, Player};
+use crate::{Clock, Eye, Heihe};
 use bevy::picking::prelude::Pickable;
 use bevy::prelude::*;
 use net::find::{Finder, Found};
@@ -900,14 +900,12 @@ fn setup_mates(
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    player_mat: Query<&MeshMaterial3d<StandardMaterial>, With<Player>>,
-    player_mesh: Query<&Mesh3d, With<Player>>,
 ) {
     let font: Handle<Font> = assets.load("fonts/NotoSansSC-VF.ttf");
-    let (Ok(mat), Ok(mesh)) = (player_mat.single(), player_mesh.single()) else { return };
     let ring = meshes.add(Annulus::new(0.48, 0.66));
     for i in 0..SHOWN {
-        commands.spawn((Mesh3d(mesh.0.clone()), MeshMaterial3d(mat.0.clone()), Transform::default(), Visibility::Hidden, MateFigure(i), Live::mate(i)));
+        // Their body comes with play::skin::setup.
+        commands.spawn((Transform::default(), Visibility::Hidden, MateFigure(i), Live::mate(i)));
         let m = materials.add(StandardMaterial { base_color: Color::WHITE, unlit: true, alpha_mode: AlphaMode::Blend, ..default() });
         commands.spawn((
             Mesh3d(ring.clone()),

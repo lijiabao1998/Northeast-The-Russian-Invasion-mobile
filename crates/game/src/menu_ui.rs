@@ -5,7 +5,6 @@ use bevy::{
 };
 use sim::{
     city::City,
-    figure::AnimState,
     forces::Forces,
     geom::P2,
     survival::{hm, Barricade, BarricadeKind, PrimaryWeapon, VehicleKind, WorldSim},
@@ -15,7 +14,7 @@ use sim::{
 use crate::{
     audio::AudioState,
     map_ui::TacticalMap,
-    play::{AtlasKey, FigureAtlas, PlayState, SootMark},
+    play::{PlayState, SootMark},
     Clock, Player,
 };
 
@@ -1007,8 +1006,7 @@ fn load_world_and_player(
     mut world: sim::survival::WorldSim,
     play: &mut PlayState,
     clock: &mut Clock,
-    atlas: &FigureAtlas,
-    player: &mut Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
+    player: &mut Single<(&mut Player, &mut Transform)>,
     soot_q: &Query<Entity, With<SootMark>>,
 ) {
     for intr in &mut world.interiors {
@@ -1028,19 +1026,10 @@ fn load_world_and_player(
     for e in soot_q {
         commands.entity(e).despawn();
     }
-    let (who, tf, pmesh) = &mut **player;
+    let (who, tf) = &mut **player;
     who.at = play.sim.player_at;
     tf.translation = Vec3::new(who.at.x, 0.0, -who.at.y);
     tf.rotation = Quat::from_rotation_y(play.sim.player_facing + std::f32::consts::FRAC_PI_2);
-    let variant = u8::from(play.sim.body.coat_bonus > 0.0) | (u8::from(play.sim.inv.has_rifle) << 1);
-    if let Some(h) = atlas.meshes.get(&AtlasKey {
-        role: sim::figure::Role::Civilian,
-        variant,
-        anim: AnimState::Idle,
-        frame: 0,
-    }) {
-        pmesh.0 = h.clone();
-    }
 }
 
 fn reset_world_and_player(
@@ -1049,8 +1038,7 @@ fn reset_world_and_player(
     heihe: &crate::Heihe,
     play: &mut PlayState,
     clock: &mut Clock,
-    atlas: &FigureAtlas,
-    player: &mut Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
+    player: &mut Single<(&mut Player, &mut Transform)>,
     soot_q: &Query<Entity, With<SootMark>>,
 ) {
     apply_scenario(scenario, &heihe.city, &heihe.ground, &play.forces, &mut play.sim, clock);
@@ -1062,19 +1050,10 @@ fn reset_world_and_player(
     for e in soot_q {
         commands.entity(e).despawn();
     }
-    let (who, tf, pmesh) = &mut **player;
+    let (who, tf) = &mut **player;
     who.at = play.sim.player_at;
     tf.translation = Vec3::new(who.at.x, 0.0, -who.at.y);
     tf.rotation = Quat::from_rotation_y(play.sim.player_facing + std::f32::consts::FRAC_PI_2);
-    let variant = u8::from(play.sim.body.coat_bonus > 0.0) | (u8::from(play.sim.inv.has_rifle) << 1);
-    if let Some(h) = atlas.meshes.get(&AtlasKey {
-        role: sim::figure::Role::Civilian,
-        variant,
-        anim: AnimState::Idle,
-        frame: 0,
-    }) {
-        pmesh.0 = h.clone();
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1105,15 +1084,14 @@ fn drive_menus(
     mut queue: ResMut<MenuActionQueue>,
     mut play: Option<ResMut<PlayState>>,
     mut map: Option<ResMut<TacticalMap>>,
-    (heihe, atlas, mut clock, mut audio_state, mut save_info, mut coop): (
+    (heihe, mut clock, mut audio_state, mut save_info, mut coop): (
         Res<crate::Heihe>,
-        Option<Res<FigureAtlas>>,
         ResMut<Clock>,
         ResMut<AudioState>,
         ResMut<SaveInfo>,
         Option<ResMut<crate::coop::Coop>>,
     ),
-    mut player: Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
+    mut player: Single<(&mut Player, &mut Transform)>,
     soot_q: Query<Entity, With<SootMark>>,
     mut exit: MessageWriter<AppExit>,
     mut ui_size: Option<ResMut<crate::fit::UiSize>>,
@@ -1161,8 +1139,8 @@ fn drive_menus(
     // A join came through: the host's world, seen from this player's place.
     if let Some(c) = coop.as_deref_mut() {
         if let Some((guest, world)) = c.joined.take() {
-            if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
-                load_world_and_player(&mut commands, world, p, &mut clock, atl, &mut player, &soot_q);
+            if let Some(p) = play.as_deref_mut() {
+                load_world_and_player(&mut commands, world, p, &mut clock, &mut player, &soot_q);
                 p.started = true;
                 p.click_cooldown = 0.24;
                 c.begin_guest(guest);
@@ -1176,8 +1154,8 @@ fn drive_menus(
         // the 联机 page, which says why.
         if let Some(why) = c.ended.take() {
             c.end(None, "", "");
-            if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
-                reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, atl, &mut player, &soot_q);
+            if let Some(p) = play.as_deref_mut() {
+                reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, &mut player, &soot_q);
                 p.started = false;
             }
             if let Some(m) = map.as_deref_mut() {
@@ -1225,10 +1203,10 @@ fn drive_menus(
                     c.status = e;
                     continue;
                 }
-                if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
+                if let Some(p) = play.as_deref_mut() {
                     match saved {
-                        Some(w) => load_world_and_player(&mut commands, w, p, &mut clock, atl, &mut player, &soot_q),
-                        None => reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, atl, &mut player, &soot_q),
+                        Some(w) => load_world_and_player(&mut commands, w, p, &mut clock, &mut player, &soot_q),
+                        None => reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, &mut player, &soot_q),
                     }
                     p.started = true;
                     p.click_cooldown = 0.24;
@@ -1244,8 +1222,8 @@ fn drive_menus(
                 }
             }
             MenuAction::StartGame => {
-                if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
-                    reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, atl, &mut player, &soot_q);
+                if let Some(p) = play.as_deref_mut() {
+                    reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, &mut player, &soot_q);
                     p.started = true;
                     p.click_cooldown = 0.24;
                 }
@@ -1256,9 +1234,9 @@ fn drive_menus(
             }
             MenuAction::Continue => {
                 let loaded = sim::save::latest().and_then(|s| sim::save::read(s).ok());
-                if let (Some(mut world), Some(p), Some(atl)) = (loaded, play.as_deref_mut(), atlas.as_deref()) {
+                if let (Some(mut world), Some(p)) = (loaded, play.as_deref_mut()) {
                     world.add_rooms_since(&heihe.city);
-                    load_world_and_player(&mut commands, world, p, &mut clock, atl, &mut player, &soot_q);
+                    load_world_and_player(&mut commands, world, p, &mut clock, &mut player, &soot_q);
                     p.started = true;
                     p.click_cooldown = 0.24;
                     if let Some(m) = map.as_deref_mut() {
@@ -1283,8 +1261,8 @@ fn drive_menus(
             }
             MenuAction::CycleScenario => {
                 scenario.0 = (scenario.0 + 1) % SCENARIO_NAMES.len();
-                if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
-                    reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, atl, &mut player, &soot_q);
+                if let Some(p) = play.as_deref_mut() {
+                    reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, &mut player, &soot_q);
                 }
             }
             MenuAction::OpenControls => {
@@ -1314,8 +1292,8 @@ fn drive_menus(
                 }
             }
             MenuAction::RestartGame => {
-                if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
-                    reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, atl, &mut player, &soot_q);
+                if let Some(p) = play.as_deref_mut() {
+                    reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, &mut player, &soot_q);
                     p.started = true;
                     p.click_cooldown = 0.24;
                 }
@@ -1334,8 +1312,8 @@ fn drive_menus(
                     }
                 }
                 *save_info = SaveInfo::read();
-                if let (Some(p), Some(atl)) = (play.as_deref_mut(), atlas.as_deref()) {
-                    reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, atl, &mut player, &soot_q);
+                if let Some(p) = play.as_deref_mut() {
+                    reset_world_and_player(&mut commands, scenario.0, &heihe, p, &mut clock, &mut player, &soot_q);
                     p.started = false;
                 }
                 if let Some(m) = map.as_deref_mut() {

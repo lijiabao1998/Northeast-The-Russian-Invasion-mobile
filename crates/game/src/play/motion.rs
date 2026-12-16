@@ -295,7 +295,7 @@ impl Reaction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sim::figure::{build_figure, FigureOpts, HeldItem};
+    use sim::figure::{rig::joints, FigureOpts, HeldItem};
     use AnimState::*;
 
     fn actor(state: AnimState) -> Actor {
@@ -322,17 +322,13 @@ mod tests {
                 item: HeldItem::Rifle,
                 ..Default::default()
             };
-            let start = build_figure(&opts, &sample(state, speed, 0));
+            let start = joints(&opts, &sample(state, speed, 0));
             for i in 1..frames(state) {
-                let model = build_figure(&opts, &sample(state, speed, i));
-                assert_eq!(model.pos.len(), start.pos.len());
-                assert!(model.pos.iter().flatten().all(|p| p.is_finite()));
+                let now = joints(&opts, &sample(state, speed, i));
+                let all = |f: &sim::figure::Frame| [f.pos, f.rot[0], f.rot[1], f.rot[2]].concat();
+                assert!(now.iter().flat_map(all).all(|v| v.is_finite()));
                 assert!(
-                    model
-                        .pos
-                        .iter()
-                        .zip(&start.pos)
-                        .any(|(a, b)| a.iter().zip(b).any(|(a, b)| (a - b).abs() > 0.001)),
+                    now.iter().flat_map(all).zip(start.iter().flat_map(all)).any(|(a, b)| (a - b).abs() > 0.001),
                     "{state:?}/{i}"
                 );
             }

@@ -171,64 +171,41 @@ pub struct Shape {
     pub wheels: bool,
 }
 
-/// The sizes of the models in figure.rs (a test holds them together).
+/// Read off the models (tools/models; a test holds them together): a tank's width
+/// is over its skirts, its length without the log and the barrels behind.
 pub fn shape(kind: VehicleKind) -> Shape {
     use VehicleKind::*;
     let mount = kind.turret_mount_y();
-    let b = |x: f32, z0: f32, z1: f32, y0: f32, y1: f32| BoxM { x, z0, z1, y0, y1 };
-    match kind {
-        T72B3 | T80Bvm | T90M | T62M | Tos1A | Bmpt | Ztz99A | Ztz96B | Ztq15 => {
-            let len = match kind {
-                Ztz99A | T90M => 6.8,
-                T62M | Ztq15 => 6.1,
-                _ => 6.5,
-            };
-            let body = if kind == Ztq15 { 2.02 } else { 2.26 };
-            let side = body * 0.5 + 0.30 + 0.33;
-            let turret = match kind {
-                Tos1A => b(1.21, -1.7, 1.6, mount, mount + 1.7),
-                Bmpt => b(1.40, -1.2, 0.9, mount, mount + 0.55),
-                Ztz99A | Ztz96B => b(1.15, -2.4, 1.5, mount, mount + 0.64),
-                Ztq15 => b(1.02, -2.15, 1.35, mount, mount + 0.64),
-                _ => b(1.10, -1.8, 1.35, mount, mount + 0.62),
-            };
-            Shape {
-                gear: b(side, -len * 0.5, len * 0.5, 0.0, 0.72),
-                hull: b(side, -len * 0.5, len * 0.5, 0.72, 1.12),
-                turret,
-                engine_front: false,
-                wheels: false,
-            }
-        }
-        Bmp3 | Bmd4M | Zbd04A | Pgz09 => {
-            let len = if kind == Bmd4M { 5.8 } else { 6.6 };
-            let w = if kind == Pgz09 { 2.48 } else { 2.28 };
-            let side = w * 0.5 + 0.24 + 0.27;
-            Shape {
-                gear: b(side, -len * 0.5, len * 0.5, 0.0, 0.64),
-                hull: b(side - 0.2, -len * 0.5, len * 0.5, 0.64, 1.14),
-                turret: if kind == Pgz09 { b(1.15, -1.5, 1.2, mount, mount + 0.88) } else { b(0.83, -0.93, 0.93, mount, mount + 0.64) },
-                engine_front: matches!(kind, Zbd04A | Pgz09),
-                wheels: false,
-            }
-        }
-        Btr82A | Zbl08 => {
-            let (w, len) = if kind == Zbl08 { (2.55, 7.4) } else { (2.42, 7.1) };
-            Shape {
-                gear: b(w * 0.5 + 0.33, -len * 0.5 + 0.6, len * 0.5 - 0.6, 0.0, 0.72),
-                hull: b(w * 0.5, -len * 0.5, len * 0.5, 0.72, 1.45),
-                turret: b(0.62, -0.7, 0.7, mount, mount + 0.54),
-                engine_front: kind == Zbl08,
-                wheels: true,
-            }
-        }
-        TigrM | Csk181 => Shape {
-            gear: b(1.34, -2.12, 2.22, 0.0, 0.62),
-            hull: b(1.08, -2.25, 2.85, 0.62, 1.66),
-            turret: b(0.48, -0.48, 0.48, mount, mount + 0.62),
-            engine_front: true,
-            wheels: true,
-        },
+    // Half its width, tail, nose and where the hull's side starts; half the
+    // turret's width, its back, its front and how high it stands.
+    let ((side, tail, nose, low), (wide, back, front, high)) = match kind {
+        T72B3 => ((1.80, -3.50, 3.20, 0.88), (1.25, -1.80, 1.50, 0.66)),
+        T90M => ((1.85, -3.50, 3.20, 0.88), (1.36, -1.98, 1.55, 0.74)),
+        T80Bvm => ((1.80, -3.50, 3.25, 0.88), (1.30, -1.73, 1.55, 0.66)),
+        T62M => ((1.72, -3.35, 3.15, 0.88), (1.15, -1.44, 1.30, 0.66)),
+        Tos1A => ((1.74, -3.50, 3.20, 0.88), (1.25, -1.90, 1.80, 1.50)),
+        Bmpt => ((1.85, -3.50, 3.20, 0.88), (1.38, -1.22, 1.00, 0.80)),
+        Ztz99A => ((1.83, -3.50, 3.45, 0.88), (1.25, -2.45, 1.60, 0.70)),
+        Ztz96B => ((1.74, -3.25, 3.15, 0.88), (1.15, -1.84, 1.50, 0.66)),
+        Ztq15 => ((1.68, -3.40, 3.38, 0.86), (1.05, -2.05, 1.45, 0.66)),
+        Bmp3 => ((1.58, -3.45, 3.00, 0.90), (0.94, -1.14, 1.00, 0.56)),
+        Bmd4M => ((1.46, -3.05, 2.70, 0.86), (0.94, -1.14, 1.00, 0.56)),
+        Zbd04A => ((1.58, -3.45, 3.10, 0.92), (1.00, -1.36, 1.05, 0.62)),
+        Pgz09 => ((1.60, -3.35, 3.00, 0.92), (1.28, -1.41, 1.25, 0.95)),
+        Btr82A => ((1.45, -3.75, 3.40, 0.92), (0.60, -0.85, 0.70, 0.56)),
+        Zbl08 => ((1.47, -3.95, 3.60, 0.95), (0.90, -1.30, 0.85, 0.60)),
+        TigrM => ((1.15, -2.65, 2.75, 0.80), (0.55, -0.50, 0.60, 0.56)),
+        Csk181 => ((1.17, -2.72, 2.70, 0.80), (0.55, -0.50, 0.60, 0.56)),
+    };
+    let wheels = matches!(kind, Btr82A | Zbl08 | TigrM | Csk181);
+    // Wheels stand in from the ends; tracks run the whole way.
+    let end = if wheels { 0.45 } else { 0.0 };
+    Shape {
+        gear: BoxM { x: side, z0: tail + end, z1: nose - end, y0: 0.0, y1: low },
+        hull: BoxM { x: side - 0.02, z0: tail, z1: nose, y0: low, y1: mount },
+        turret: BoxM { x: wide, z0: back, z1: front, y0: mount, y1: mount + high },
+        engine_front: matches!(kind, Zbd04A | Pgz09 | Zbl08 | TigrM | Csk181),
+        wheels,
     }
 }
 
@@ -672,22 +649,40 @@ mod tests {
         }
     }
 
+    /// Where along one axis this much of a shape's surface lies behind.
+    fn reach(g: &crate::model::Group, axis: usize, part: f32) -> f32 {
+        let mut bits: Vec<(f32, f32)> = g.idx.chunks_exact(3).map(|t| {
+            let [a, b, c] = [g.pos[t[0] as usize], g.pos[t[1] as usize], g.pos[t[2] as usize]];
+            let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            ((a[axis] + b[axis] + c[axis]) / 3.0, (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt())
+        }).collect();
+        bits.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let all: f32 = bits.iter().map(|b| b.1).sum();
+        let mut sum = 0.0;
+        bits.iter().find(|b| { sum += b.1; sum >= all * part }).map_or(0.0, |b| b.0)
+    }
+
     #[test]
     fn the_boxes_are_the_size_of_the_models() {
         for kind in VehicleKind::ALL {
             let s = shape(kind);
-            let hull = crate::figure::build_vehicle_hull(kind);
-            let (mut x, mut y, mut z) = (0.0f32, 0.0f32, (0.0f32, 0.0f32));
-            for p in &hull.pos {
-                x = x.max(p[0].abs());
-                y = y.max(p[1]);
-                z = (z.0.min(p[2]), z.1.max(p[2]));
-            }
-            let wide = s.hull.x.max(s.gear.x);
-            assert!((x - wide).abs() < 0.2, "{kind:?}: {x} wide, {wide} in the rules");
-            assert!((z.1 - z.0) - (s.hull.z1 - s.hull.z0) < 1.4, "{kind:?}: {z:?} long");
-            assert!((y - s.hull.y1).abs() < 0.3, "{kind:?}: {y} high, {} in the rules", s.hull.y1);
-            assert!((s.turret.y0 - s.hull.y1).abs() < 0.08, "{kind:?}: the turret sits on the hull");
+            let m = crate::model::Model::load(kind.key()).unwrap();
+            let (hull, turret) = (m.group("hull").unwrap(), m.group("turret").unwrap());
+            let x = reach(hull, 0, 0.99);
+            assert!((x - s.gear.x).abs() < 0.25, "{kind:?}: {x} to a side, {} in the rules", s.gear.x);
+            // Behind a tank hang its log and barrels.
+            let (tail, nose) = (reach(hull, 2, 0.01), reach(hull, 2, 0.99));
+            assert!((tail - s.hull.z0).abs() < 0.42 && (nose - s.hull.z1).abs() < 0.12, "{kind:?}: {tail} to {nose}, {} to {} in the rules", s.hull.z0, s.hull.z1);
+            let top = reach(hull, 1, 0.94);
+            assert!((top - s.hull.y1).abs() < 0.10, "{kind:?}: {top} high, {} in the rules", s.hull.y1);
+            assert!((s.turret.y0 - s.hull.y1).abs() < 0.01 && turret.lo[1].abs() < 0.06, "{kind:?}: the turret sits on the hull");
+            let wide = reach(turret, 0, 0.98);
+            assert!((wide - s.turret.x).abs() < 0.20, "{kind:?}: a turret {wide} to a side, {} in the rules", s.turret.x);
+            let (back, half) = (reach(turret, 2, 0.02), reach(turret, 1, 0.5));
+            assert!((back - s.turret.z0).abs() < 0.25, "{kind:?}: a turret from {back}, {} in the rules", s.turret.z0);
+            let high = s.turret.y1 - s.turret.y0;
+            assert!(high > half + 0.1 && high < turret.hi[1], "{kind:?}: a turret {high} high, half of it under {half}");
         }
     }
 

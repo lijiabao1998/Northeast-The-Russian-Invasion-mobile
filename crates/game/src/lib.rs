@@ -99,7 +99,7 @@ struct Speck;
 
 /// A piece of the town drawn from the season's palette: thrown away and drawn again
 /// when the season turns (see season_town).
-#[derive(Component)]
+#[derive(Component, Clone, Copy)]
 struct TownMesh;
 
 /// The materials the town is drawn with, kept to draw it again.
@@ -107,6 +107,8 @@ struct TownMesh;
 struct TownMaterials {
     masonry: Handle<StandardMaterial>,
     matte: Handle<StandardMaterial>,
+    /// Leaves are seen from both sides.
+    leafy: Handle<StandardMaterial>,
     snowy: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
     window_glow: Handle<StandardMaterial>,
@@ -365,11 +367,14 @@ pub fn setup(
     mut images: ResMut<Assets<Image>>,
     assets: Res<AssetServer>,
     clock: Res<Clock>,
+    interactive: Res<play::Interactive>,
+    can: Option<Res<bevy::image::CompressedImageFormatSupport>>,
 ) {
     let season = sim::look::Season::at(clock.hour);
     let scene = sim::scene::build(&heihe.city, &heihe.palette.seasonal(&season));
 
     let matte = materials.add(StandardMaterial { perceptual_roughness: 0.92, reflectance: 0.18, ..default() });
+    let leafy = materials.add(StandardMaterial { perceptual_roughness: 0.92, reflectance: 0.18, cull_mode: None, ..default() });
     let crust = images.add(patina::crust(0.83));
     let masonry = materials.add(StandardMaterial { base_color_texture: Some(images.add(patina::crust(0.42))), perceptual_roughness: 0.9, reflectance: 0.20, ..default() });
     let snowy = materials.add(StandardMaterial { base_color_texture: Some(crust), perceptual_roughness: 0.77, reflectance: 0.3, ..default() });
@@ -396,12 +401,20 @@ pub fn setup(
     let town = TownMaterials {
         masonry: masonry.clone(),
         matte: matte.clone(),
+        leafy,
         snowy,
         glass: glass.clone(),
         window_glow: window_glow.clone(),
         lamp_glow: lamp_glow.clone(),
     };
-    spawn_town(&mut commands, &scene, &season, &mut meshes, &town);
+    let surface = play::snow::Surface::bake(&scene.ground);
+    spawn_town(&mut commands, &scene, &season, &surface, &mut meshes, &town);
+    let packing = can.map(|c| play::blocks::Packing::of(c.0)).unwrap_or_default();
+    info!("model pictures: {packing:?}");
+    let mut models = play::models::Models::load(&mut meshes, &mut materials, !interactive.play, packing);
+    play::models::park(&mut commands, &scene.stands, &surface, &mut models, &mut materials, season.snow != sim::look::SnowCover::None, TownMesh);
+    commands.insert_resource(surface);
+    commands.insert_resource(models);
     commands.insert_resource(town);
     commands.insert_resource(SeasonShown(season));
     // A speck of the cut-away material that is always on screen, so its shader is built at the
@@ -441,15 +454,9 @@ pub fn setup(
 
     boards::spawn(&mut commands, &scene.boards, &mut meshes, &mut materials, &mut images);
 
-    // The articulated figure is replaced in play::setup_play, starting with a seed mesh here.
-    let me = sim::figure::build_figure(&sim::figure::FigureOpts::default(), &sim::figure::pose(sim::figure::AnimState::Idle, 0.0, 0.0, 0.0));
+    // Their body comes with play::skin::setup.
     let spawn = heihe.city.spawn;
-    commands.spawn((
-        Mesh3d(meshes.add(to_mesh(&me))),
-        MeshMaterial3d(matte),
-        Transform::from_xyz(spawn.x, 0.0, -spawn.y),
-        Player { at: spawn },
-    )).add_child(speck);
+    commands.spawn((Transform::from_xyz(spawn.x, 0.0, -spawn.y), Visibility::default(), Player { at: spawn })).add_child(speck);
 
     let eye = commands.spawn((
         Camera3d::default(),
@@ -501,8 +508,14 @@ pub fn setup(
 /// time (so the one in front of you can be cut away), the street furniture, the
 /// windows and the lamp heads. The lamps' lights and the signboards stand where they
 /// stand whatever the season, so they are not here.
-fn spawn_town(commands: &mut Commands, scene: &sim::scene::Scene, season: &sim::look::Season, meshes: &mut Assets<Mesh>, m: &TownMaterials) {
-    commands.insert_resource(play::snow::Surface::bake(&scene.ground));
+fn spawn_town(
+    commands: &mut Commands,
+    scene: &sim::scene::Scene,
+    season: &sim::look::Season,
+    surface: &play::snow::Surface,
+    meshes: &mut Assets<Mesh>,
+    m: &TownMaterials,
+) {
     // Snow is a little glossier than earth and grass.
     if season.snow == sim::look::SnowCover::None {
         commands.spawn((Mesh3d(meshes.add(patina::plain(&scene.ground))), MeshMaterial3d(m.matte.clone()), TownMesh));
@@ -540,8 +553,17 @@ fn spawn_town(commands: &mut Commands, scene: &sim::scene::Scene, season: &sim::
             ));
         }
     }
+    for tile in patina::tiles(&scene.heaps) {
+        commands.spawn((Mesh3d(meshes.add(patina::surface(&tile))), MeshMaterial3d(m.snowy.clone()), TownMesh));
+    }
     for chunk in scene.props.chunks(54.0) {
         commands.spawn((Mesh3d(meshes.add(patina::plain(&chunk))), MeshMaterial3d(m.matte.clone()), TownMesh));
+    }
+    let shapes: Vec<_> = scene.tree_shapes.iter().map(|s| meshes.add(patina::plain(s))).collect();
+    let bark = if matches!(season.foliage, sim::look::Foliage::Bare | sim::look::Foliage::Fallen) { &m.matte } else { &m.leafy };
+    for t in &scene.trees {
+        let at = Transform::from_xyz(t.at.x, surface.at(t.at).max(0.0), -t.at.y).with_rotation(Quat::from_rotation_y(t.yaw)).with_scale(Vec3::splat(t.scale));
+        commands.spawn((Mesh3d(shapes[t.shape].clone()), MeshMaterial3d(bark.clone()), at, TownMesh));
     }
     if scene.glass.triangles() > 0 {
         commands.spawn((Mesh3d(meshes.add(patina::plain(&scene.glass))), MeshMaterial3d(m.glass.clone()), TownMesh));
@@ -565,6 +587,7 @@ fn season_town(
     town: Option<Res<TownMaterials>>,
     mut shown: Option<ResMut<SeasonShown>>,
     mut meshes: ResMut<Assets<Mesh>>,
+    (mut models, mut materials): (ResMut<play::models::Models>, ResMut<Assets<StandardMaterial>>),
     old: Query<Entity, With<TownMesh>>,
 ) {
     let (Some(town), Some(shown)) = (town, shown.as_deref_mut()) else { return };
@@ -577,7 +600,10 @@ fn season_town(
         commands.entity(e).despawn();
     }
     let scene = sim::scene::build(&heihe.city, &heihe.palette.seasonal(&season));
-    spawn_town(&mut commands, &scene, &season, &mut meshes, &town);
+    let surface = play::snow::Surface::bake(&scene.ground);
+    spawn_town(&mut commands, &scene, &season, &surface, &mut meshes, &town);
+    play::models::park(&mut commands, &scene.stands, &surface, &mut models, &mut materials, season.snow != sim::look::SnowCover::None, TownMesh);
+    commands.insert_resource(surface);
     info!("the town drawn again for {:?} in {:?}", season, t0.elapsed());
     shown.0 = season;
 }

@@ -75,6 +75,113 @@ impl Surface {
     }
 }
 
+/// A square of the ground, as high at every point as the highest of it close by:
+/// what is laid over that does not dip under a ploughed bank.
+pub(crate) struct Patch {
+    from: P2,
+    n: usize,
+    high: Vec<f32>,
+}
+impl Patch {
+    const STEP: f32 = 0.2;
+
+    pub fn over(s: &Surface, mid: P2, half: f32) -> Self {
+        let n = (half * 2.0 / Self::STEP).ceil() as usize + 1;
+        let from = mid.sub(P2::new(half, half));
+        let mut high = vec![0.0f32; n * n];
+        let (low, top) = (cell(from), cell(mid.add(P2::new(half, half))));
+        let mut near = s.broad.clone();
+        for i in low.0..=top.0 {
+            for j in low.1..=top.1 {
+                near.extend(s.cells.get(&(i, j)).into_iter().flatten());
+            }
+        }
+        near.sort_unstable();
+        near.dedup();
+        let node = |v: f32| (v / Self::STEP).clamp(0.0, (n - 1) as f32);
+        for id in near {
+            let (p, v) = s.triangles[id as usize];
+            let [o, b, c] = p;
+            let (x, y) = (b.sub(o), c.sub(o));
+            let det = x.cross(y);
+            if v.iter().all(|&h| h <= 0.0) || det.abs() < 1.0e-6 {
+                continue;
+            }
+            let (xs, ys) = (p.map(|q| q.x - from.x), p.map(|q| q.y - from.y));
+            let span = |v: [f32; 3]| {
+                let (lo, hi) = (v[0].min(v[1]).min(v[2]), v[0].max(v[1]).max(v[2]));
+                node(lo).floor() as usize..=node(hi).ceil() as usize
+            };
+            for j in span(ys) {
+                for i in span(xs) {
+                    let at = from.add(P2::new(i as f32, j as f32).mul(Self::STEP));
+                    // The nearest of the triangle, if that is near enough: a crest
+                    // narrower than the grid is not to fall between its lines.
+                    let d = at.sub(o);
+                    let (u, w) = ((d.cross(y) / det).max(0.0), (x.cross(d) / det).max(0.0));
+                    let all = (u + w).max(1.0);
+                    let (u, w) = (u / all, w / all);
+                    if o.add(x.mul(u)).add(y.mul(w)).dist(at) < 0.75 * Self::STEP {
+                        let h = &mut high[j * n + i];
+                        *h = h.max(v[0] + u * (v[1] - v[0]) + w * (v[2] - v[0]));
+                    }
+                }
+            }
+        }
+        // Two steps each way, along the rows and then across them.
+        for one in [1, n] {
+            let was = high.clone();
+            for k in 0..n * n {
+                let along = k / one % n;
+                for d in 1..=2 {
+                    if along >= d {
+                        high[k] = high[k].max(was[k - d * one]);
+                    }
+                    if along + d < n {
+                        high[k] = high[k].max(was[k + d * one]);
+                    }
+                }
+            }
+        }
+        Self { from, n, high }
+    }
+
+    pub fn at(&self, p: P2) -> f32 {
+        let d = p.sub(self.from);
+        let k = |v: f32| ((v / Self::STEP).round().max(0.0) as usize).min(self.n - 1);
+        self.high[k(d.y) * self.n + k(d.x)]
+    }
+}
+
+/// How high the street is under what stays where it is, looked up once.
+#[derive(Default)]
+pub(crate) struct Lie {
+    heights: HashMap<Cell, f32>,
+    /// What each shell threw out, laid over the ground about it.
+    pub spoil: HashMap<u32, Handle<Mesh>>,
+}
+impl Lie {
+    pub fn at(&mut self, s: &Surface, p: P2) -> f32 {
+        *self.heights.entry(((p.x * 20.0).round() as i32, (p.y * 20.0).round() as i32)).or_insert_with(|| s.at(p))
+    }
+    /// The highest of the ground about a place: what lies flat there clears the
+    /// bank at the roadside.
+    pub fn over(&mut self, s: &Surface, p: P2, r: f32) -> f32 {
+        (0..8).map(|k| P2::new((k as f32 * TAU / 8.0).cos(), (k as f32 * TAU / 8.0).sin())).fold(self.at(s, p), |h, d| {
+            h.max(self.at(s, p.add(d.mul(r)))).max(self.at(s, p.add(d.mul(r * 0.5))))
+        })
+    }
+    /// The town has been drawn again, or there has been a lot of it.
+    pub fn tidy(&mut self, changed: bool) {
+        if changed || self.heights.len() > 8192 {
+            self.heights.clear();
+        }
+        if changed {
+            self.spoil.clear();
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Step {
     at: P2,

@@ -17,18 +17,23 @@ use bevy::{
     window::PrimaryWindow,
 };
 use sim::{
-    figure::{build_figure, build_lancet_soup, build_vehicle_hull, build_vehicle_turret, AnimState, FigureOpts, HeldItem, Role},
+    figure::{AnimState, Role},
     geom::P2,
     interior::{build_curtain_soup, build_door_leaf_soup, DoorStyle, FLOOR_H},
     look::Rgb,
     soup::Soup,
-    survival::{BarricadeKind, ExplosionFx, Faction, TracerFx, VehicleKind, Weather, WorldSim},
+    survival::{BarricadeKind, ExplosionFx, Faction, TracerFx, Weather, WorldSim},
 };
 use std::collections::{HashMap, HashSet};
 
 pub(crate) mod motion;
 mod driver;
 mod living;
+pub(crate) mod blocks;
+pub(crate) mod models;
+pub(crate) mod people;
+pub mod puffs;
+mod scars;
 pub(crate) mod desk;
 mod errands;
 mod seasons;
@@ -91,55 +96,39 @@ pub struct AtlasKey {
 
 #[derive(Resource)]
 pub struct FigureAtlas {
-    pub meshes: HashMap<AtlasKey, Handle<Mesh>>,
-    pub bar_meshes: [Handle<Mesh>; 8],
-    pub cache_mesh: Handle<Mesh>,
-    pub drop_mesh: Handle<Mesh>,
-    pub drone_mesh: Handle<Mesh>,
-    pub lancet_mesh: Handle<Mesh>,
-    pub friendly_fpv_mesh: Handle<Mesh>,
-    pub tank_hull_meshes: [Handle<Mesh>; 17],
-    pub tank_turret_meshes: [Handle<Mesh>; 17],
+    pub meshes: HashMap<AtlasKey, people::Posed>,
     pub door_meshes: [Handle<Mesh>; 4],
     pub curtain_closed_mesh: Handle<Mesh>,
     pub curtain_open_mesh: Handle<Mesh>,
     pub laser_mesh: Handle<Mesh>,
     pub tracer_mesh: Handle<Mesh>,
-    pub burst_mesh: Handle<Mesh>,
-    pub soot_mesh: Handle<Mesh>,
-    pub crater_mesh: Handle<Mesh>,
+    pub flash_mesh: Handle<Mesh>,
+    pub flash_mat: Handle<StandardMaterial>,
+    pub spray_mesh: Handle<Mesh>,
+    /// The same, to be laid over the ground round a shell hole.
+    spoil: scars::Stain,
+    pub crater_meshes: [Handle<Mesh>; scars::HOLES as usize],
     pub track_mesh: Handle<Mesh>,
     pub veh_track_mesh: Handle<Mesh>,
-    pub smoke_puff_mesh: Handle<Mesh>,
-    pub flame_mesh: Handle<Mesh>,
-    pub flame_mat: Handle<StandardMaterial>,
-    pub ember_mesh: Handle<Mesh>,
-    pub wheel_mesh: Handle<Mesh>,
-    pub loose_track_mesh: Handle<Mesh>,
     pub snow_mesh: Handle<Mesh>,
     pub ring_mesh: Handle<Mesh>,
-    /// A seller's folding table at the morning market.
-    pub stall_mesh: Handle<Mesh>,
     pub circle_ring_mesh: Handle<Mesh>,
     pub fibre_mesh: Handle<Mesh>,
-    pub grenade_mesh: Handle<Mesh>,
     pub blood_mesh: Handle<Mesh>,
     pub flashlight_beam_mesh: Handle<Mesh>,
     pub flashlight_bulb_mesh: Handle<Mesh>,
     pub fire_mat: Handle<StandardMaterial>,
-    pub ember_mat: Handle<StandardMaterial>,
-    pub wreck_charred_mat: Handle<StandardMaterial>,
-    pub smoke_white_mat: Handle<StandardMaterial>,
-    pub smoke_dark_mat: Handle<StandardMaterial>,
     pub xray_mat: Handle<StandardMaterial>,
     pub snow_mat: Handle<StandardMaterial>,
-    pub soot_mat: Handle<StandardMaterial>,
+    /// Laid flat on the ground, as thick as its corners say.
+    pub stain_mat: Handle<StandardMaterial>,
     pub ghost_mat: Handle<StandardMaterial>,
+    /// A propeller turning too fast to see.
+    pub rotor_mat: Handle<StandardMaterial>,
     pub ring_mat: Handle<StandardMaterial>,
     pub entry_ring_mat: Handle<StandardMaterial>,
     pub white_ring_mat: Handle<StandardMaterial>,
     pub danger_ring_mat: Handle<StandardMaterial>,
-    pub blood_mat: Handle<StandardMaterial>,
     pub flashlight_beam_mat: Handle<StandardMaterial>,
     pub flashlight_halo_mat: Handle<StandardMaterial>,
     pub flashlight_bulb_mat: Handle<StandardMaterial>,
@@ -193,6 +182,8 @@ pub struct ActorPools {
     soldier_reactions: HashMap<u32, motion::Reaction>,
     militia_reactions: HashMap<u32, motion::Reaction>,
     militia: HashMap<u32, Entity>,
+    soldier_guns: HashMap<u32, Entity>,
+    militia_guns: HashMap<u32, Entity>,
     caches: HashMap<u32, Entity>,
     drops: HashMap<u32, Entity>,
     tracks: HashMap<u32, Entity>,
@@ -200,29 +191,28 @@ pub struct ActorPools {
     room_loots: HashMap<u32, Entity>,
     market_tables: HashMap<u32, Entity>,
     live_doors: HashMap<u32, Entity>,
-    barricades: Vec<(Entity, BarricadeKind)>,
-    drone: Option<Entity>,
-    fpv: Option<Entity>,
+    /// With snow on it or without.
+    barricades: Vec<(Entity, BarricadeKind, bool)>,
+    /// Each with the blur of its propellers.
+    drone: [Option<Entity>; 2],
+    fpv: [Option<Entity>; 2],
     fpv_fibre: Option<Entity>,
-    lancet: Option<Entity>,
-    friendly_fpv: Option<Entity>,
+    lancet: [Option<Entity>; 2],
+    friendly_fpv: [Option<Entity>; 2],
     tank_hulls: HashMap<u32, Entity>,
     rides: HashMap<u32, living::Ride>,
     tank_turrets: HashMap<u32, Entity>,
     tank_lasers: HashMap<u32, Entity>,
     tank_tracks: HashMap<u32, Entity>,
-    tank_fires: HashMap<u32, Entity>,
     ghost_preview: Option<Entity>,
     door_ring: Option<Entity>,
     entry_ring: Option<Entity>,
     stair_ring: Option<Entity>,
     craters: HashMap<u32, Entity>,
+    sprays: HashMap<u32, Entity>,
     wrecks_hull: HashMap<u32, Entity>,
     wrecks_turret: HashMap<u32, Entity>,
-    wrecks_ember: HashMap<u32, Entity>,
     wrecks_wheel: HashMap<u32, Entity>,
-    smoke_clouds: HashMap<u32, Entity>,
-    room_fire: HashMap<u32, Entity>,
     xray_silhouettes: HashMap<u32, Entity>,
     militia_rings: HashMap<u32, Entity>,
     cmd_ring: Option<Entity>,
@@ -281,6 +271,9 @@ pub fn install(app: &mut App, interactive: bool, combat_shots: bool) {
         .init_resource::<take::Tape>()
         .init_resource::<SpeedActionQueue>()
         .add_systems(Startup, setup_play.after(crate::setup))
+        .init_resource::<puffs::Puffs>()
+        .add_systems(Startup, puffs::setup)
+        .add_systems(Update, (models::supply, models::scorch, puffs::draw).after(sync_actors).after(sync_fx))
         .add_systems(PostStartup, (skin::setup, snow::setup, living::setup, errands::setup))
         .add_systems(PostUpdate, (living::rebuild,skin::apply,errands::draw).chain().before(TransformSystems::Propagate));
 
@@ -295,39 +288,6 @@ pub fn install(app: &mut App, interactive: bool, combat_shots: bool) {
 
 #[derive(Resource)]
 pub struct PlayStateSeed(pub sim::forces::Forces);
-
-/// A seller's table at the morning market: a board on trestles with a tarp over
-/// the goods, about 1.4 by 0.7 m and waist high. Its long side runs along x.
-fn build_stall_soup() -> Soup {
-    let mut s = Soup::default();
-    let board = Rgb { r: 0.42, g: 0.33, b: 0.24 };
-    let leg = Rgb { r: 0.20, g: 0.19, b: 0.18 };
-    let tarp = Rgb { r: 0.16, g: 0.30, b: 0.52 };
-    let goods = Rgb { r: 0.62, g: 0.55, b: 0.40 };
-    for x in [-0.6f32, 0.6] {
-        s.boxed(P2::new(x, 0.0), 0.0, [0.06, 0.72, 0.6], 0.0, leg);
-    }
-    s.boxed(P2::default(), 0.72, [1.4, 0.05, 0.7], 0.0, board);
-    s.boxed(P2::new(-0.3, 0.0), 0.77, [0.6, 0.18, 0.5], 0.0, goods);
-    s.boxed(P2::new(0.35, 0.05), 0.77, [0.5, 0.12, 0.45], 0.0, tarp);
-    s
-}
-
-/// A track run off its wheels, lying beside the vehicle: links along +Z, the end
-/// of it bunched up.
-fn build_loose_track_soup() -> Soup {
-    let mut s = Soup::default();
-    for k in 0..17 {
-        let z = -1.9 + k as f32 * 0.24;
-        let bend = ((k as f32 - 11.0).max(0.0) * 0.13).powi(2);
-        let shade = if k % 2 == 0 { 0.12 } else { 0.17 };
-        s.boxed(P2::new(bend, -z), 0.0, [0.50, 0.07 + (k % 3) as f32 * 0.015, 0.20], bend * 0.5, Rgb { r: shade, g: shade, b: shade + 0.01 });
-    }
-    for (x, z, h) in [(0.40f32, 2.15f32, 0.16f32), (0.10, 2.22, 0.10), (0.55, 1.95, 0.22)] {
-        s.boxed(P2::new(x, -z), h, [0.48, 0.07, 0.20], x * 2.0, Rgb { r: 0.15, g: 0.15, b: 0.16 });
-    }
-    s
-}
 
 fn build_prop_soup(size: [f32; 3], col: Rgb) -> Soup {
     let mut s = Soup::default();
@@ -410,56 +370,31 @@ fn build_circle_ring_soup(radius: f32, thickness: f32) -> Soup {
     s
 }
 
-fn build_crater_soup() -> Soup {
+/// The flash at a muzzle, half a metre or so of it: a tongue ahead (toward -Z) and
+/// short ones round it.
+fn build_flash_soup() -> Soup {
     let mut s = Soup::default();
-    let pit_col = Rgb { r: 0.07, g: 0.06, b: 0.06 };
-    let inner_rim = Rgb { r: 0.22, g: 0.17, b: 0.13 };
-    let mud_rim = Rgb { r: 0.34, g: 0.28, b: 0.22 };
-    let segs = 14usize;
-    for i in 0..segs {
-        let a0 = i as f32 * std::f32::consts::TAU / segs as f32;
-        let a1 = (i + 1) as f32 * std::f32::consts::TAU / segs as f32;
-        let p = |a: f32, r: f32, y: f32| [a.cos() * r, y, -a.sin() * r];
-        // Blackened center pit
-        s.tri([[0.0, 0.015, 0.0], p(a0, 0.58, 0.02), p(a1, 0.58, 0.02)], [0.0, 1.0, 0.0], pit_col);
-        // Inner scorched crater wall
-        s.quad(
-            [p(a0, 0.85, 0.14), p(a1, 0.85, 0.14), p(a1, 0.58, 0.02), p(a0, 0.58, 0.02)],
-            [0.0, 1.0, 0.0],
-            inner_rim,
-        );
-        // Outer raised muddy-snow rim
-        s.quad(
-            [p(a0, 1.12, 0.02), p(a1, 1.12, 0.02), p(a1, 0.85, 0.14), p(a0, 0.85, 0.14)],
-            [0.0, 1.0, 0.0],
-            mud_rim,
-        );
+    let (pale, deep) = (Rgb { r: 1.0, g: 0.96, b: 0.80 }, Rgb { r: 1.0, g: 0.62, b: 0.24 });
+    let mut tongue = |dir: Vec3, long: f32, wide: f32| {
+        let dir = dir.normalize();
+        let (u, v) = dir.any_orthonormal_pair();
+        let tip = dir * long;
+        let ring: [Vec3; 5] = std::array::from_fn(|i| {
+            let a = i as f32 * std::f32::consts::TAU / 5.0;
+            dir * (long * 0.34) + (u * a.cos() + v * a.sin()) * wide
+        });
+        for i in 0..5 {
+            let (a, b) = (ring[i], ring[(i + 1) % 5]);
+            let out = (a + b - dir * (long * 0.68)).normalize().to_array();
+            s.tri([[0.0; 3], b.to_array(), a.to_array()], out, pale);
+            s.tri([a.to_array(), b.to_array(), tip.to_array()], out, deep);
+        }
+    };
+    tongue(Vec3::NEG_Z, 0.62, 0.075);
+    for i in 0..5 {
+        let a = i as f32 * 1.2566 + 0.4;
+        tongue(Vec3::new(a.cos(), a.sin(), -0.75), 0.26 + 0.05 * (i % 3) as f32, 0.034);
     }
-    s
-}
-
-fn build_flame_soup() -> Soup {
-    let mut s = Soup::default();
-    // Five tapered tongues, with a brighter, shorter core at the base.
-    for (x, z, y) in [(-0.33, 0.08, 1.34), (0.29, 0.03, 1.65), (0.14, 0.09, 1.88), (-0.16,-0.21,1.47)] {
-        s.boxed(P2::new(x, z), y, [0.04, 0.09, 0.04], 0.0, Rgb { r: 1.0, g: 0.77, b: 0.32 });
-    }
-    for (x, z, h) in [(-0.41, 0.04, 0.96), (0.33, -0.09, 1.18), (0.04, 0.12, 1.61), (-0.2, -0.19, 0.78), (0.2, 0.28, 0.69)] {
-        let at = P2::new(x, z);
-        s.cone(at, 0.0, 0.24, h, 5, Rgb { r: 1.0, g: 0.30, b: 0.04 });
-        s.cone(at, 0.0, 0.29, h * 0.63, 6, Rgb { r: 1.0, g: 0.64, b: 0.08 });
-        s.cone(at, 0.0, 0.31, h * 0.32, 5, Rgb { r: 1.0, g: 0.88, b: 0.38 });
-    }
-    s
-}
-
-fn build_smoke_soup() -> Soup {
-    let mut s = Soup::default();
-    let white = Rgb { r: 0.94, g: 0.96, b: 0.98 };
-    s.boxed(P2::default(), 0.25, [1.5, 1.15, 1.5], 0.0, white);
-    s.boxed(P2::new(-0.52, 0.32), 0.15, [1.15, 0.95, 1.15], 0.4, white);
-    s.boxed(P2::new(0.48, -0.28), 0.20, [1.20, 1.05, 1.10], -0.35, white);
-    s.boxed(P2::new(0.08, 0.12), 1.05, [1.10, 0.85, 1.05], 0.2, white);
     s
 }
 
@@ -478,254 +413,34 @@ fn build_veh_track_soup() -> Soup {
     s
 }
 
-fn build_drone_soup() -> Soup {
-    let mut s = Soup::default();
-    let dark = Rgb { r: 0.10, g: 0.10, b: 0.12 };
-    s.boxed(P2::default(), 0.0, [0.9, 0.18, 0.9], 0.0, dark);
-    s.boxed(P2::default(), 0.04, [1.8, 0.06, 0.14], 0.78, dark);
-    s.boxed(P2::default(), 0.04, [1.8, 0.06, 0.14], -0.78, dark);
-    s.boxed(P2::new(-0.7, 0.0), 0.10, [0.18, 0.12, 0.18], 0.0, Rgb { r: 1.0, g: 0.15, b: 0.1 });
-    s.boxed(P2::new(0.7, 0.0), 0.10, [0.18, 0.12, 0.18], 0.0, Rgb { r: 0.15, g: 1.0, b: 0.3 });
-    s
-}
-
-fn build_friendly_fpv_soup() -> Soup {
-    let mut s = Soup::default();
-    let olive = Rgb { r: 0.14, g: 0.20, b: 0.14 };
-    let led = Rgb { r: 0.15, g: 0.95, b: 0.90 };
-    s.boxed(P2::default(), 0.0, [0.9, 0.18, 0.9], 0.0, olive);
-    s.boxed(P2::default(), 0.04, [1.8, 0.06, 0.14], 0.78, olive);
-    s.boxed(P2::default(), 0.04, [1.8, 0.06, 0.14], -0.78, olive);
-    s.boxed(P2::new(-0.7, 0.0), 0.10, [0.18, 0.12, 0.18], 0.0, led);
-    s.boxed(P2::new(0.7, 0.0), 0.10, [0.18, 0.12, 0.18], 0.0, led);
-    s
-}
-
-fn add_tilted_box(s: &mut Soup, center: Vec3, euler: [f32; 3], size: [f32; 3], col: Rgb) {
-    let rot = Quat::from_euler(EulerRot::XYZ, euler[0], euler[1], euler[2]);
-    let (hx, hy, hz) = (size[0] * 0.5, size[1] * 0.5, size[2] * 0.5);
-    let pt = |sx: f32, sy: f32, sz: f32| -> [f32; 3] {
-        (center + rot * Vec3::new(sx * hx, sy * hy, sz * hz)).to_array()
-    };
-    let dir = |nx: f32, ny: f32, nz: f32| -> [f32; 3] { (rot * Vec3::new(nx, ny, nz)).to_array() };
-    let faces = [
-        (dir(0.0, 0.0, 1.0), [pt(-1.0, -1.0, 1.0), pt(1.0, -1.0, 1.0), pt(1.0, 1.0, 1.0), pt(-1.0, 1.0, 1.0)]),
-        (dir(0.0, 0.0, -1.0), [pt(1.0, -1.0, -1.0), pt(-1.0, -1.0, -1.0), pt(-1.0, 1.0, -1.0), pt(1.0, 1.0, -1.0)]),
-        (dir(1.0, 0.0, 0.0), [pt(1.0, -1.0, 1.0), pt(1.0, -1.0, -1.0), pt(1.0, 1.0, -1.0), pt(1.0, 1.0, 1.0)]),
-        (dir(-1.0, 0.0, 0.0), [pt(-1.0, -1.0, -1.0), pt(-1.0, -1.0, 1.0), pt(-1.0, 1.0, 1.0), pt(-1.0, 1.0, -1.0)]),
-        (dir(0.0, 1.0, 0.0), [pt(-1.0, 1.0, 1.0), pt(1.0, 1.0, 1.0), pt(1.0, 1.0, -1.0), pt(-1.0, 1.0, -1.0)]),
-        (dir(0.0, -1.0, 0.0), [pt(-1.0, -1.0, -1.0), pt(1.0, -1.0, -1.0), pt(1.0, -1.0, 1.0), pt(-1.0, -1.0, 1.0)]),
-    ];
-    for (n, c) in faces {
-        s.quad(c, n, col);
-    }
-}
-
-fn build_barricade_soup(kind: BarricadeKind) -> Soup {
-    let mut s = Soup::default();
-    match kind {
-        BarricadeKind::Sandbag => {
-            let col = Rgb { r: 0.45, g: 0.37, b: 0.25 };
-            s.boxed(P2::new(-0.5, 0.0), 0.0, [0.75, 0.36, 0.48], 0.0, col);
-            s.boxed(P2::new(0.3, 0.0), 0.0, [0.75, 0.36, 0.48], 0.0, col);
-            s.boxed(P2::new(-0.1, 0.0), 0.36, [0.85, 0.32, 0.42], 0.0, col);
-        }
-        BarricadeKind::IronGate => {
-            let iron = Rgb { r: 0.18, g: 0.20, b: 0.22 };
-            s.boxed(P2::new(-1.0, 0.0), 0.0, [0.12, 1.8, 0.12], 0.0, iron);
-            s.boxed(P2::new(1.0, 0.0), 0.0, [0.12, 1.8, 0.12], 0.0, iron);
-            for y in [0.35, 0.85, 1.35] {
-                s.boxed(P2::default(), y, [2.0, 0.08, 0.08], 0.0, iron);
-            }
-        }
-        BarricadeKind::FireBarrel => {
-            s.boxed(P2::default(), 0.0, [0.68, 0.85, 0.68], 0.0, Rgb { r: 0.20, g: 0.13, b: 0.10 });
-            s.boxed(P2::default(), 0.85, [0.46, 0.18, 0.46], 0.0, Rgb { r: 0.95, g: 0.42, b: 0.08 });
-        }
-        BarricadeKind::DeadCar => {
-            s.boxed(P2::default(), 0.0, [3.6, 0.65, 1.7], 0.0, Rgb { r: 0.56, g: 0.46, b: 0.14 });
-            s.boxed(P2::new(-0.2, 0.0), 0.65, [1.6, 0.55, 1.45], 0.0, Rgb { r: 0.66, g: 0.56, b: 0.20 });
-        }
-        BarricadeKind::Concrete => {
-            s.boxed(P2::default(), 0.0, [2.3, 0.48, 0.78], 0.0, Rgb { r: 0.52, g: 0.52, b: 0.50 });
-            s.boxed(P2::default(), 0.48, [2.0, 0.38, 0.44], 0.0, Rgb { r: 0.60, g: 0.60, b: 0.58 });
-        }
-        BarricadeKind::Trench => {
-            let pit = Rgb { r: 0.09, g: 0.08, b: 0.07 };
-            let wood = Rgb { r: 0.32, g: 0.24, b: 0.16 };
-            let earth = Rgb { r: 0.26, g: 0.22, b: 0.17 };
-            let snow = Rgb { r: 0.78, g: 0.82, b: 0.86 };
-            let bag = Rgb { r: 0.45, g: 0.37, b: 0.25 };
-            s.boxed(P2::default(), 0.0, [4.4, 0.04, 1.4], 0.0, pit);
-            for z in [-0.72f32, 0.72] {
-                s.boxed(P2::new(0.0, z), 0.0, [4.5, 0.34, 0.14], 0.0, wood);
-            }
-            for z in [-1.04f32, 1.04] {
-                s.boxed(P2::new(0.0, z), 0.0, [4.8, 0.44, 0.56], 0.0, earth);
-                s.boxed(P2::new(0.0, z), 0.44, [4.7, 0.10, 0.50], 0.0, snow);
-            }
-            for x in [-1.45f32, 1.45] {
-                s.boxed(P2::new(x, -0.78), 0.44, [0.95, 0.22, 0.38], 0.0, bag);
-            }
-        }
-        BarricadeKind::TarpDugout => {
-            let pit = Rgb { r: 0.08, g: 0.07, b: 0.06 };
-            let wood = Rgb { r: 0.28, g: 0.20, b: 0.12 };
-            let earth = Rgb { r: 0.26, g: 0.22, b: 0.17 };
-            let snow = Rgb { r: 0.78, g: 0.82, b: 0.86 };
-            let olive = Rgb { r: 0.24, g: 0.29, b: 0.21 };
-            let tan = Rgb { r: 0.38, g: 0.34, b: 0.25 };
-            s.boxed(P2::default(), 0.0, [3.4, 0.04, 1.5], 0.0, pit);
-            for z in [-1.02f32, 1.02] {
-                s.boxed(P2::new(0.0, z), 0.0, [3.8, 0.42, 0.52], 0.0, earth);
-                s.boxed(P2::new(0.0, z), 0.42, [3.7, 0.08, 0.46], 0.0, snow);
-            }
-            for x in [-1.62f32, 1.62] {
-                for z in [-0.88f32, 0.88] {
-                    s.boxed(P2::new(x, z), 0.0, [0.12, 1.78, 0.12], 0.0, wood);
-                }
-            }
-            add_tilted_box(&mut s, Vec3::new(0.0, 1.76, 0.0), [0.12, 0.0, 0.0], [3.75, 0.10, 2.25], olive);
-            add_tilted_box(&mut s, Vec3::new(-0.45, 1.83, -0.15), [0.12, 0.0, 0.0], [1.95, 0.06, 1.15], snow);
-            add_tilted_box(&mut s, Vec3::new(0.95, 1.82, 0.25), [0.12, 0.0, 0.0], [1.05, 0.06, 0.85], tan);
-        }
-        BarricadeKind::BarbedWire => {
-            let steel = Rgb { r: 0.22, g: 0.24, b: 0.26 };
-            let wire = Rgb { r: 0.34, g: 0.36, b: 0.38 };
-            for hx in [-1.45f32, 0.0, 1.45] {
-                add_tilted_box(&mut s, Vec3::new(hx, 0.52, 0.0), [0.72, 0.35, 0.72], [0.10, 1.38, 0.10], steel);
-                add_tilted_box(&mut s, Vec3::new(hx, 0.52, 0.0), [-0.72, 0.35, -0.72], [0.10, 1.38, 0.10], steel);
-                add_tilted_box(&mut s, Vec3::new(hx, 0.52, 0.0), [0.68, -0.45, -0.68], [0.10, 1.38, 0.10], steel);
-            }
-            for wy in [0.30, 0.65, 0.95] {
-                s.boxed(P2::default(), wy, [3.8, 0.05, 0.05], 0.0, wire);
-            }
-        }
-    }
-    s
-}
-
-/// The actor atlas is immutable and uses an untextured, vertex-coloured
-/// material. Move the arrays into the renderer once. Bevy retains final_aabb
-/// after extraction so switching a pooled actor's pose can still be culled.
-fn actor_mesh(soup: Soup) -> Mesh {
-    let indices = if soup.pos.len() <= u16::MAX as usize + 1 {
-        Indices::U16(soup.idx.into_iter().map(|i| i as u16).collect())
-    } else {
-        Indices::U32(soup.idx)
-    };
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, soup.pos)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, soup.nor)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, soup.col)
-        .with_inserted_indices(indices)
-}
-
-#[test]
-fn actor_upload_keeps_geometry_colours_and_culling_bounds() {
-    let opts = FigureOpts { role: Role::RussianSoldier, item: HeldItem::Rifle, optics: true, ..Default::default() };
-    let soup = build_figure(&opts, &motion::sample(AnimState::Shoot, 0.0, 2));
-    let mut mesh = actor_mesh(soup.clone());
-    let uploaded = mesh.take_gpu_data().unwrap();
-    assert!(mesh.final_aabb.is_some());
-    assert_eq!(uploaded.count_vertices(), soup.pos.len());
-    assert!(uploaded.contains_attribute(Mesh::ATTRIBUTE_COLOR));
-    assert!(uploaded.contains_attribute(Mesh::ATTRIBUTE_NORMAL));
-    assert!(!uploaded.contains_attribute(Mesh::ATTRIBUTE_UV_0));
-    let Some(Indices::U16(indices)) = uploaded.indices() else { panic!("expected compact indices") };
-    assert!(indices.iter().map(|&i| u32::from(i)).eq(soup.idx));
-}
-
-fn cache_poses(
-    meshes: &mut Assets<Mesh>,
-    out: &mut HashMap<AtlasKey, Handle<Mesh>>,
-    role: Role,
-    variant: u8,
-    opts: FigureOpts,
-    cycles: &[(AnimState, f32)],
-) {
-    for &(anim, speed) in cycles {
-        // The menu and scripted shots request frame zero. During play the
-        // local and remote seats use live joints and share eight outfits.
-        let count = if role == Role::Civilian && variant < 8 { 1 } else { motion::frames(anim) };
-        for f in 0..count {
-            let mut p = motion::sample(anim, speed, f);
-            if role==Role::Civilian && (10..15).contains(&variant) {
-                living::civilian(&mut p,variant-10,anim,f);
-            }
-            let soup = build_figure(&opts, &p);
-            out.insert(AtlasKey { role, variant, anim, frame: f }, meshes.add(actor_mesh(soup)));
-        }
-    }
-}
-
 pub fn setup_play(
     mut commands: Commands,
     heihe: Res<Heihe>,
     mats: Res<Mats>,
     seed: Res<PlayStateSeed>,
     interactive: Res<Interactive>,
+    mut models: ResMut<models::Models>,
     assets: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    player_q: Single<(Entity, &mut Mesh3d), With<Player>>,
+    player_q: Single<Entity, With<Player>>,
     mut clock: ResMut<Clock>,
 ) {
     let mut map = HashMap::new();
-    let player_cycles = [
-        (AnimState::Idle, 0.0),
-        (AnimState::Walk, 3.4),
-        (AnimState::Run, 6.0),
-        (AnimState::Aim, 0.0),
-        (AnimState::Shoot, 0.0),
-        (AnimState::Loot, 0.0),
-        (AnimState::HandsUp, 0.0),
-        (AnimState::Crouch, 0.0),
-        (AnimState::Prone, 0.0),
-        (AnimState::Vault, 0.0),
-        (AnimState::Dead, 0.0),
-    ];
-    for v in 0..4u8 {
-        let coat_upgrade = v & 1 != 0;
-        let has_rifle = v & 2 != 0;
-        let opts = FigureOpts {
-            role: Role::Civilian,
-            coat: Rgb { r: 0.08, g: 0.09, b: 0.11 },
-            pants: Rgb { r: 0.12, g: 0.14, b: 0.18 },
-            item: if has_rifle { HeldItem::Rifle } else { HeldItem::None },
-            female: false,
-            coat_upgrade,
-            optics: false,
-        };
-        cache_poses(&mut meshes, &mut map, Role::Civilian, v, opts, &player_cycles);
+    let mut pose = |role, variant, cycles: &[(AnimState, f32)]| {
+        people::pose_all(&mut models, &mut meshes, &mut materials, &mut map, role, variant, cycles);
+    };
+    // The players bend live (skin); theirs are only for the shape seen through a dugout's roof.
+    for v in 0..4 {
+        pose(Role::Civilian, v, &[(AnimState::Crouch, 0.0)]);
     }
-
-    let ped_coats = [
-        Rgb { r: 0.10, g: 0.10, b: 0.12 },
-        Rgb { r: 0.62, g: 0.12, b: 0.12 },
-        Rgb { r: 0.78, g: 0.62, b: 0.38 },
-        Rgb { r: 0.18, g: 0.26, b: 0.42 },
-        Rgb { r: 0.45, g: 0.16, b: 0.18 },
-    ];
-    for (ci, coat) in ped_coats.into_iter().enumerate() {
-        let opts = FigureOpts { role: Role::Civilian, coat, female: ci % 3 == 1, ..Default::default() };
-        cache_poses(&mut meshes, &mut map, Role::Civilian, 10 + ci as u8, opts, &[(AnimState::Idle, 0.0), (AnimState::Walk, 1.18), (AnimState::Run, 3.54), (AnimState::Crouch,0.)]);
+    for v in 10..15 {
+        pose(Role::Civilian, v, &[(AnimState::Idle, 0.0), (AnimState::Walk, 1.18), (AnimState::Run, 3.54), (AnimState::Crouch, 0.0)]);
     }
-
-    let militia_coats = [
-        Rgb { r: 0.12, g: 0.12, b: 0.14 },
-        Rgb { r: 0.18, g: 0.22, b: 0.28 },
-        Rgb { r: 0.42, g: 0.16, b: 0.16 },
-        Rgb { r: 0.16, g: 0.24, b: 0.34 },
-    ];
-    for (ci, coat) in militia_coats.into_iter().enumerate() {
-        let opts = FigureOpts { role: Role::Militia, coat, item: HeldItem::Rifle, ..Default::default() };
-        cache_poses(
-            &mut meshes,
-            &mut map,
+    for v in 0..4 {
+        pose(
             Role::Militia,
-            ci as u8,
-            opts,
+            v,
             &[
                 (AnimState::Idle, 0.0),
                 (AnimState::Walk, 2.5),
@@ -738,15 +453,10 @@ pub fn setup_play(
             ],
         );
     }
-
-    for optics in [false, true] {
-        let opts = FigureOpts { role: Role::RussianSoldier, item: HeldItem::Rifle, optics, ..Default::default() };
-        cache_poses(
-            &mut meshes,
-            &mut map,
+    for v in 0..2 {
+        pose(
             Role::RussianSoldier,
-            u8::from(optics),
-            opts,
+            v,
             &[
                 (AnimState::Idle, 0.0),
                 (AnimState::Walk, 1.5),
@@ -760,12 +470,7 @@ pub fn setup_play(
         );
     }
 
-    // Replace default static player mesh with articulated figure mesh!
-    let (player, mut pmesh) = player_q.into_inner();
-    commands.entity(player).insert(skin::Live::default());
-    if let Some(h) = map.get(&AtlasKey { role: Role::Civilian, variant: 0, anim: AnimState::Idle, frame: 0 }) {
-        pmesh.0 = h.clone();
-    }
+    commands.entity(*player_q).insert(skin::Live::default());
 
     let fire_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(1.0, 0.65, 0.2),
@@ -773,32 +478,8 @@ pub fn setup_play(
         unlit: true,
         ..default()
     });
-    let ember_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(1.0, 0.38, 0.08),
-        emissive: LinearRgba::new(14.0, 4.2, 0.6, 1.0),
-        unlit: true,
-        ..default()
-    });
-    let wreck_charred_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.11, 0.11, 0.12),
-        perceptual_roughness: 0.96,
-        ..default()
-    });
-    let smoke_white_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.90, 0.93, 0.96, 0.56),
-        alpha_mode: AlphaMode::Blend,
-        perceptual_roughness: 0.95,
-        ..default()
-    });
-    let smoke_dark_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.16, 0.17, 0.19, 0.64),
-        alpha_mode: AlphaMode::Blend,
-        perceptual_roughness: 0.98,
-        ..default()
-    });
     let xray_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.30, 0.80, 1.0, 0.62),
-        emissive: LinearRgba::new(0.45, 1.75, 3.0, 1.0),
+        base_color: Color::srgba(0.10, 0.36, 0.66, 0.56),
         alpha_mode: AlphaMode::Blend,
         unlit: true,
         ..default()
@@ -809,7 +490,14 @@ pub fn setup_play(
         unlit: true,
         ..default()
     });
-    let soot_mat = materials.add(StandardMaterial { base_color: Color::srgb(0.11, 0.10, 0.09), perceptual_roughness: 0.98, ..default() });
+    let stain_mat = materials.add(StandardMaterial { alpha_mode: AlphaMode::Blend, perceptual_roughness: 0.96, reflectance: 0.1, ..default() });
+    let rotor_mat = materials.add(StandardMaterial {
+        base_color: Color::srgba(0.10, 0.10, 0.11, 0.26),
+        alpha_mode: AlphaMode::Blend,
+        perceptual_roughness: 0.6,
+        cull_mode: None,
+        ..default()
+    });
     let ghost_mat = materials.add(StandardMaterial {
         base_color: Color::srgba(1.0, 0.78, 0.28, 0.42),
         alpha_mode: AlphaMode::Blend,
@@ -842,12 +530,6 @@ pub fn setup_play(
         emissive: LinearRgba::new(3.2, 0.4, 0.3, 1.0),
         alpha_mode: AlphaMode::Blend,
         unlit: true,
-        ..default()
-    });
-    let blood_mat = materials.add(StandardMaterial {
-        base_color: Color::srgba(0.62, 0.04, 0.05, 0.85),
-        alpha_mode: AlphaMode::Blend,
-        perceptual_roughness: 0.72,
         ..default()
     });
     let flashlight_beam_mat = materials.add(StandardMaterial {
@@ -894,23 +576,6 @@ pub fn setup_play(
 
     let atlas = FigureAtlas {
         meshes: map,
-        bar_meshes: [
-            meshes.add(to_mesh(&build_barricade_soup(BarricadeKind::Sandbag))),
-            meshes.add(to_mesh(&build_barricade_soup(BarricadeKind::IronGate))),
-            meshes.add(to_mesh(&build_barricade_soup(BarricadeKind::FireBarrel))),
-            meshes.add(to_mesh(&build_barricade_soup(BarricadeKind::DeadCar))),
-            meshes.add(to_mesh(&build_barricade_soup(BarricadeKind::Concrete))),
-            meshes.add(to_mesh(&build_barricade_soup(BarricadeKind::Trench))),
-            meshes.add(to_mesh(&build_barricade_soup(BarricadeKind::TarpDugout))),
-            meshes.add(to_mesh(&build_barricade_soup(BarricadeKind::BarbedWire))),
-        ],
-        cache_mesh: meshes.add(to_mesh(&build_prop_soup([0.9, 0.72, 0.65], Rgb { r: 0.18, g: 0.56, b: 0.28 }))),
-        drop_mesh: meshes.add(to_mesh(&build_prop_soup([0.55, 0.25, 0.42], Rgb { r: 0.34, g: 0.36, b: 0.22 }))),
-        drone_mesh: meshes.add(to_mesh(&build_drone_soup())),
-        lancet_mesh: meshes.add(to_mesh(&build_lancet_soup())),
-        friendly_fpv_mesh: meshes.add(to_mesh(&build_friendly_fpv_soup())),
-        tank_hull_meshes: std::array::from_fn(|i| meshes.add(to_mesh(&build_vehicle_hull(VehicleKind::ALL[i])))),
-        tank_turret_meshes: std::array::from_fn(|i| meshes.add(to_mesh(&build_vehicle_turret(VehicleKind::ALL[i])))),
         door_meshes: [
             meshes.add(to_mesh(&build_door_leaf_soup(DoorStyle::WoodFlat, 1.4))),
             meshes.add(to_mesh(&build_door_leaf_soup(DoorStyle::ShopGlass, 1.4))),
@@ -921,44 +586,30 @@ pub fn setup_play(
         curtain_open_mesh: meshes.add(to_mesh(&build_curtain_soup(true, 1.4))),
         laser_mesh: meshes.add(to_mesh(&build_prop_soup([0.05, 0.05, 1.0], Rgb { r: 1.0, g: 0.18, b: 0.14 }))),
         tracer_mesh: meshes.add(to_mesh(&build_prop_soup([0.05, 0.05, 1.0], Rgb { r: 1.0, g: 0.85, b: 0.4 }))),
-        burst_mesh: meshes.add(to_mesh(&build_prop_soup([1.5, 1.5, 1.5], Rgb { r: 1.0, g: 0.45, b: 0.1 }))),
-        soot_mesh: meshes.add(to_mesh(&build_prop_soup([4.8, 0.04, 4.8], Rgb { r: 0.12, g: 0.10, b: 0.09 }))),
-        crater_mesh: meshes.add(to_mesh(&build_crater_soup())),
+        flash_mesh: meshes.add(to_mesh(&build_flash_soup())),
+        flash_mat: materials.add(StandardMaterial { unlit: true, base_color: Color::linear_rgb(7.0, 4.6, 2.2), ..default() }),
+        spray_mesh: meshes.add(scars::spray()),
+        spoil: scars::spoil(),
+        crater_meshes: std::array::from_fn(|k| meshes.add(to_mesh(&scars::hole(k as u32)))),
         track_mesh: meshes.add(to_mesh(&snow::boot())),
         veh_track_mesh: meshes.add(to_mesh(&build_veh_track_soup())),
-        smoke_puff_mesh: meshes.add(to_mesh(&build_smoke_soup())),
-        flame_mesh: meshes.add(to_mesh(&build_flame_soup())),
-        flame_mat: materials.add(StandardMaterial {
-            unlit: true,
-            base_color: Color::linear_rgb(3.0, 1.5, 1.0),
-            ..default()
-        }),
-        ember_mesh: meshes.add(to_mesh(&build_prop_soup([1.45, 0.65, 1.85], Rgb { r: 1.0, g: 0.42, b: 0.10 }))),
-        loose_track_mesh: meshes.add(to_mesh(&build_loose_track_soup())),
-        wheel_mesh: meshes.add(to_mesh(&build_prop_soup([0.36, 0.82, 0.82], Rgb { r: 0.10, g: 0.11, b: 0.12 }))),
         snow_mesh: meshes.add(to_mesh(&build_prop_soup([0.09, 0.09, 0.09], Rgb { r: 1.0, g: 1.0, b: 1.0 }))),
         ring_mesh: meshes.add(to_mesh(&build_ring_soup())),
-        stall_mesh: meshes.add(to_mesh(&build_stall_soup())),
         circle_ring_mesh: meshes.add(to_mesh(&build_circle_ring_soup(1.0, 0.09))),
         fibre_mesh: meshes.add(to_mesh(&build_prop_soup([0.04, 0.04, 1.0], Rgb { r: 0.88, g: 0.96, b: 1.0 }))),
-        grenade_mesh: meshes.add(to_mesh(&build_prop_soup([0.16, 0.22, 0.16], Rgb { r: 0.22, g: 0.30, b: 0.16 }))),
-        blood_mesh: meshes.add(to_mesh(&build_prop_soup([0.52, 0.025, 0.68], Rgb { r: 0.58, g: 0.04, b: 0.05 }))),
+        blood_mesh: meshes.add(scars::blood()),
         flashlight_beam_mesh: meshes.add(build_flashlight_beam_mesh()),
         flashlight_bulb_mesh: meshes.add(to_mesh(&build_prop_soup([0.16, 0.16, 0.16], Rgb { r: 1.0, g: 1.0, b: 1.0 }))),
         fire_mat,
-        ember_mat,
-        wreck_charred_mat,
-        smoke_white_mat,
-        smoke_dark_mat,
         xray_mat,
         snow_mat,
-        soot_mat,
+        stain_mat,
         ghost_mat,
+        rotor_mat,
         ring_mat,
         entry_ring_mat,
         white_ring_mat,
         danger_ring_mat,
-        blood_mat,
         flashlight_beam_mat,
         flashlight_halo_mat,
         flashlight_bulb_mat,
@@ -986,8 +637,8 @@ pub fn setup_play(
         let variant = 10 + (idx % 5) as u8;
         if let Some(h) = atlas.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim: AnimState::Walk, frame: 0 }) {
             commands.spawn((
-                Mesh3d(h.clone()),
-                MeshMaterial3d(mats.matte.clone()),
+                Mesh3d(h.mesh.clone()),
+                MeshMaterial3d(h.skin.clone()),
                 Transform::from_xyz(ped.at.x, 0.0, -ped.at.y).with_rotation(Quat::from_rotation_y(ped.facing + std::f32::consts::FRAC_PI_2)),
                 PedActor { idx },
             ));
@@ -1308,6 +959,9 @@ fn spawn_hud(commands: &mut Commands, font: Handle<Font>) {
     ));
 }
 
+/// Smoke farther off than this isn't drawn, metres.
+const SMOKE_M: f32 = 260.0;
+
 /// The point on the ground under a point on the screen (logical pixels).
 pub fn ground_at(cam: &Camera, cam_tf: &GlobalTransform, screen: Vec2) -> Option<P2> {
     let ray = cam.viewport_to_world(cam_tf, screen).ok()?;
@@ -1325,33 +979,37 @@ pub fn ground_at(cam: &Camera, cam_tf: &GlobalTransform, screen: Vec2) -> Option
 pub fn spawn_fx(
     commands: &mut Commands,
     atlas: &FigureAtlas,
+    surface: &snow::Surface,
     tracers: &[TracerFx],
     explosions: &[ExplosionFx],
+    wait: f32,
 ) {
     crate::gunnery::spawn_rounds(commands, atlas, tracers, 0.0);
     for e in explosions {
-        let scale = (e.radius * 0.28).clamp(0.8, 3.0);
+        let street = e.h <= 2.5;
+        let at = Vec3::new(e.at.x, if street { surface.at(e.at).max(0.0) } else { e.h }, -e.at.y);
+        puffs::boom(commands, at, e.radius, street, (e.at.x.to_bits() ^ e.at.y.to_bits()) >> 7, wait);
         commands.spawn((
-            Mesh3d(atlas.burst_mesh.clone()),
-            MeshMaterial3d(atlas.fire_mat.clone()),
-            Transform::from_xyz(e.at.x, e.h.max(0.8), -e.at.y).with_scale(Vec3::splat(scale)),
             PointLight {
-                color: Color::srgb(1.0, 0.5, 0.15),
-                intensity: 120_000.0,
-                range: 24.0,
+                color: Color::srgb(1.0, 0.62, 0.28),
+                intensity: 60_000.0 * e.radius.max(4.0),
+                range: 30.0,
                 shadow_maps_enabled: false,
                 ..default()
             },
-            TransientFx { ttl: 0.35, vel: Vec3::Y * 1.4, grow: 1.5 },
+            Transform::from_translation(at + Vec3::Y * 1.6),
+            TransientFx { ttl: 0.28, vel: Vec3::Y * 3.0, grow: 0.0 },
         ));
-        // Upstairs the soot is on the wall (facade.rs), not on the street.
-        if e.h > 2.5 {
+        // Upstairs the soot is on the wall (facade.rs), not on the street; a shell's
+        // own hole has its spray round it.
+        if e.h > 2.5 || e.radius >= 4.5 {
             continue;
         }
         commands.spawn((
-            Mesh3d(atlas.soot_mesh.clone()),
-            MeshMaterial3d(atlas.soot_mat.clone()),
-            Transform::from_xyz(e.at.x, 0.02, -e.at.y),
+            Mesh3d(atlas.spray_mesh.clone()),
+            MeshMaterial3d(atlas.stain_mat.clone()),
+            Transform::from_xyz(e.at.x, surface.at(e.at) + 0.012, -e.at.y).with_rotation(Quat::from_rotation_y(e.at.x * 3.1)).with_scale(Vec3::splat(e.radius * 0.20)),
+            bevy::light::NotShadowCaster,
             SootMark,
         ));
     }
@@ -1399,7 +1057,7 @@ pub fn step_play(
     window: Single<&Window, With<PrimaryWindow>>,
     mut eye_q: Single<(&mut Eye, &Camera, &GlobalTransform)>,
     heihe: Res<Heihe>,
-    atlas: Res<FigureAtlas>,
+    (atlas, surface): (Res<FigureAtlas>, Res<snow::Surface>),
     mut play: ResMut<PlayState>,
     mut clock: ResMut<Clock>,
     mut player: Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
@@ -1948,7 +1606,7 @@ pub fn step_play(
     tf.rotation = Quat::from_rotation_y(play.sim.player_facing + std::f32::consts::FRAC_PI_2);
 
 
-    spawn_fx(&mut commands, &atlas, &fx.tracers, &fx.explosions);
+    spawn_fx(&mut commands, &atlas, &surface, &fx.tracers, &fx.explosions, 0.0);
     crate::gunnery::spawn_impacts(&mut commands, &atlas, &fx.impacts);
     if let Some(b) = breaks.as_deref_mut() {
         b.0.append(&mut fx.breaks);
@@ -1970,10 +1628,17 @@ pub(crate) fn vault_hop_y(vault_t: f32) -> f32 {
     }
 }
 
+type PoolQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Transform, &'static mut Mesh3d, &'static mut MeshMaterial3d<StandardMaterial>, &'static mut Visibility),
+    (With<PooledActor>, Without<PedActor>, Without<InteriorPart>, Without<IndoorLightKind>, Without<FlashlightSpot>),
+>;
+
 fn upsert_pooled(
     commands: &mut Commands,
     map: &mut HashMap<u32, Entity>,
-    pool_q: &mut Query<(&mut Transform, &mut Mesh3d, &mut Visibility), (With<PooledActor>, Without<PedActor>, Without<InteriorPart>, Without<IndoorLightKind>, Without<FlashlightSpot>)>,
+    pool_q: &mut PoolQuery,
     key: u32,
     mesh_h: Handle<Mesh>,
     mat_h: &Handle<StandardMaterial>,
@@ -1982,11 +1647,14 @@ fn upsert_pooled(
 ) {
     seen.insert(key);
     if let Some(&e) = map.get(&key) {
-        if let Ok((mut t, mut m, mut v)) = pool_q.get_mut(e) {
+        if let Ok((mut t, mut m, mut s, mut v)) = pool_q.get_mut(e) {
             t.set_if_neq(tf);
             v.set_if_neq(Visibility::Inherited);
             if m.0 != mesh_h {
                 m.0 = mesh_h;
+            }
+            if s.0 != *mat_h {
+                s.0 = mat_h.clone();
             }
             return;
         }
@@ -2017,18 +1685,21 @@ fn prune_pool(commands: &mut Commands, map: &mut HashMap<u32, Entity>, seen: &Ha
 fn upsert_slot(
     commands: &mut Commands,
     slot: &mut Option<Entity>,
-    pool_q: &mut Query<(&mut Transform, &mut Mesh3d, &mut Visibility), (With<PooledActor>, Without<PedActor>, Without<InteriorPart>, Without<IndoorLightKind>, Without<FlashlightSpot>)>,
+    pool_q: &mut PoolQuery,
     mesh_h: Handle<Mesh>,
     mat_h: &Handle<StandardMaterial>,
     active_tf: Option<Transform>,
 ) {
     if let Some(tf) = active_tf {
         if let Some(e) = *slot {
-            if let Ok((mut t, mut m, mut v)) = pool_q.get_mut(e) {
+            if let Ok((mut t, mut m, mut s, mut v)) = pool_q.get_mut(e) {
                 t.set_if_neq(tf);
                 v.set_if_neq(Visibility::Inherited);
                 if m.0 != mesh_h {
                     m.0 = mesh_h;
+                }
+                if s.0 != *mat_h {
+                    s.0 = mat_h.clone();
                 }
                 return;
             }
@@ -2044,22 +1715,9 @@ fn upsert_slot(
             .id();
         *slot = Some(e);
     } else if let Some(e) = *slot {
-        if let Ok((_, _, mut v)) = pool_q.get_mut(e) {
+        if let Ok((.., mut v)) = pool_q.get_mut(e) {
             *v = Visibility::Hidden;
         }
-    }
-}
-
-fn barricade_mesh_idx(kind: BarricadeKind) -> usize {
-    match kind {
-        BarricadeKind::Sandbag => 0,
-        BarricadeKind::IronGate => 1,
-        BarricadeKind::FireBarrel => 2,
-        BarricadeKind::DeadCar => 3,
-        BarricadeKind::Concrete => 4,
-        BarricadeKind::Trench => 5,
-        BarricadeKind::TarpDugout => 6,
-        BarricadeKind::BarbedWire => 7,
     }
 }
 
@@ -2067,26 +1725,31 @@ fn barricade_mesh_idx(kind: BarricadeKind) -> usize {
 pub fn sync_actors(
     mut commands: Commands,
     time: Res<Time>,
-    (mut smoke_acc, surface, walkers): (Local<f32>, Res<snow::Surface>, Query<&skin::Live>),
+    (mut puffs, surface, walkers): (ResMut<puffs::Puffs>, Res<snow::Surface>, Query<&skin::Live>),
     heihe: Res<Heihe>,
     play: Res<PlayState>,
     atlas: Res<FigureAtlas>,
-    mats: Res<Mats>,
+    (mats, models): (Res<Mats>, Res<models::Models>),
     mut meshes: ResMut<Assets<Mesh>>,
     mut pools: ResMut<ActorPools>,
     mut interiors_vis: Option<ResMut<InteriorVisuals>>,
     mut peds: Query<(&PedActor, &mut Transform, &mut Visibility, &mut Mesh3d)>,
-    mut pool_q: Query<(&mut Transform, &mut Mesh3d, &mut Visibility), (With<PooledActor>, Without<PedActor>, Without<InteriorPart>, Without<IndoorLightKind>, Without<FlashlightSpot>)>,
+    mut pool_q: PoolQuery,
     mut intr_vis_q: Query<&mut Visibility, (With<InteriorPart>, Without<PooledActor>, Without<PedActor>, Without<IndoorLightKind>, Without<FlashlightSpot>)>,
-    (mut lights_q, mut spot_q, mut materials, mut last_beam_fog): (
+    (mut lights_q, mut spot_q, mut materials, mut last_beam_fog, mut lie): (
         Query<(&mut Transform, &mut PointLight, &mut Visibility, &IndoorLightKind), (Without<PooledActor>, Without<PedActor>, Without<InteriorPart>, Without<FlashlightSpot>)>,
         Query<(&mut Transform, &mut SpotLight, &mut Visibility), (With<FlashlightSpot>, Without<PooledActor>, Without<PedActor>, Without<InteriorPart>, Without<IndoorLightKind>)>,
         ResMut<Assets<StandardMaterial>>,
         Local<Option<f32>>,
+        Local<snow::Lie>,
     ),
 ) {
+    lie.tidy(surface.is_changed());
     for (pa, mut tf, mut vis, mut mesh) in &mut peds {
-        let Some(ped) = play.sim.pedestrians.get(pa.idx) else { continue };
+        let Some(ped) = play.sim.pedestrians.get(pa.idx) else {
+            vis.set_if_neq(Visibility::Hidden);
+            continue;
+        };
         if ped.hidden {
             vis.set_if_neq(Visibility::Hidden);
             continue;
@@ -2109,13 +1772,14 @@ pub fn sync_actors(
         let actor = motion::Actor { state: anim, speed: ped.speed, phase: ped.phase, low: false, vault: 0.0 };
         let (_, frame) = actor.frame(play.sim.sim_time+ped.id as f32*0.71, 0.0, f32::INFINITY);
         if let Some(h) = atlas.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim, frame }) {
-            if mesh.0 != *h {
-                mesh.0 = h.clone();
+            if mesh.0 != h.mesh {
+                mesh.0 = h.mesh.clone();
             }
         }
     }
 
     let mut seen = HashSet::new();
+    let mut seen_guns = HashSet::new();
     for g in &play.sim.squads {
         for s in &g.men {
             let state = if s.hp <= 0.0 {
@@ -2149,14 +1813,19 @@ pub fn sync_actors(
                 };
                 let tf = Transform::from_xyz(s.at.x, sy + vault_hop_y(s.vault_t), -s.at.y)
                     .with_rotation(Quat::from_rotation_y(s.facing + std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(-0.13 * stagger));
-                upsert_pooled(&mut commands, &mut pools.soldiers, &mut pool_q, s.id, h.clone(), &mats.matte, tf, &mut seen);
+                upsert_pooled(&mut commands, &mut pools.soldiers, &mut pool_q, s.id, h.mesh.clone(), &h.skin, tf, &mut seen);
+                if let Some(g) = &h.held {
+                    upsert_pooled(&mut commands, &mut pools.soldier_guns, &mut pool_q, s.id, g.mesh.clone(), &g.skin, tf.mul_transform(g.at), &mut seen_guns);
+                }
             }
         }
     }
     prune_pool(&mut commands, &mut pools.soldiers, &seen);
+    prune_pool(&mut commands, &mut pools.soldier_guns, &seen_guns);
     pools.soldier_reactions.retain(|id, _| seen.contains(id));
 
     seen.clear();
+    seen_guns.clear();
     for (mi, m) in play.sim.militia.iter().enumerate() {
         let state = if m.hp <= 0.0 {
             AnimState::Dead
@@ -2189,10 +1858,14 @@ pub fn sync_actors(
             };
             let tf = Transform::from_xyz(m.at.x, my + vault_hop_y(m.vault_t), -m.at.y)
                 .with_rotation(Quat::from_rotation_y(m.facing + std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(-0.13 * stagger));
-            upsert_pooled(&mut commands, &mut pools.militia, &mut pool_q, m.id, h.clone(), &mats.matte, tf, &mut seen);
+            upsert_pooled(&mut commands, &mut pools.militia, &mut pool_q, m.id, h.mesh.clone(), &h.skin, tf, &mut seen);
+            if let Some(g) = &h.held {
+                upsert_pooled(&mut commands, &mut pools.militia_guns, &mut pool_q, m.id, g.mesh.clone(), &g.skin, tf.mul_transform(g.at), &mut seen_guns);
+            }
         }
     }
     prune_pool(&mut commands, &mut pools.militia, &seen);
+    prune_pool(&mut commands, &mut pools.militia_guns, &seen_guns);
     pools.militia_reactions.retain(|id, _| seen.contains(id));
 
     // Lazy-spawn / dynamically rebuild cutaway interior meshes when player_floor or structural revision changes.
@@ -2315,7 +1988,7 @@ pub fn sync_actors(
                     if let Some(h) = atlas.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim: AnimState::Idle, frame: 0 }) {
                         let tf = Transform::from_xyz(npc.at.x, 0.07, -npc.at.y)
                             .with_rotation(Quat::from_rotation_y(npc.facing + std::f32::consts::FRAC_PI_2));
-                        upsert_pooled(&mut commands, &mut pools.room_npcs, &mut pool_q, npc.id, h.clone(), &mats.matte, tf, &mut seen);
+                        upsert_pooled(&mut commands, &mut pools.room_npcs, &mut pool_q, npc.id, h.mesh.clone(), &h.skin, tf, &mut seen);
                     }
                 }
                 for loot in &intr.loots {
@@ -2382,7 +2055,7 @@ pub fn sync_actors(
                                 let tf=Transform::from_xyz(at.x,n.floor as f32*FLOOR_H+0.07,-at.y)
                                     .with_rotation(Quat::from_rotation_y(facing+std::f32::consts::FRAC_PI_2))
                                     .with_scale(Vec3::splat(if member==2{0.78}else if n.household.old(){0.935}else{1.}));
-                                upsert_pooled(&mut commands,&mut pools.room_npcs,&mut pool_q,id,h.clone(),&mats.matte,tf,&mut seen);
+                                upsert_pooled(&mut commands,&mut pools.room_npcs,&mut pool_q,id,h.mesh.clone(),&h.skin,tf,&mut seen);
                             }
                         }
                     }
@@ -2407,7 +2080,7 @@ pub fn sync_actors(
             let old=play.sim.people.flats.iter().any(|n| n.id==c.id && n.household.old());
             let tf=Transform::from_xyz(p.x,y,-p.y).with_rotation(Quat::from_rotation_y(c.yaw+std::f32::consts::FRAC_PI_2))
                 .with_scale(Vec3::splat(if old{0.935}else{1.}));
-            upsert_pooled(&mut commands,&mut pools.room_npcs,&mut pool_q,id,h.clone(),&mats.matte,tf,&mut seen);
+            upsert_pooled(&mut commands,&mut pools.room_npcs,&mut pool_q,id,h.mesh.clone(),&h.skin,tf,&mut seen);
         }
     }
     // The morning market's sellers out on the street, each behind a table,
@@ -2420,11 +2093,13 @@ pub fn sync_actors(
             let variant = 10 + (id % 5) as u8;
             if let Some(h) = atlas.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim: AnimState::Idle, frame: 0 }) {
                 let tf = Transform::from_xyz(at.x, 0.0, -at.y).with_rotation(Quat::from_rotation_y(facing + std::f32::consts::FRAC_PI_2));
-                upsert_pooled(&mut commands, &mut pools.room_npcs, &mut pool_q, id, h.clone(), &mats.matte, tf, &mut seen);
+                upsert_pooled(&mut commands, &mut pools.room_npcs, &mut pool_q, id, h.mesh.clone(), &h.skin, tf, &mut seen);
             }
             let front = at.add(P2::new(facing.cos(), facing.sin()).mul(0.85));
             let tf = Transform::from_xyz(front.x, 0.0, -front.y).with_rotation(Quat::from_rotation_y(facing + std::f32::consts::FRAC_PI_2));
-            upsert_pooled(&mut commands, &mut pools.market_tables, &mut pool_q, id, atlas.stall_mesh.clone(), &mats.matte, tf, &mut seen_tables);
+            if let Some((mesh, skin)) = models.prop("stall", models::Wear::Whole) {
+                upsert_pooled(&mut commands, &mut pools.market_tables, &mut pool_q, id, mesh, &skin, tf, &mut seen_tables);
+            }
         }
     }
     prune_pool(&mut commands, &mut pools.market_tables, &seen_tables);
@@ -2637,8 +2312,10 @@ pub fn sync_actors(
     seen.clear();
     for c in &play.sim.caches {
         if !c.collected && play.sim.hour >= c.unlock_hour {
-            let tf = Transform::from_xyz(c.at.x, 0.0, -c.at.y);
-            upsert_pooled(&mut commands, &mut pools.caches, &mut pool_q, c.id, atlas.cache_mesh.clone(), &mats.matte, tf, &mut seen);
+            let tf = Transform::from_xyz(c.at.x, 0.0, -c.at.y).with_rotation(Quat::from_rotation_y(c.id as f32 * 1.9));
+            if let Some((mesh, skin)) = models.prop("crate", models::Wear::Whole) {
+                upsert_pooled(&mut commands, &mut pools.caches, &mut pool_q, c.id, mesh, &skin, tf, &mut seen);
+            }
         }
     }
     prune_pool(&mut commands, &mut pools.caches, &seen);
@@ -2646,8 +2323,10 @@ pub fn sync_actors(
     seen.clear();
     for (di, d) in play.sim.drops.iter().enumerate() {
         if !d.taken {
-            let tf = Transform::from_xyz(d.at.x, 0.0, -d.at.y);
-            upsert_pooled(&mut commands, &mut pools.drops, &mut pool_q, di as u32, atlas.drop_mesh.clone(), &mats.matte, tf, &mut seen);
+            let tf = Transform::from_xyz(d.at.x, 0.0, -d.at.y).with_rotation(Quat::from_rotation_y(di as f32 * 2.4));
+            if let Some((mesh, skin)) = models.prop("pack", models::Wear::Whole) {
+                upsert_pooled(&mut commands, &mut pools.drops, &mut pool_q, di as u32, mesh, &skin, tf, &mut seen);
+            }
         }
     }
     prune_pool(&mut commands, &mut pools.drops, &seen);
@@ -2658,7 +2337,7 @@ pub fn sync_actors(
         let fade = (1.0 - tr.age / 120.0).clamp(0.35, 1.0);
         if tr.is_vehicle {
             let y=pools.tracks.get(&tr.id).filter(|_| !surface.is_changed())
-                .and_then(|e|pool_q.get(*e).ok()).map(|(tf,_,_)|tf.translation.y)
+                .and_then(|e|pool_q.get(*e).ok()).map(|(tf,..)|tf.translation.y)
                 .unwrap_or_else(||surface.at(tr.at)+0.009);
             let tf = Transform::from_xyz(tr.at.x, y, -tr.at.y)
                 .with_rotation(Quat::from_rotation_y(yaw + std::f32::consts::FRAC_PI_2))
@@ -2677,9 +2356,9 @@ pub fn sync_actors(
             // both the terrain and the track match, including after load.
             let height = pools.tracks.get(&tr.id)
                 .and_then(|&e| pool_q.get(e).ok())
-                .filter(|(tf, mesh, _)| !surface.is_changed() && mesh.0 == atlas.track_mesh
+                .filter(|(tf, mesh, ..)| !surface.is_changed() && mesh.0 == atlas.track_mesh
                     && tf.translation.x == pos.x && tf.translation.z == -pos.y)
-                .map_or_else(|| surface.at(pos) + 0.009, |(tf, _, _)| tf.translation.y);
+                .map_or_else(|| surface.at(pos) + 0.009, |(tf, ..)| tf.translation.y);
             let tf = Transform::from_xyz(pos.x, height, -pos.y)
                 .with_rotation(Quat::from_rotation_y(yaw + std::f32::consts::FRAC_PI_2))
                 .with_scale(Vec3::new(fade, 1.0, fade));
@@ -2689,110 +2368,111 @@ pub fn sync_actors(
     prune_pool(&mut commands, &mut pools.tracks, &seen);
 
     seen.clear();
+    let mut seen_sprays = HashSet::new();
     for c in &play.sim.craters {
-        let tf = Transform::from_xyz(c.at.x, 0.018, -c.at.y).with_scale(Vec3::new(c.radius, 1.0, c.radius));
-        upsert_pooled(&mut commands, &mut pools.craters, &mut pool_q, c.id, atlas.crater_mesh.clone(), &mats.matte, tf, &mut seen);
+        // The pit is painted for the one side it is seen from, so it is never turned.
+        let size = c.radius * 0.8;
+        let y = lie.over(&surface, c.at, size);
+        let tf = Transform::from_xyz(c.at.x, y + 0.022, -c.at.y).with_scale(Vec3::splat(size));
+        let mesh = &atlas.crater_meshes[c.id as usize % atlas.crater_meshes.len()];
+        upsert_pooled(&mut commands, &mut pools.craters, &mut pool_q, c.id, mesh.clone(), &mats.matte, tf, &mut seen);
+        let laid = lie.spoil.entry(c.id).or_insert_with(|| {
+            let ground = snow::Patch::over(&surface, c.at, size * scars::SPOIL_REACH);
+            meshes.add(atlas.spoil.laid(c.at, c.id as f32 * 2.399, size, |p| ground.at(p) + 0.014))
+        });
+        let fresh = !pools.sprays.contains_key(&c.id);
+        upsert_pooled(&mut commands, &mut pools.sprays, &mut pool_q, c.id, laid.clone(), &atlas.stain_mat, Transform::from_xyz(c.at.x, 0.0, -c.at.y), &mut seen_sprays);
+        if let Some(&e) = pools.sprays.get(&c.id).filter(|_| fresh) {
+            commands.entity(e).insert(bevy::light::NotShadowCaster);
+        }
     }
+    lie.spoil.retain(|id, _| seen_sprays.contains(id));
     prune_pool(&mut commands, &mut pools.craters, &seen);
+    prune_pool(&mut commands, &mut pools.sprays, &seen_sprays);
 
     seen.clear();
     let mut seen_wtur = HashSet::new();
-    let mut seen_wemb = HashSet::new();
     let mut seen_wwhl = HashSet::new();
     for w in &play.sim.wrecks {
         use sim::armour::Ending;
-        let mi = w.kind.index();
         // Left by its crew it stands there whole; the others are burnt black.
         let stands = w.ending == Ending::Left;
-        let skin = if stands { &mats.matte } else { &atlas.wreck_charred_mat };
+        let wear = if stands { models::Wear::Whole } else { models::Wear::Burnt };
+        let Some((hull_mesh, turret_mesh, skin)) = models.vehicle(w.kind, wear) else { continue };
         let (sunk, pitch, roll) = if stands { (0.0, 0.0, 0.0) } else { (-0.05, 0.04, 0.06) };
-        let hull_tf = Transform::from_xyz(w.at.x, sunk, -w.at.y)
+        let ground = lie.at(&surface, w.at);
+        let hull_tf = Transform::from_xyz(w.at.x, ground + sunk, -w.at.y)
             .with_rotation(Quat::from_euler(EulerRot::YXZ, w.hull_yaw + std::f32::consts::FRAC_PI_2, pitch, roll));
-        upsert_pooled(&mut commands, &mut pools.wrecks_hull, &mut pool_q, w.id, atlas.tank_hull_meshes[mi].clone(), skin, hull_tf, &mut seen);
+        upsert_pooled(&mut commands, &mut pools.wrecks_hull, &mut pool_q, w.id, hull_mesh.clone(), skin, hull_tf, &mut seen);
 
         let turret_y = w.kind.turret_mount_y();
+        let shape = sim::armour::shape(w.kind);
         let turret_tf = if w.ending == Ending::Ammo {
             // Its ammunition went: the turret lies beside it, on its roof.
             let side = if w.id % 2 == 0 { 1.0 } else { -1.0 };
             let a = w.hull_yaw + side * (1.25 + (w.id % 5) as f32 * 0.2);
             let p = w.at.add(P2::new(a.cos(), a.sin()).mul(3.7));
-            Transform::from_xyz(p.x, 0.70, -p.y)
+            Transform::from_xyz(p.x, lie.at(&surface, p) + (shape.turret.y1 - shape.turret.y0) * 0.92, -p.y)
                 .with_rotation(Quat::from_euler(EulerRot::YXZ, w.turret_yaw + 2.2 * side, 0.10, std::f32::consts::PI - 0.22))
         } else if stands {
             hull_tf.mul_transform(Transform::from_xyz(0.0, turret_y, 0.0).with_rotation(Quat::from_rotation_y(w.turret_yaw - w.hull_yaw)))
         } else {
-            Transform::from_xyz(w.at.x, turret_y - 0.04, -w.at.y)
+            Transform::from_xyz(w.at.x, ground + turret_y - 0.04, -w.at.y)
                 .with_rotation(Quat::from_euler(EulerRot::YXZ, w.turret_yaw + std::f32::consts::FRAC_PI_2 + 0.3, -0.06, 0.05))
         };
-        upsert_pooled(&mut commands, &mut pools.wrecks_turret, &mut pool_q, w.id, atlas.tank_turret_meshes[mi].clone(), skin, turret_tf, &mut seen_wtur);
+        upsert_pooled(&mut commands, &mut pools.wrecks_turret, &mut pool_q, w.id, turret_mesh.clone(), skin, turret_tf, &mut seen_wtur);
 
-        if w.smoke_ttl > 0.0 {
-            let emb_tf = Transform::from_xyz(w.at.x, turret_y * 0.52, -w.at.y);
-            upsert_pooled(&mut commands, &mut pools.wrecks_ember, &mut pool_q, w.id, atlas.ember_mesh.clone(), &atlas.ember_mat, emb_tf, &mut seen_wemb);
+        if w.smoke_ttl > 0.0 && w.at.dist(play.sim.player_at) <= SMOKE_M {
+            let at = Vec3::new(w.at.x, ground + shape.hull.y1 - 0.2, -w.at.y);
+            puffs.fire(at, 1.5, w.id);
+            puffs.column(at + Vec3::Y * 0.7, 1.5, 13.0, puffs::SOOT, w.id);
         }
         if stands {
             continue;
         }
-        let wheel_off = P2::new((w.id as f32 * 1.7).cos() * 2.5, (w.id as f32 * 2.3).sin() * 2.5);
-        let wp = w.at.add(wheel_off);
-        let wheel_tf = Transform::from_xyz(wp.x, 0.20, -wp.y)
-            .with_rotation(Quat::from_euler(EulerRot::XYZ, 1.4, w.hull_yaw, 0.25));
-        upsert_pooled(&mut commands, &mut pools.wrecks_wheel, &mut pool_q, w.id, atlas.wheel_mesh.clone(), &mats.matte, wheel_tf, &mut seen_wwhl);
+        // A wheel thrown clear of it.
+        let about = w.id as f32 * 2.4;
+        let (ahead, right) = (about.cos() * (shape.hull.z1 + 1.4), about.sin() * (shape.hull.x + 1.4));
+        let (s, c) = w.hull_yaw.sin_cos();
+        let at = w.at.add(P2::new(c * ahead + s * right, s * ahead - c * right));
+        if let Some((mesh, skin)) = models.prop(models::wheel_of(w.kind), models::Wear::Burnt) {
+            let tf = Transform::from_xyz(at.x, lie.at(&surface, at), -at.y).with_rotation(Quat::from_euler(EulerRot::XYZ, 0.05, about, 0.04));
+            upsert_pooled(&mut commands, &mut pools.wrecks_wheel, &mut pool_q, w.id, mesh, &skin, tf, &mut seen_wwhl);
+        }
     }
     prune_pool(&mut commands, &mut pools.wrecks_hull, &seen);
     prune_pool(&mut commands, &mut pools.wrecks_turret, &seen_wtur);
-    prune_pool(&mut commands, &mut pools.wrecks_ember, &seen_wemb);
     prune_pool(&mut commands, &mut pools.wrecks_wheel, &seen_wwhl);
 
-    seen.clear();
     for sc in &play.sim.smoke_clouds {
-        let fade_s = (sc.ttl / 3.0).clamp(0.45, 1.0);
-        let xz = sc.radius * 0.62 * fade_s;
-        let yy = (sc.radius * 0.34 * fade_s).clamp(1.2, 2.8);
-        let tf = Transform::from_xyz(sc.at.x, 0.15, -sc.at.y)
-            .with_rotation(Quat::from_rotation_y((sc.id % 12) as f32 * 0.5))
-            .with_scale(Vec3::new(xz, yy, xz));
-        let mat = if sc.dark { &atlas.smoke_dark_mat } else { &atlas.smoke_white_mat };
-        upsert_pooled(&mut commands, &mut pools.smoke_clouds, &mut pool_q, sc.id, atlas.smoke_puff_mesh.clone(), mat, tf, &mut seen);
+        puffs.cloud(Vec3::new(sc.at.x, 0.05, -sc.at.y), sc.radius, sc.ttl, sc.dark, sc.id);
     }
-    prune_pool(&mut commands, &mut pools.smoke_clouds, &seen);
 
-    // One shared flame mesh and three rising puffs per nearby fire. Above
-    // the cutaway, hide higher floors rather than drawing them over the hero.
-    seen.clear();
+    // Above the cutaway, hide higher floors rather than drawing them over the hero.
     for (i, intr, inside, at) in fires {
         for (f, level) in intr.floors.iter().enumerate() {
             if !level.fire.burning() || (inside && f > active_intr_floor as usize) {
                 continue;
             }
-            let key = (i as u32 * 256 + f as u32) * 4;
-            let t = time.elapsed_secs() + (key % 197) as f32 * 0.17;
-            let scale = if level.fire.full() { 1.28 } else { 0.74 };
-            let y = f as f32 * FLOOR_H + if inside { 0.14 } else { 0.64 };
-            let tf = Transform::from_xyz(at.x, y, -at.y)
-                .with_rotation(Quat::from_rotation_y(intr.u.y.atan2(intr.u.x) + (t * 3.0).sin() * 0.2))
-                .with_scale(Vec3::new(1.3, 1.0 + 0.14 * (t * 9.0).sin(), 0.85) * scale);
-            upsert_pooled(&mut commands, &mut pools.room_fire, &mut pool_q, key, atlas.flame_mesh.clone(), &atlas.flame_mat, tf, &mut seen);
-            for j in 1..=3 {
-                let rise = (t * 0.43 + j as f32 / 3.0).fract();
-                let drift = rise * rise * if inside { 0.8 } else { 2.6 };
-                let h = scale * (1.05 + rise * if inside { 2.4 } else { 6.0 });
-                let tf = Transform::from_xyz(at.x + drift, y + h, -at.y - drift * 0.35)
-                    .with_rotation(Quat::from_rotation_y(rise * 2.3))
-                    .with_scale(Vec3::splat(scale * (0.38 + rise * 0.65) * (1.0 - rise.powi(6))));
-                upsert_pooled(&mut commands, &mut pools.room_fire, &mut pool_q, key + j, atlas.smoke_puff_mesh.clone(), &atlas.smoke_dark_mat, tf, &mut seen);
-            }
+            let key = i as u32 * 256 + f as u32;
+            let size = if level.fire.full() { 2.3 } else { 1.3 };
+            let at = Vec3::new(at.x, f as f32 * FLOOR_H + if inside { 0.10 } else { 0.64 }, -at.y);
+            puffs.fire(at, size, key);
+            puffs.column(at + Vec3::Y * size * 0.55, size * 0.42, if inside { 2.6 } else { 8.0 }, puffs::SOOT, key);
         }
     }
-    prune_pool(&mut commands, &mut pools.room_fire, &seen);
 
     seen.clear();
     for b in &play.sim.blood_marks {
         let fade = (1.0 - b.age / 160.0).clamp(0.45, 1.0);
-        let tf = Transform::from_xyz(b.at.x, 0.026, -b.at.y)
+        let tf = Transform::from_xyz(b.at.x, lie.at(&surface, b.at) + 0.012, -b.at.y)
             .with_rotation(Quat::from_rotation_y(b.yaw + std::f32::consts::FRAC_PI_2))
             .with_scale(Vec3::new(fade, 1.0, fade));
-        upsert_pooled(&mut commands, &mut pools.blood_marks, &mut pool_q, b.id, atlas.blood_mesh.clone(), &atlas.blood_mat, tf, &mut seen);
+        let fresh = !pools.blood_marks.contains_key(&b.id);
+        upsert_pooled(&mut commands, &mut pools.blood_marks, &mut pool_q, b.id, atlas.blood_mesh.clone(), &atlas.stain_mat, tf, &mut seen);
+        if let Some(&e) = pools.blood_marks.get(&b.id).filter(|_| fresh) {
+            commands.entity(e).insert(bevy::light::NotShadowCaster);
+        }
     }
     prune_pool(&mut commands, &mut pools.blood_marks, &seen);
 
@@ -2802,101 +2482,95 @@ pub fn sync_actors(
         let arc_y = g.floor as f32 * FLOOR_H + 0.12 + (u * std::f32::consts::PI).sin() * 2.8;
         let tf = Transform::from_xyz(g.at.x, arc_y, -g.at.y)
             .with_rotation(Quat::from_euler(EulerRot::XYZ, u * 8.0, g.id as f32, u * 5.0));
-        upsert_pooled(&mut commands, &mut pools.grenades, &mut pool_q, g.id, atlas.grenade_mesh.clone(), &mats.matte, tf, &mut seen);
+        if let Some((mesh, skin)) = models.prop("grenade", models::Wear::Whole) {
+            upsert_pooled(&mut commands, &mut pools.grenades, &mut pool_q, g.id, mesh, &skin, tf, &mut seen);
+        }
     }
     prune_pool(&mut commands, &mut pools.grenades, &seen);
 
-    if play.started && !play.paused {
-        *smoke_acc += time.delta_secs();
-        if *smoke_acc >= 0.32 {
-            *smoke_acc = 0.0;
-            for w in &play.sim.wrecks {
-                if w.smoke_ttl > 0.0 && w.at.dist(play.sim.player_at) <= 130.0 {
-                    commands.spawn((
-                        Mesh3d(atlas.smoke_puff_mesh.clone()),
-                        MeshMaterial3d(atlas.smoke_dark_mat.clone()),
-                        Transform::from_xyz(w.at.x, 1.45, -w.at.y).with_scale(Vec3::splat(1.15)),
-                        TransientFx { ttl: 2.2, vel: Vec3::new(0.45, 2.2, -0.25), grow: 0.45 },
-                    ));
-                }
+    for t in &play.sim.tanks {
+        // The engine smokes when it has stopped it, and when it is on fire.
+        let engine = t.hurt.stopped && !t.hurt.track;
+        let burning = t.hurt.fire_s > 0.0;
+        if t.hp > 0.0 && (engine || burning || t.hp < t.kind.max_hp() * 0.45) && t.at.dist(play.sim.player_at) <= SMOKE_M {
+            let tail = if engine || burning { engine_at(t) } else { t.at };
+            let at = Vec3::new(tail.x, sim::armour::shape(t.kind).hull.y1 - 0.05, -tail.y);
+            if burning {
+                puffs.fire(at, 1.25, t.id);
             }
-            for t in &play.sim.tanks {
-                // The engine smokes when it has stopped it, and when it is on fire.
-                let engine = t.hurt.stopped && !t.hurt.track;
-                let burning = t.hurt.fire_s > 0.0;
-                if t.hp > 0.0 && (engine || burning || t.hp < t.kind.max_hp() * 0.45) && t.at.dist(play.sim.player_at) <= 130.0 {
-                    let tail = if engine || burning { engine_at(t) } else { t.at };
-                    commands.spawn((
-                        Mesh3d(atlas.smoke_puff_mesh.clone()),
-                        MeshMaterial3d(atlas.smoke_dark_mat.clone()),
-                        Transform::from_xyz(tail.x, 1.35, -tail.y).with_scale(Vec3::splat(if burning { 1.05 } else { 0.85 })),
-                        TransientFx { ttl: 1.5, vel: Vec3::new(0.35, 1.7, -0.2), grow: 0.35 },
-                    ));
-                }
-            }
+            let (size, high, tint) = if burning { (1.1, 9.0, puffs::SOOT) } else { (0.7, 4.5, puffs::GREY) };
+            puffs.column(at + Vec3::Y * 0.4, size, high, tint, t.id);
         }
     }
 
     if pools.barricades.len() > play.sim.barricades.len() {
-        for (e, _) in pools.barricades.drain(play.sim.barricades.len()..) {
+        for (e, ..) in pools.barricades.drain(play.sim.barricades.len()..) {
             commands.entity(e).despawn();
         }
     }
     for (bi, b) in play.sim.barricades.iter().enumerate() {
-        let mut tf = Transform::from_xyz(b.at.x, 0.0, -b.at.y)
-            .with_rotation(Quat::from_rotation_y(b.yaw + std::f32::consts::FRAC_PI_2));
+        let (model, wear, about) = models::barricade(b.kind);
+        let ground = lie.at(&surface, b.at);
+        let mut tf = Transform::from_xyz(b.at.x, ground, -b.at.y)
+            .with_rotation(Quat::from_rotation_y(b.yaw + std::f32::consts::FRAC_PI_2 + about));
         if b.shoved {
-            tf = tf.with_rotation(Quat::from_euler(EulerRot::XYZ, 0.4, b.yaw + std::f32::consts::FRAC_PI_2 + 0.6, 1.1));
+            // A tank has been over it.
+            tf = tf.with_rotation(Quat::from_euler(EulerRot::YXZ, b.yaw + std::f32::consts::FRAC_PI_2 + about + 0.6, 0.16, 0.24));
+            tf.translation.y = ground - 0.10;
         }
-        let idx = barricade_mesh_idx(b.kind);
-        if bi < pools.barricades.len() && pools.barricades[bi].1 == b.kind {
-            if let Ok((mut t, _, mut v)) = pool_q.get_mut(pools.barricades[bi].0) {
+        if b.kind == BarricadeKind::FireBarrel && !b.shoved && b.at.dist(play.sim.player_at) <= SMOKE_M {
+            puffs.fire(Vec3::new(b.at.x, ground + 0.80, -b.at.y), 0.52, 0x4000_0000 + bi as u32);
+            puffs.column(Vec3::new(b.at.x, ground + 1.35, -b.at.y), 0.30, 2.6, puffs::GREY, 0x4000_0000 + bi as u32);
+        }
+        // Neither what burns nor what has burnt has snow lying on it.
+        let snowy = models.winter() && !matches!(b.kind, BarricadeKind::FireBarrel | BarricadeKind::DeadCar);
+        if pools.barricades.get(bi).is_some_and(|p| (p.1, p.2) == (b.kind, snowy)) {
+            if let Ok((mut t, _, _, mut v)) = pool_q.get_mut(pools.barricades[bi].0) {
                 t.set_if_neq(tf);
                 v.set_if_neq(Visibility::Inherited);
             }
             continue;
         }
+        let Some((mesh, skin)) = models.prop(model, wear) else { continue };
         if bi < pools.barricades.len() {
             commands.entity(pools.barricades[bi].0).despawn();
         }
-        let e = if b.kind == BarricadeKind::FireBarrel {
-            commands.spawn((
-                Mesh3d(atlas.bar_meshes[idx].clone()),
-                MeshMaterial3d(mats.matte.clone()),
-                tf,
-                PointLight {
-                    color: Color::srgb(1.0, 0.45, 0.12),
-                    intensity: 48_000.0,
-                    range: 13.0,
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                PooledActor,
-            )).id()
-        } else {
-            commands.spawn((
-                Mesh3d(atlas.bar_meshes[idx].clone()),
-                MeshMaterial3d(mats.matte.clone()),
-                tf,
-                PooledActor,
-            )).id()
-        };
-        if bi < pools.barricades.len() {
-            pools.barricades[bi] = (e, b.kind);
-        } else {
-            pools.barricades.push((e, b.kind));
+        let mut made = commands.spawn((Mesh3d(mesh), MeshMaterial3d(skin.clone()), tf, PooledActor));
+        if b.kind == BarricadeKind::FireBarrel {
+            made.with_child((
+                PointLight { color: Color::srgb(1.0, 0.45, 0.12), intensity: 48_000.0, range: 13.0, shadow_maps_enabled: false, ..default() },
+                Transform::from_xyz(0.0, 1.15, 0.0),
+            ));
+        }
+        if let Some(lies) = models.mesh(model, "snow").filter(|_| snowy) {
+            made.with_child((Mesh3d(lies.clone()), MeshMaterial3d(skin)));
+        }
+        let e = (made.id(), b.kind, snowy);
+        match pools.barricades.get_mut(bi) {
+            Some(p) => *p = e,
+            None => pools.barricades.push(e),
         }
     }
 
-    let drone_tf = play.sim.drone.active.then(|| {
-        Transform::from_xyz(play.sim.drone.at.x, play.sim.drone.altitude, -play.sim.drone.at.y)
-    });
-    upsert_slot(&mut commands, &mut pools.drone, &mut pool_q, atlas.drone_mesh.clone(), &mats.matte, drone_tf);
-
-    let fpv_tf = play.sim.fpv.as_ref().map(|fpv| {
-        Transform::from_xyz(fpv.at.x, fpv.height, -fpv.at.y)
-    });
-    upsert_slot(&mut commands, &mut pools.fpv, &mut pool_q, atlas.drone_mesh.clone(), &mats.matte, fpv_tf);
+    // A racing quad flies nose down, the way it is going; a Lancet falls on its mark.
+    let flying = |at: P2, height: f32, to: P2, dip: f32| {
+        let d = to.sub(at);
+        let yaw = if d.len() > 0.1 { d.y.atan2(d.x) } else { 0.0 };
+        Transform::from_xyz(at.x, height, -at.y).with_rotation(Quat::from_euler(EulerRot::YXZ, yaw + std::f32::consts::FRAC_PI_2, dip, 0.0))
+    };
+    let fly = |commands: &mut Commands, slots: &mut [Option<Entity>; 2], pool_q: &mut PoolQuery, name: &str, tf: Option<Transform>| {
+        if let Some((mesh, skin)) = models.prop(name, models::Wear::Whole) {
+            upsert_slot(commands, &mut slots[0], pool_q, mesh, &skin, tf);
+        }
+        if let Some(mesh) = models.mesh(name, "rotor") {
+            upsert_slot(commands, &mut slots[1], pool_q, mesh.clone(), &atlas.rotor_mat, tf);
+        }
+    };
+    let drone = &play.sim.drone;
+    let drone_tf = drone.active.then(|| flying(drone.at, drone.altitude, play.sim.player_at, 0.0));
+    fly(&mut commands, &mut pools.drone, &mut pool_q, "quad", drone_tf);
+    let fpv_tf = play.sim.fpv.as_ref().map(|f| flying(f.at, f.height, f.target, 0.42));
+    fly(&mut commands, &mut pools.fpv, &mut pool_q, "fpv", fpv_tf);
 
     let fibre_tf = play.sim.fpv.as_ref().filter(|f| f.fibre_optic).map(|fpv| {
         let a = Vec3::new(fpv.at.x, fpv.height, -fpv.at.y);
@@ -2911,53 +2585,39 @@ pub fn sync_actors(
     });
     upsert_slot(&mut commands, &mut pools.fpv_fibre, &mut pool_q, atlas.fibre_mesh.clone(), &atlas.fibre_mat, fibre_tf);
 
-    let lancet_tf = play.sim.lancet.as_ref().map(|lan| {
-        let d = lan.target.sub(lan.at);
-        let yaw = if d.len() > 0.1 { d.y.atan2(d.x) } else { 0.0 };
-        Transform::from_xyz(lan.at.x, lan.height, -lan.at.y)
-            .with_rotation(Quat::from_rotation_y(yaw + std::f32::consts::FRAC_PI_2))
-    });
-    upsert_slot(&mut commands, &mut pools.lancet, &mut pool_q, atlas.lancet_mesh.clone(), &mats.matte, lancet_tf);
-
-    let friendly_fpv_tf = play.sim.friendly_fpv.as_ref().map(|ffpv| {
-        Transform::from_xyz(ffpv.at.x, ffpv.height, -ffpv.at.y)
-    });
-    upsert_slot(&mut commands, &mut pools.friendly_fpv, &mut pool_q, atlas.friendly_fpv_mesh.clone(), &mats.matte, friendly_fpv_tf);
+    let lancet_tf = play.sim.lancet.as_ref().map(|l| flying(l.at, l.height, l.target, l.height.atan2(l.at.dist(l.target)).min(1.2)));
+    fly(&mut commands, &mut pools.lancet, &mut pool_q, "lancet", lancet_tf);
+    let ours_tf = play.sim.friendly_fpv.as_ref().map(|f| flying(f.at, f.height, f.target, 0.42));
+    fly(&mut commands, &mut pools.friendly_fpv, &mut pool_q, "fpv", ours_tf);
 
     let mut seen_hulls = HashSet::new();
     let mut seen_turrets = HashSet::new();
     let mut seen_lasers = HashSet::new();
     let mut seen_tracks = HashSet::new();
-    let mut seen_fires = HashSet::new();
     for t in &play.sim.tanks {
-        let mi = t.kind.index();
+        let Some((hull_mesh, turret_mesh, skin)) = models.vehicle(t.kind, models::Wear::Whole) else { continue };
         let mut hull_tf=pools.rides.entry(t.id).or_default().update(t.at,t.hull_yaw,play.sim.sim_time,&surface);
         if t.hurt.track {
             // Off its track it sits down on that side, and the track lies beside it.
             let shape = sim::armour::shape(t.kind);
             let side = if t.id % 2 == 0 { 1.0 } else { -1.0 };
-            let (mesh, lie) = if shape.wheels {
-                (&atlas.wheel_mesh, Transform::from_xyz(side * (shape.gear.x + 0.75), 0.20, 1.1).with_rotation(Quat::from_rotation_z(1.45)))
+            let lying = if shape.wheels {
+                models.prop("tyre", models::Wear::Whole).map(|(m, s)| (m, s, Transform::from_xyz(side * (shape.gear.x + 0.90), 0.0, 1.1)))
             } else {
-                (&atlas.loose_track_mesh, Transform::from_xyz(side * (shape.gear.x + 0.42), 0.02, 0.6).with_rotation(Quat::from_rotation_y(if side < 0.0 { std::f32::consts::PI } else { 0.0 })))
+                let about = Quat::from_rotation_y(if side < 0.0 { std::f32::consts::PI } else { 0.0 });
+                models.prop("loose_track", models::Wear::Whole).map(|(m, s)| (m, s, Transform::from_xyz(side * (shape.gear.x + 0.42), 0.02, 0.6).with_rotation(about)))
             };
-            upsert_pooled(&mut commands, &mut pools.tank_tracks, &mut pool_q, t.id, mesh.clone(), &mats.matte, hull_tf.mul_transform(lie), &mut seen_tracks);
+            if let Some((mesh, skin, lie)) = lying {
+                upsert_pooled(&mut commands, &mut pools.tank_tracks, &mut pool_q, t.id, mesh, &skin, hull_tf.mul_transform(lie), &mut seen_tracks);
+            }
             hull_tf = hull_tf.mul_transform(Transform::from_rotation(Quat::from_rotation_z(-side * 0.028)));
         }
-        if t.hurt.fire_s > 0.0 {
-            let at = engine_at(t);
-            let p = time.elapsed_secs() + t.id as f32;
-            let tf = Transform::from_xyz(at.x, sim::armour::shape(t.kind).hull.y1 - 0.05, -at.y)
-                .with_rotation(Quat::from_rotation_y(p.sin() * 0.3))
-                .with_scale(Vec3::new(0.95, 0.80 + 0.14 * (p * 9.0).sin(), 0.95));
-            upsert_pooled(&mut commands, &mut pools.tank_fires, &mut pool_q, t.id, atlas.flame_mesh.clone(), &atlas.flame_mat, tf, &mut seen_fires);
-        }
-        upsert_pooled(&mut commands, &mut pools.tank_hulls, &mut pool_q, t.id, atlas.tank_hull_meshes[mi].clone(), &mats.matte, hull_tf, &mut seen_hulls);
+        upsert_pooled(&mut commands, &mut pools.tank_hulls, &mut pool_q, t.id, hull_mesh.clone(), skin, hull_tf, &mut seen_hulls);
 
         let turret_y = t.kind.turret_mount_y();
         let turret_tf=hull_tf.mul_transform(Transform::from_xyz(0.,turret_y,0.)
             .with_rotation(Quat::from_rotation_y(t.turret_yaw-t.hull_yaw)));
-        upsert_pooled(&mut commands, &mut pools.tank_turrets, &mut pool_q, t.id, atlas.tank_turret_meshes[mi].clone(), &mats.matte, turret_tf, &mut seen_turrets);
+        upsert_pooled(&mut commands, &mut pools.tank_turrets, &mut pool_q, t.id, turret_mesh.clone(), skin, turret_tf, &mut seen_turrets);
 
         if let Some((tgt, tf_floor)) = t.locked_target {
             if t.lock_timer > 0.05 {
@@ -2978,9 +2638,8 @@ pub fn sync_actors(
     prune_pool(&mut commands, &mut pools.tank_turrets, &seen_turrets);
     prune_pool(&mut commands, &mut pools.tank_lasers, &seen_lasers);
     prune_pool(&mut commands, &mut pools.tank_tracks, &seen_tracks);
-    prune_pool(&mut commands, &mut pools.tank_fires, &seen_fires);
 
-    let ghost_idx = barricade_mesh_idx(play.sim.selected_barricade);
+    let (ghost, _, ghost_about) = models::barricade(play.sim.selected_barricade);
     let ghost_tf = if play.preview_barricade && !play.sim.dead {
         let target = play.cursor_world.unwrap_or_else(|| {
             play.sim.player_at.add(P2::new(play.sim.player_facing.cos() * 2.6, play.sim.player_facing.sin() * 2.6))
@@ -2995,11 +2654,13 @@ pub fn sync_actors(
             target
         };
         let yaw = if d > 0.25 { delta.y.atan2(delta.x) + std::f32::consts::FRAC_PI_2 } else { play.sim.player_facing + std::f32::consts::FRAC_PI_2 };
-        Some(Transform::from_xyz(spot.x, 0.02, -spot.y).with_rotation(Quat::from_rotation_y(yaw)))
+        Some(Transform::from_xyz(spot.x, 0.02, -spot.y).with_rotation(Quat::from_rotation_y(yaw + ghost_about)))
     } else {
         None
     };
-    upsert_slot(&mut commands, &mut pools.ghost_preview, &mut pool_q, atlas.bar_meshes[ghost_idx].clone(), &atlas.ghost_mat, ghost_tf);
+    if let Some(mesh) = models.mesh(ghost, "body") {
+        upsert_slot(&mut commands, &mut pools.ghost_preview, &mut pool_q, mesh.clone(), &atlas.ghost_mat, ghost_tf);
+    }
 
     let mut ring_pos: Option<(P2, f32)> = None;
     for d in &play.sim.doors {
@@ -3066,7 +2727,7 @@ pub fn sync_actors(
     }
     prune_pool(&mut commands, &mut pools.militia_rings, &seen_m_rings);
 
-    // Light-blue X-ray silhouette when player or friendly militia take cover underneath a TarpDugout.
+    // A blue silhouette when player or friendly militia take cover underneath a TarpDugout.
     let mut seen_xray = HashSet::new();
     if !play.sim.dead && play.sim.under_tarp_dugout(play.sim.player_at) {
         let variant = u8::from(play.sim.body.coat_bonus > 0.0) | (u8::from(play.sim.inv.has_rifle) << 1);
@@ -3074,7 +2735,7 @@ pub fn sync_actors(
             let tf = Transform::from_xyz(play.sim.player_at.x, 1.88, -play.sim.player_at.y)
                 .with_rotation(Quat::from_rotation_y(play.sim.player_facing + std::f32::consts::FRAC_PI_2))
                 .with_scale(Vec3::splat(1.02));
-            upsert_pooled(&mut commands, &mut pools.xray_silhouettes, &mut pool_q, 0, h.clone(), &atlas.xray_mat, tf, &mut seen_xray);
+            upsert_pooled(&mut commands, &mut pools.xray_silhouettes, &mut pool_q, 0, h.mesh.clone(), &atlas.xray_mat, tf, &mut seen_xray);
         }
     }
     for (mi, m) in play.sim.militia.iter().enumerate() {
@@ -3084,7 +2745,7 @@ pub fn sync_actors(
                 let tf = Transform::from_xyz(m.at.x, 1.88, -m.at.y)
                     .with_rotation(Quat::from_rotation_y(m.facing + std::f32::consts::FRAC_PI_2))
                     .with_scale(Vec3::splat(1.02));
-                upsert_pooled(&mut commands, &mut pools.xray_silhouettes, &mut pool_q, m.id, h.clone(), &atlas.xray_mat, tf, &mut seen_xray);
+                upsert_pooled(&mut commands, &mut pools.xray_silhouettes, &mut pool_q, m.id, h.mesh.clone(), &atlas.xray_mat, tf, &mut seen_xray);
             }
         }
     }

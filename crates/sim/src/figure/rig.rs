@@ -50,7 +50,7 @@ pub fn joints(opts: &FigureOpts, p: &Pose) -> [Frame; BONES] {
     let spine = hips.child([0.0, 0.09, 0.0], p.sp_x, p.sp_y, 0.0);
     let chest = spine.child([0.0, 0.36, 0.0], p.ch_x, p.ch_y, 0.0);
     let neck = chest.child([0.0, 0.09, 0.0], p.hd_x * 0.36, p.hd_y * 0.36, 0.0);
-    let head = neck.child([0.0, 0.09, 0.0], p.hd_x * 0.64, p.hd_y * 0.64, 0.0);
+    let head = neck.child([0.0, 0.09, 0.0], p.hd_x * 0.64, p.hd_y * 0.64, p.hd_z);
     let pack = chest.child(
         [0.0, 0.012 * p.stride.abs(), 0.0],
         -p.hem * 0.35,
@@ -94,61 +94,6 @@ pub fn joints(opts: &FigureOpts, p: &Pose) -> [Frame; BONES] {
         }
     }
     frames
-}
-
-/// One weight per vertex. Bind positions are in the owning joint's axes.
-pub fn bind(opts: &FigureOpts) -> (Soup, Vec<u16>) {
-    let mut owners = Vec::new();
-    let geometry = emit(opts, &[Frame::root(); BONES], Some(&mut owners));
-    (geometry, owners)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn local_vertices_reconstruct_the_authored_model_for_all_hands() {
-        for item in [
-            HeldItem::None,
-            HeldItem::Radio,
-            HeldItem::Molotov,
-            HeldItem::Rifle,
-        ] {
-            let opts = FigureOpts {
-                item,
-                coat_upgrade: true,
-                ..Default::default()
-            };
-            let (mesh, owners) = bind(&opts);
-            assert_eq!(owners.len(), mesh.pos.len());
-            for state in [
-                AnimState::Crouch,
-                AnimState::Walk,
-                AnimState::Vault,
-                AnimState::Dead,
-            ] {
-                let p = pose(state, 2.2, 1.6, 0.5);
-                let bones = joints(&opts, &p);
-                let model = build_figure(&opts, &p);
-                assert_eq!(mesh.idx, model.idx);
-                assert_eq!(mesh.col, model.col);
-                for (i, id) in owners.iter().enumerate() {
-                    let m = bones[*id as usize];
-                    for (a, b) in m
-                        .point(mesh.pos[i])
-                        .into_iter()
-                        .zip(model.pos[i])
-                        .chain(m.dir(mesh.nor[i]).into_iter().zip(model.nor[i]))
-                    {
-                        assert!(
-                            (a - b).abs() < 0.0001,
-                            "{state:?} joint {id} vertex {i}: {a} {b}"
-                        );
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Reach with one free hand. Blend the wrist in chest coordinates before

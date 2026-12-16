@@ -22,6 +22,7 @@ use sim::survival::{Aim, Bar, Faction, ImpactFx, ImpactKind, TankUnit, TracerFx,
 use sim::walk::Ground;
 
 use crate::menu_ui::MenuScreen;
+use crate::play::puffs::{self, Puff};
 use crate::play::{FigureAtlas, PlayState, TransientFx};
 use crate::{Eye, Heihe};
 
@@ -411,29 +412,24 @@ pub fn spawn_rounds(commands: &mut Commands, atlas: &FigureAtlas, tracers: &[Tra
         }
         if t.muzzle {
             commands.spawn((
-                Mesh3d(atlas.burst_mesh.clone()),
-                MeshMaterial3d(atlas.fire_mat.clone()),
-                Transform::from_translation(a + (b - a).normalize_or_zero() * 0.55).with_scale(Vec3::splat(if t.rocket { 0.34 } else { 0.11 })),
+                Mesh3d(atlas.flash_mesh.clone()),
+                MeshMaterial3d(atlas.flash_mat.clone()),
+                Transform::from_translation(a + (b - a).normalize_or_zero() * 0.40)
+                    .looking_at(b, if (b - a).normalize_or_zero().y.abs() > 0.98 { Vec3::X } else { Vec3::Y })
+                    .with_scale(Vec3::splat(if t.rocket { 2.4 } else { 0.85 + 0.35 * (a.x * 7.3 + b.z * 3.1).fract().abs() })),
                 NotShadowCaster,
                 TransientFx { ttl: 0.045 + linger, vel: Vec3::ZERO, grow: 0.0 },
             ));
         }
         if t.rocket {
             // The smoke hangs where it went; behind the tube, the back blast.
-            let puff = |at: Vec3, size: f32, vel: Vec3| {
-                (
-                    Mesh3d(atlas.smoke_puff_mesh.clone()),
-                    MeshMaterial3d(atlas.smoke_white_mat.clone()),
-                    Transform::from_translation(at).with_scale(Vec3::splat(size)),
-                    NotShadowCaster,
-                    TransientFx { ttl: 0.9, vel, grow: 0.9 },
-                )
-            };
-            commands.spawn(puff(b, 0.20, Vec3::Y * 0.25));
+            let seed = (a.x * 37.0 + a.z * 91.0) as i32 as u32;
+            let puff = |at: Vec3, size: f32, vel: Vec3, life: f32| Puff { vel, seed, ..Puff::smoke(at, (size, size * 2.6), life, puffs::WHITE) };
+            commands.spawn(puff(b, 0.30, Vec3::Y * 0.25, 1.9));
             if t.muzzle {
                 let behind = (a - b).normalize_or_zero();
-                commands.spawn(puff(a + behind * 1.2, 0.55, behind * 3.0));
-                commands.spawn(puff(a + behind * 2.4, 0.75, behind * 2.0));
+                commands.spawn(puff(a + behind * 1.2, 0.55, behind * 4.0, 1.6));
+                commands.spawn(puff(a + behind * 2.4, 0.75, behind * 3.0, 2.0));
             }
         }
     }
@@ -444,25 +440,27 @@ pub fn spawn_impacts(commands: &mut Commands, atlas: &FigureAtlas, impacts: &[Im
     for (i, hit) in impacts.iter().rev().take(IMPACTS).enumerate() {
         let at = Vec3::from_array(hit.at);
         let out = Vec3::new(hit.back.x, 0.35, -hit.back.y).normalize_or_zero();
-        let mut puff = |mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, size: f32, ttl: f32, vel: Vec3, grow: f32| {
-            commands.spawn((
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(mat.clone()),
-                Transform::from_translation(at + out * 0.06).with_scale(Vec3::splat(size)).with_rotation(Quat::from_rotation_y(i as f32 * 1.7)),
-                NotShadowCaster,
-                TransientFx { ttl, vel, grow },
-            ));
+        let mut dust = |size: (f32, f32), life: f32, vel: Vec3, tint: [f32; 3]| {
+            commands.spawn(Puff { vel, seed: i as u32 * 5 + at.x as i32 as u32, ..Puff::smoke(at + out * size.0 * 0.6, size, life, tint) });
         };
         match hit.kind {
-            ImpactKind::Brick | ImpactKind::Wood => puff(&atlas.smoke_puff_mesh, &atlas.smoke_white_mat, 0.13, 0.45, out * 0.9, 2.2),
-            ImpactKind::Snow => puff(&atlas.smoke_puff_mesh, &atlas.smoke_white_mat, 0.16, 0.40, Vec3::Y * 1.6, 1.8),
+            ImpactKind::Brick => dust((0.11, 0.48), 0.9, out * 1.7, puffs::BRICK),
+            ImpactKind::Wood => dust((0.08, 0.30), 0.6, out * 1.4, puffs::EARTH),
+            ImpactKind::Snow => dust((0.12, 0.42), 0.7, Vec3::Y * 1.9, puffs::WHITE),
+            ImpactKind::Flesh => dust((0.06, 0.22), 0.4, out * 0.8, puffs::BLOOD),
             ImpactKind::Steel => {
-                for k in 0..3 {
+                for k in 0..4 {
                     let side = Vec3::new((k as f32 * 2.1).cos(), 0.6, (k as f32 * 2.1).sin());
-                    puff(&atlas.burst_mesh, &atlas.fire_mat, 0.045, 0.14, (out * 2.0 + side) * 2.2, -4.0);
+                    let way = (out * 2.0 + side) * 2.6;
+                    commands.spawn((
+                        Mesh3d(atlas.tracer_mesh.clone()),
+                        MeshMaterial3d(atlas.flash_mat.clone()),
+                        Transform::from_translation(at + out * 0.06).looking_to(way, Vec3::Y).with_scale(Vec3::new(0.35, 0.35, 0.16)),
+                        NotShadowCaster,
+                        TransientFx { ttl: 0.12, vel: way, grow: -3.0 },
+                    ));
                 }
             }
-            ImpactKind::Flesh => puff(&atlas.smoke_puff_mesh, &atlas.smoke_dark_mat, 0.07, 0.22, out * 0.6, 1.6),
         }
     }
 }

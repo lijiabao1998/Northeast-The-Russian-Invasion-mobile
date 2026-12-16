@@ -79,7 +79,7 @@ fn blend(from: &Pose, to: &mut Pose, w: f32) {
         ($($name:ident),*)=>{$(to.$name=from.$name+(to.$name-from.$name)*w;)*};
     }
     fields!(
-        hip_y, raise, hip_yaw, body_x, body_z, sp_x, sp_y, ch_x, ch_y, hd_x, hd_y, th_l, th_r,
+        hip_y, raise, hip_yaw, body_x, body_z, sp_x, sp_y, ch_x, ch_y, hd_x, hd_y, hd_z, th_l, th_r,
         th_lz, th_rz, sh_l, sh_r, ft_l, ft_r, ua_l, ua_r, ua_lz, ua_rz, ua_ly, ua_ry, la_l, la_r,
         hem
     );

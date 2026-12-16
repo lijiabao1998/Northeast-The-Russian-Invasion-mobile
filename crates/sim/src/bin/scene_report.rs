@@ -47,6 +47,9 @@ fn main() {
         scene.lamp_heads.len(),
         scene.lamp_posts.len()
     );
+    let trees: usize = scene.trees.iter().map(|t| scene.tree_shapes[t.shape].triangles()).sum();
+    let each: Vec<usize> = scene.tree_shapes.iter().map(|s| s.triangles()).collect();
+    println!("trees: {}, of {} shapes ({each:?} triangles), {trees} triangles if all are drawn", scene.trees.len(), each.len());
     println!("shop boards (one mesh, material and texture each): {}", scene.boards.len());
     let total = solid + glass + lit + tris(&scene.buildings) + tris(&scene.glass) + tris(&scene.lit) + tris(&scene.ground) + tris(&scene.props) + tris(&scene.lamp_glow) + 2 * scene.boards.len();
     println!("triangles in all: {total}");

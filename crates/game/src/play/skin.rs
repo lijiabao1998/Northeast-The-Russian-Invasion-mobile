@@ -1,23 +1,20 @@
-//! One immutable mesh per outfit. Only the joint transforms change per frame.
-//! Street crowds still batch identical frames and don't spawn extra entities.
+//! The players. Each has a mesh of their own, bent anew whenever they move by what
+//! bends the crowd (`figure::body`), so that a coat goes round the knees. What they
+//! carry is a model of its own, a child of theirs.
 use super::{
-    actor_mesh,
     driver::{Driver, Input},
+    models::{self, Models, PLAIN},
     motion::Actor,
+    people::{self, dress, joined, place},
     PlayState,
 };
-use bevy::{
-    camera::visibility::DynamicSkinnedMeshBounds,
-    mesh::{
-        skinning::{SkinnedMesh, SkinnedMeshInverseBindposes},
-        VertexAttributeValues,
-    },
-    prelude::*,
-};
+use bevy::prelude::*;
 use sim::{
-    figure::{rig, FigureOpts, HeldItem, Role},
-    look::Rgb,
+    figure::{body, rig, FigureOpts, Frame, HeldItem, Role},
+    model::Model,
 };
+
+type Joints = [Frame; rig::BONES];
 
 #[derive(Component, Default)]
 pub(crate) struct Live {
@@ -25,6 +22,10 @@ pub(crate) struct Live {
     driver: Driver,
     gesture: super::living::Gesture,
     pub(super) trail: super::snow::Trail,
+    /// The child that is what they carry.
+    hand: Option<Entity>,
+    /// The coat and the joints their mesh was last bent to.
+    bent: Option<(usize, Joints)>,
 }
 impl Live {
     pub fn mate(slot: usize) -> Self {
@@ -35,74 +36,54 @@ impl Live {
     }
 }
 
-#[derive(Resource)]
-pub(super) struct Skins([(FigureOpts, Handle<Mesh>); 8]);
+/// What somebody has in hand.
+#[derive(Component)]
+pub(super) struct Hand;
 
-fn outfit(v: usize) -> FigureOpts {
-    FigureOpts {
-        role: Role::Civilian,
-        coat: Rgb {
-            r: 0.08,
-            g: 0.09,
-            b: 0.11,
-        },
-        pants: Rgb {
-            r: 0.12,
-            g: 0.14,
-            b: 0.18,
-        },
-        item: [
-            HeldItem::None,
-            HeldItem::Rifle,
-            HeldItem::Radio,
-            HeldItem::Molotov,
-        ][v / 2],
-        coat_upgrade: v & 1 != 0,
-        ..default()
-    }
+/// The jacket, and the greatcoat found later, each with its paint; and how the
+/// models stand.
+#[derive(Resource)]
+pub(super) struct Skins {
+    coats: [(&'static str, Handle<StandardMaterial>); 2],
+    stand: Joints,
 }
 
-fn skin(opts: &FigureOpts) -> Mesh {
-    let (soup, ids) = rig::bind(opts);
-    let count = ids.len();
-    actor_mesh(soup)
-        .with_inserted_attribute(
-            Mesh::ATTRIBUTE_JOINT_INDEX,
-            VertexAttributeValues::Uint16x4(ids.into_iter().map(|i| [i, 0, 0, 0]).collect()),
-        )
-        .with_inserted_attribute(
-            Mesh::ATTRIBUTE_JOINT_WEIGHT,
-            vec![[1.0, 0.0, 0.0, 0.0]; count],
-        )
-        .with_generated_skinned_mesh_bounds()
-        .expect("joint index and weight for each vertex")
+/// The driver counts outfits: the odd ones wear the greatcoat; nothing, a gun,
+/// the radio or a bottle in hand, in that order.
+fn outfit(v: u8) -> FigureOpts {
+    let item = [HeldItem::None, HeldItem::Rifle, HeldItem::Radio, HeldItem::Molotov][usize::from(v / 2)];
+    FigureOpts { item, ..default() }
+}
+
+fn bent(m: &Model, stand: &Joints, joints: &Joints) -> Mesh {
+    let parts = people::parts(m, false);
+    let (pos, nor) = body::bend(&parts, stand, joints);
+    let (uv, idx) = joined(&parts);
+    models::shape(pos, nor, uv, idx)
 }
 
 pub(super) fn setup(
     mut commands: Commands,
+    mut models: ResMut<Models>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut inverse: ResMut<Assets<SkinnedMeshInverseBindposes>>,
-    mut actors: Query<(Entity, &mut Mesh3d), With<Live>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut actors: Query<(Entity, &mut Live)>,
 ) {
-    let poses = inverse.add(vec![Mat4::IDENTITY; rig::BONES]);
-    let skins = Skins(std::array::from_fn(|v| {
-        let opts = outfit(v);
-        (opts, meshes.add(skin(&opts)))
-    }));
-    for (entity, mut mesh) in &mut actors {
-        let joints: Vec<_> = (0..rig::BONES)
-            .map(|_| commands.spawn(Transform::IDENTITY).id())
-            .collect();
-        mesh.0 = skins.0[0].1.clone();
-        commands.entity(entity).add_children(&joints).insert((
-            SkinnedMesh {
-                joints,
-                inverse_bindposes: poses.clone(),
-            },
-            DynamicSkinnedMeshBounds,
-        ));
+    let stand = body::bind(false);
+    let coats = std::array::from_fn(|v| {
+        let d = dress(Role::Civilian, v as u8);
+        models.ask(d.body, d.wear);
+        (d.body, models.paint(d.body, d.wear, &mut materials))
+    });
+    for (entity, mut live) in &mut actors {
+        let hand = commands
+            .spawn((Mesh3d::default(), MeshMaterial3d::<StandardMaterial>::default(), Transform::IDENTITY, Visibility::Hidden, Hand))
+            .id();
+        live.hand = Some(hand);
+        let body = models.bodies.get(coats[0].0).map(|m| meshes.add(bent(m, &stand, &stand)));
+        commands.entity(entity).add_child(hand).insert((Mesh3d(body.unwrap_or_default()), MeshMaterial3d(coats[0].1.clone())));
     }
-    commands.insert_resource(skins);
+    commands.insert_resource(Skins { coats, stand });
 }
 
 pub(super) fn apply(
@@ -111,10 +92,11 @@ pub(super) fn apply(
     streets: Res<super::living::Streets>,
     mut tape: ResMut<super::take::Tape>,
     mut parcels:ResMut<super::errands::Hands>,
-    skins: Res<Skins>,
-    mut actors: Query<(Entity, &mut Live, &SkinnedMesh, &mut Mesh3d, &Visibility)>,
+    (skins, models): (Res<Skins>, Res<Models>),
+    mut actors: Query<(Entity, &mut Live, &Mesh3d, &mut MeshMaterial3d<StandardMaterial>, &Visibility), Without<Hand>>,
+    mut hands: Query<(&mut Mesh3d, &mut MeshMaterial3d<StandardMaterial>, &mut Visibility), With<Hand>>,
     batch: Res<super::snow::Batch>,
-    mut visible: Single<&mut Visibility, (With<super::snow::Marks>, Without<Live>)>,
+    mut visible: Single<&mut Visibility, (With<super::snow::Marks>, Without<Live>, Without<Hand>)>,
     mut meshes: ResMut<Assets<Mesh>>,
     surface: Res<super::snow::Surface>,
     season: Res<crate::SeasonShown>,
@@ -125,7 +107,7 @@ pub(super) fn apply(
     parcels.0 = [None;4];
     let mut marks = sim::soup::Soup::default();
     let winter = season.0.snow != sim::look::SnowCover::None;
-    for (entity, mut view, rig, mut mesh, vis) in &mut actors {
+    for (entity, mut view, mesh, mut material, vis) in &mut actors {
         let mut outside = sim.active_interior.is_none();
         let input = if let Some(slot) = view.slot {
             if *vis == Visibility::Hidden {
@@ -188,6 +170,7 @@ pub(super) fn apply(
             input.actor.speed,
             input.actor.vault,
         );
+        let gun = people::gun(input.inv.active_primary);
         let alive = input.actor.state != sim::figure::AnimState::Dead;
         let state = input.actor.state;
         let (mut variant, mut pose) = view.driver.sample(input);
@@ -217,19 +200,18 @@ pub(super) fn apply(
         if view.slot.is_none() && play.started && !busy && view.driver.landed {
             audio.footstep = Some(sim.player_speed > 4.2);
         }
-        let (opts, handle) = &skins.0[variant as usize];
-        if mesh.0 != *handle {
-            mesh.0 = handle.clone();
-        }
         if busy {super::errands::pose(errand,&mut pose);}
-         let mut joints = rig::joints(opts, &pose);
+         let opts = outfit(variant);
+         let mut joints = rig::joints(&opts, &pose);
          let parcel = if busy {super::errands::hold(errand,&mut joints)}
          else {view.gesture.touch(&mut joints);None};
+        let mut held = body::held(&joints, &pose, opts.item);
         // Diagnostic stills can place the camera actor away from the simulation.
         // In live play both local and replicated seats use the same surface and yaw.
         let mut root = transforms.get_mut(entity).expect("actor transform");
         if let Some(frame) = playback {
             joints = frame.joints;
+            held = frame.held;
             root.set_if_neq(frame.root);
         } else if play.started
             && (root.translation.x - at.x).abs() < 0.001
@@ -247,6 +229,7 @@ pub(super) fn apply(
                     root: *root,
                     joints,
                     outfit: variant,
+                    held,
                 });
             } else if local && !outside {
                 *tape = default();
@@ -278,15 +261,31 @@ pub(super) fn apply(
         } else {
             view.trail = Default::default();
         }
-        for (&joint, frame) in rig.joints.iter().zip(joints) {
-            let mut t = transforms
-                .get_mut(joint)
-                .expect("joint lives with its actor");
-            let basis = Mat3::from_cols_array_2d(&frame.rot).transpose();
-            t.set_if_neq(
-                Transform::from_translation(Vec3::from_array(frame.pos))
-                    .with_rotation(Quat::from_mat3(&basis).normalize()),
-            );
+        let coat = usize::from(variant & 1);
+        if view.bent != Some((coat, joints)) {
+            let (name, paint) = &skins.coats[coat];
+            if material.0 != *paint {
+                material.0 = paint.clone();
+            }
+            if let Some(m) = models.bodies.get(name) {
+                meshes.insert(mesh.0.id(), bent(m, &skins.stand, &joints)).expect("a player's mesh is their own");
+            }
+            view.bent = Some((coat, joints));
+        }
+        let Some((hand, (mut thing, mut skin, mut shown))) = view.hand.and_then(|h| Some((h, hands.get_mut(h).ok()?))) else {
+            continue;
+        };
+        let name = [None, Some(gun), Some("radio"), Some("molotov")][usize::from(variant / 2)];
+        let model = name.and_then(|n| Some((models.mesh(n, "gun")?, models.skin(n, PLAIN)?)));
+        if let (Some(at), Some((shape, paint))) = (held, model) {
+            if thing.0 != *shape {
+                thing.0 = shape.clone();
+                skin.0 = paint.clone();
+            }
+            transforms.get_mut(hand).expect("the hand lives with its actor").set_if_neq(place(at));
+            shown.set_if_neq(Visibility::Inherited);
+        } else {
+            shown.set_if_neq(Visibility::Hidden);
         }
     }
     if play.started {
@@ -299,24 +298,5 @@ pub(super) fn apply(
             .insert(batch.0.id(), crate::to_mesh(&marks))
             .expect("the batch owns its mesh id");
         visible.set_if_neq(Visibility::Inherited);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn every_outfit_has_valid_joint_weights_and_bounds() {
-        for v in 0..8 {
-            let mut mesh = skin(&outfit(v));
-            let gpu = mesh.take_gpu_data().unwrap();
-            let Some(VertexAttributeValues::Uint16x4(j)) =
-                gpu.attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
-            else {
-                panic!("missing joints")
-            };
-            assert!(j.iter().all(|i| (i[0] as usize) < rig::BONES));
-            assert_eq!(j.len(), gpu.count_vertices());
-        }
     }
 }
