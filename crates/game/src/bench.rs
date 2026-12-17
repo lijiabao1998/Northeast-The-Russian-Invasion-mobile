@@ -14,18 +14,18 @@
 //! encoding, submitting and presenting), and the GPU's own timestamps per render
 //! pass. Results go to bench.txt (a table) and bench.csv (every frame).
 //!
-//! NORTHEAST_BENCH_VIEWS picks views by their number ("01,07"),
-//! NORTHEAST_BENCH_VARIANTS the variants (by Variant::key), and
-//! NORTHEAST_BENCH_ROUNDS the number of counted rounds (3).
+//! NORTHEAST_BENCH_VIEWS picks views by their number ("01,07"), NORTHEAST_SHOT_AT any
+//! other places instead (shots::asked), NORTHEAST_BENCH_VARIANTS the variants (by
+//! Variant::key), and NORTHEAST_BENCH_ROUNDS the number of counted rounds (3).
 
-use crate::{graphics::Graphics, set_zoom, shots, Clock, Cut, Cutaway, Eye, Heihe, Mats, Part, Player, Speck};
+use crate::{graphics::Graphics, set_zoom, shots, Clock, Cut, Cutaway, Eye, Heihe, Player, Speck, TownMaterials};
 use bevy::{
     anti_alias::fxaa::Fxaa,
     core_pipeline::prepass::DepthPrepass,
     diagnostic::DiagnosticsStore,
     light::{
         cluster::{ClusterConfig, ClusterZConfig},
-        NotShadowCaster, ShadowFilteringMethod,
+        ShadowFilteringMethod,
     },
     prelude::*,
     render::{renderer::RenderDevice, Render, RenderApp, RenderSystems},
@@ -52,7 +52,6 @@ enum Variant {
     Z8,
     GhostLit,
     GhostUnlit,
-    WindowsNoShadow,
     NoTransparent,
     Merged,
     HalfSize,
@@ -64,7 +63,7 @@ enum Variant {
 }
 
 /// Every variant there is. Without NORTHEAST_BENCH_VARIANTS a short default set runs.
-const ALL: [Variant; 24] = [
+const ALL: [Variant; 23] = [
     Variant::Base,
     Variant::MsaaOff,
     Variant::Msaa2,
@@ -80,7 +79,6 @@ const ALL: [Variant; 24] = [
     Variant::Z8,
     Variant::GhostLit,
     Variant::GhostUnlit,
-    Variant::WindowsNoShadow,
     Variant::NoTransparent,
     Variant::Merged,
     Variant::HalfSize,
@@ -109,7 +107,6 @@ impl Variant {
             Variant::Z8 => "8 cluster slices",
             Variant::GhostLit => "ghost lit",
             Variant::GhostUnlit => "ghost unlit",
-            Variant::WindowsNoShadow => "windows cast none",
             Variant::NoTransparent => "no boards, speck",
             Variant::Merged => "buildings merged",
             Variant::HalfSize => "half width+height",
@@ -161,8 +158,8 @@ const SETTLE: u32 = 20;
 /// Frames timed per variant per round.
 const MEASURE: u32 = 40;
 
-/// The buildings of the Chinese bank merged into one mesh per material, hidden
-/// unless the Merged variant is on: the same triangles in far fewer draws.
+/// The buildings of the Chinese bank merged into one mesh, hidden unless the Merged
+/// variant is on: the same triangles in far fewer draws.
 #[derive(Component)]
 struct MergedMark;
 
@@ -224,7 +221,7 @@ pub fn install(app: &mut App, dir: String) {
     let _ = std::fs::create_dir_all(&dir);
     let wanted: Option<Vec<String>> = std::env::var("NORTHEAST_BENCH_VIEWS").ok().map(|v| v.split(',').map(|s| s.trim().to_string()).collect());
     let wanted = wanted.unwrap_or_else(|| ["01", "03", "06", "08", "09", "10"].iter().map(|s| s.to_string()).collect());
-    let views: Vec<shots::View> = shots::views().into_iter().filter(|v| wanted.iter().any(|w| v.name.starts_with(w.as_str()))).collect();
+    let views: Vec<shots::View> = shots::asked().unwrap_or_else(|| shots::views().into_iter().filter(|v| wanted.iter().any(|w| v.name.starts_with(w.as_str()))).collect());
     let rounds = std::env::var("NORTHEAST_BENCH_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
     let times = CpuTimes::default();
     let variants = chosen();
@@ -294,19 +291,13 @@ fn render_end(t: Res<CpuTimes>) {
     }
 }
 
-fn merge_buildings(mut commands: Commands, heihe: Res<Heihe>, mats: Res<Mats>, gfx: Res<Graphics>, mut meshes: ResMut<Assets<Mesh>>) {
+fn merge_buildings(mut commands: Commands, heihe: Res<Heihe>, mats: Res<TownMaterials>, gfx: Res<Graphics>, mut meshes: ResMut<Assets<Mesh>>) {
     let scene = sim::scene::build(&heihe.city, &heihe.palette);
-    let (mut solid, mut glass, mut lit) = (sim::soup::Soup::default(), sim::soup::Soup::default(), sim::soup::Soup::default());
+    let mut solid = sim::soup::Soup::default();
     for b in &scene.blocks {
         solid.append(&b.solid);
-        glass.append(&b.glass);
-        lit.append(&b.lit);
     }
-    for (soup, material) in [(solid, mats.matte.clone()), (glass, mats.glass.clone()), (lit, mats.glow.clone())] {
-        if soup.triangles() > 0 {
-            commands.spawn((Mesh3d(meshes.add(crate::to_mesh(&soup))), MeshMaterial3d(material), Visibility::Hidden, MergedMark));
-        }
-    }
+    commands.spawn((Mesh3d(meshes.add(crate::patina::town(&solid))), MeshMaterial3d(mats.town.clone()), Visibility::Hidden, MergedMark));
     if !gfx.lamp_per_head {
         let sodium = heihe.palette.get("lamp_sodium");
         for head in &scene.lamp_heads {
@@ -353,7 +344,6 @@ fn run(
     mut eye: Single<(Entity, &mut Eye, &mut Projection, &mut Msaa)>,
     mut sun: Single<(&mut DirectionalLight, &mut Transform), (With<crate::sky::Sun>, Without<Player>)>,
     mut window: Single<&mut Window, With<PrimaryWindow>>,
-    windows: Query<(Entity, &Cut)>,
     cutaway: Res<Cutaway>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut shown: ParamSet<(
@@ -457,15 +447,6 @@ fn run(
         } else if window.resolution.physical_width() != w {
             window.resolution.set_physical_resolution(w, h);
         }
-        for (entity, cut) in &windows {
-            if cut.part == Part::Window {
-                if variant == Variant::WindowsNoShadow {
-                    commands.entity(entity).insert(NotShadowCaster);
-                } else {
-                    commands.entity(entity).remove::<NotShadowCaster>();
-                }
-            }
-        }
         let vis = |off: bool| if off { Visibility::Hidden } else { Visibility::Inherited };
         // Lamps as sky.rs has them (hidden by day), unless the variant is about lamps.
         // ZeroLamps is how they were before: shown by day, at intensity 0.
@@ -494,7 +475,7 @@ fn run(
         }
         let merged = variant == Variant::Merged;
         for (cut, mut v) in &mut shown.p2() {
-            *v = vis(merged || (cut.part == Part::Window && cut.hidden));
+            *v = vis(merged || cut.hidden);
         }
         for mut v in &mut shown.p3() {
             *v = if merged { Visibility::Inherited } else { Visibility::Hidden };

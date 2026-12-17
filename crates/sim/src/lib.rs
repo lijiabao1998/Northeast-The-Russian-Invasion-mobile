@@ -30,6 +30,7 @@ pub mod soup;
 pub mod street;
 pub mod district;
 mod homestead;
+pub mod surface;
 pub mod survival;
 pub mod walk;
 pub mod walls;
@@ -155,26 +156,33 @@ mod tests {
     #[test]
     fn buildings_come_out_closed_and_facing_outward() {
         let (city, pal) = heihe();
+        let known = scene::known(&city, &[]);
+        let nothing = facade::Known::default();
         let mut triangles = 0;
         // Sixty from each source: OpenStreetMap's and CMAB's.
         let osm = city.buildings.iter().filter(|b| b.bank == Bank::China && b.id < cmab::ID_BASE).take(60);
         let filled = city.buildings.iter().filter(|b| b.id >= cmab::ID_BASE).take(60);
         for b in osm.chain(filled) {
-            let built = facade::build(b, look::dress(b, &city), &pal);
-            triangles += built.solid.triangles() + built.glass.triangles() + built.lit.triangles();
+            let rooms = known.get(&b.id).unwrap_or(&nothing);
+            let built = facade::build(b, look::dress(b, &city), &pal, rooms);
+            triangles += built.solid.triangles();
             assert!(built.solid.triangles() > 8);
-            // No piece of a wall may face into the building.
-            for soup in [&built.glass, &built.lit] {
+            for soup in [&built.solid, &built.ghost] {
                 for t in soup.idx.chunks(3) {
                     let (a, bb, c) = (soup.pos[t[0] as usize], soup.pos[t[1] as usize], soup.pos[t[2] as usize]);
                     let u = [bb[0] - a[0], bb[1] - a[1], bb[2] - a[2]];
                     let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
                     let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
                     let s = soup.nor[t[0] as usize];
-                    assert!(n[0] * s[0] + n[1] * s[1] + n[2] * s[2] > 0.0);
-                    // A window is outside the footprint, not inside it.
+                    let made = surface::Pen::read(soup.uv[t[0] as usize]).0;
+                    // No piece of it may be drawn from behind.
+                    assert!(n[0] * s[0] + n[1] * s[1] + n[2] * s[2] >= 0.0, "{}: a face in surface {made} is inside out at {a:?} {bb:?} {c:?}, it says {s:?}", b.id);
+                    // A window is outside the footprint, not inside it: but for the second
+                    // door of a room, in its lobby.
+                    let window = made == surface::Surface::Glass as u8 || made == surface::Surface::Lit as u8;
                     let mid = P2::new((a[0] + bb[0] + c[0]) / 3.0, -(a[2] + bb[2] + c[2]) / 3.0);
-                    assert!(!point_in_ring(mid, &b.footprint), "a window of {} is inside the wall", b.id);
+                    let lobby = a[1].min(bb[1]).min(c[1]) < 0.01 && rooms.fronts.iter().any(|f| b.footprint[f.wall].dist(mid) < f.to + 2.0);
+                    assert!(!window || lobby || !point_in_ring(mid, &b.footprint), "a window of {} is inside the wall: {a:?} {bb:?} {c:?}, {s:?}, {:?}", b.id, look::dress(b, &city).kind);
                 }
             }
         }
@@ -190,7 +198,7 @@ mod tests {
         assert!(scene.blocks.len() >= 150);
         assert!(scene.ground.triangles() > 500);
         assert!(scene.props.triangles() > 20_000);
-        let windows: usize = scene.blocks.iter().map(|b| b.glass.triangles() + b.lit.triangles()).sum();
+        let windows: usize = scene.blocks.iter().map(|b| b.solid.windows()).map(|(dark, lit)| dark + lit).sum();
         assert!(windows > 20_000);
         assert!(scene.lamp_heads.len() >= 300);
         assert!(scene.boards.len() >= 50, "{} boards", scene.boards.len());
@@ -371,7 +379,7 @@ mod tests {
             height_guessed: false,
         };
         for (kind, tip) in [(Kind::CentralBaroque, 5.2), (Kind::CentralSalmon, 7.6)] {
-            let built = facade::build(&b, look::Dress { kind, shops: true, crown: true }, &pal);
+            let built = facade::build(&b, look::Dress { kind, shops: true, crown: true }, &pal, &facade::Known::default());
             assert!(!built.crown.is_empty(), "{kind:?} drew no crown");
             let (lo, hi) = built.crown.iter().flatten().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
             assert!((lo - 24.0).abs() < 1.0e-3 && (hi - (24.0 + tip)).abs() < 1.0e-3, "{kind:?}: {lo} to {hi}");
@@ -379,7 +387,7 @@ mod tests {
                 assert!(point_in_ring(P2::new(p[0], -p[2]), &ring), "{kind:?}: the drum stands out at {p:?}");
             }
         }
-        let built = facade::build(&b, look::Dress { kind: Kind::TanTile, shops: false, crown: true }, &pal);
+        let built = facade::build(&b, look::Dress { kind: Kind::TanTile, shops: false, crown: true }, &pal, &facade::Known::default());
         assert!(built.crown.is_empty(), "a housing block drew a crown");
     }
 

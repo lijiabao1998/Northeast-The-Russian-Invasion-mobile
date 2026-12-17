@@ -115,6 +115,20 @@ BASE = {
     'cabbage': dict(col='#a3b880', var=0.25, wear=0.2, dirt=0.05, snow=0.2, part=0.2, wearcol='#dfe6c8'),
     'potato': dict(col='#a68d60', var=0.2, wear=0.1, dirt=0.1, snow=0.2, part=0.2),
     'mandarin': dict(col='#e2842c', var=0.12, wear=0.0, dirt=0.0, snow=0.2, part=0.12),
+    # The landmarks (landmarks.py); their colours are look.json's.
+    'turf': dict(col='#39532f', var=0.42, wear=0.0, dirt=0.10, snow=0.85, part=0.06, leaf=0.050),
+    'turf_light': dict(col='#4f6a38', var=0.42, wear=0.0, dirt=0.10, snow=0.85, part=0.06, leaf=0.050),
+    'shrub': dict(col='#34492c', var=0.55, wear=0.25, dirt=0.10, snow=1.0, part=0.20, wearcol='#5f7447', leaf=0.065),
+    'granite': dict(col='#85827e', var=0.16, wear=0.25, dirt=0.5, snow=1.0, wearcol='#a9a7a2'),
+    'granite_red': dict(col='#7a3a36', var=0.14, wear=0.20, dirt=0.35, snow=1.0, wearcol='#9c6660'),
+    'gold': dict(col='#c8a03e', var=0.12, wear=0.35, dirt=0.15, snow=0.4, wearcol='#ecd99a'),
+    'bronze': dict(col='#554b41', var=0.30, wear=0.75, dirt=0.15, snow=0.8, part=0.0, wearcol='#8f8068'),
+    'bronze_green': dict(col='#36635a', var=0.40, wear=0.60, dirt=0.15, snow=0.8, part=0.0, wearcol='#86aba0'),
+    'bag_red': dict(col='#b51f24', var=0.10, wear=0.20, dirt=0.30, snow=0.8, part=0.0, wearcol='#c65a52'),
+    'silver': dict(col='#cfd6d4', var=0.08, wear=0.0, dirt=0.15, snow=0.2),
+    'board_iron': dict(col='#4c6a70', var=0.16, wear=0.35, dirt=0.25, snow=0.5, part=0.0, wearcol='#8aa2a4'),
+    'navy': dict(col='#244d8f', var=0.12, wear=0.35, dirt=0.35, snow=0.6, wearcol='#8fa3bf'),
+    'teal': dict(col='#1f6e78', var=0.14, wear=0.45, dirt=0.25, snow=0.8, part=0.03, wearcol='#5f9ca0'),
     # What flies.
     'drone_grey': dict(col='#84888b', var=0.08, wear=0.15, dirt=0.05, snow=0.0),
     'carbon': dict(col='#222326', var=0.12, wear=0.15, dirt=0.05, snow=0.0, wearcol='#55575a'),
@@ -301,6 +315,15 @@ def build(surface, model, stage):
         # The tone wanders from place to place and from part to part.
         tone = g.m('ADD', g.m('MULTIPLY', g.m('SUBTRACT', mid, 0.5), spec['var'] * 2.0), g.m('MULTIPLY', g.m('SUBTRACT', fine, 0.5), spec['var'] * 1.2))
         tone = g.m('ADD', tone, g.m('MULTIPLY', g.m('SUBTRACT', rnd, 0.5), spec.get('part', 0.07) * 2.0))
+        if spec.get('leaf'):
+            # Plants set close together: each tuft its own tone, the gaps between dark.
+            cell = g.n('TexVoronoi')
+            g.put(cell, 'Vector', tc)
+            cell.inputs['Scale'].default_value = 1.0 / spec['leaf']
+            own = g.n('SeparateXYZ')
+            g.put(own, 0, cell.outputs['Color'])
+            tone = g.m('ADD', tone, g.m('MULTIPLY', g.m('SUBTRACT', own.outputs[0], 0.5), 0.75))
+            tone = g.m('SUBTRACT', tone, g.m('MULTIPLY', g.step(cell.outputs['Distance'], 0.30, 0.62), 0.48))
         bright = g.m('MULTIPLY', g.m('ADD', 1.0, tone), g.m('ADD', 1.0, g.n('Attribute', attribute_name='shade').outputs['Fac']))
         sc = g.n('VectorMath', operation='SCALE')
         g.put(sc, 0, out)

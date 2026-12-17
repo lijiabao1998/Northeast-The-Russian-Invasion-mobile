@@ -1,26 +1,186 @@
 //! Buildings, drawn from their footprints. Each kind in `look::Kind` is one
-//! of the kinds of building the photographs of Heihe show, and is built here
-//! out of flat pieces: wall, bands, pilasters, frames, glass, a roof under
-//! snow, and on Central Street a cone or a dome on a corner.
+//! of the kinds of building the photographs of Heihe show.
+//!
+//! The camera never turns, so of every building only the walls that face it (east and
+//! south) are ever seen. Those have a face standing `SKIN` out of the outline with real
+//! openings in it: the glass lies back in them between sills and jambs, and shop
+//! fronts, balconies, pipes, cables and air conditioners hang on it. The other walls
+//! are one plain piece each, there for the shadow they throw.
+//!
+//! Where a room you can go into stands behind a wall, its door and its windows are
+//! drawn where crate::shot lets you look and shoot through them.
 
-mod courtyard;
+pub mod breach;
+mod parts;
+mod roofs;
+mod shops;
+mod storeys;
+
 use crate::city::Building;
 use crate::geom::{hash01, P2};
+use crate::interior::{Interior, InteriorKind};
 use crate::look::{Dress, Kind, Palette, Rgb};
 use crate::soup::{world, world_dir, Soup};
+use crate::surface::{Surface, Window};
+
+pub use parts::seen;
+pub use shops::{ink, notice, BLANK, DOWN, HOUSE, HOUSES, NOTICE, NOTICES, TRADES};
+use parts::Hole;
+pub(crate) use parts::Wall;
+
+/// How far the face of a wall that is seen stands out of the building's outline.
+pub const SKIN: f32 = 0.12;
+/// Where the glass lies, from the outline.
+const PANE: f32 = 0.02;
+/// How far things may hang into the street at the height of a man.
+const LOW: f32 = 0.34;
+/// The grey plinth a block of flats stands on: how high it is, and how far out its face.
+const PLINTH: (f32, f32) = (0.46, SKIN + 0.03);
+/// How far down the walls go: into the ground, whatever is laid before them.
+const FOOT: f32 = -0.08;
+
+const GROUND_SHOP: f32 = 3.9;
+const BAY: f32 = 3.3;
 
 /// What one building turns into.
 #[derive(Default)]
 pub struct Built {
-    /// Walls, bands, frames, roof, snow: lit by the sun and the lamps.
+    /// All of it: walls, windows, what hangs on them, roof.
     pub solid: Soup,
-    /// Windows nobody is behind.
-    pub glass: Soup,
-    /// Windows with a light on. They glow after dark.
-    pub lit: Soup,
+    /// Its walls, windows and roof in the fewest pieces: what is drawn, see-through,
+    /// in its place while it hides you.
+    pub ghost: Soup,
     /// The corner crown's triangles in the world, exactly as drawn (they are in `solid`
     /// too). It stands above the roof, so the cut-away tests sight lines against them.
     pub crown: Vec<[[f32; 3]; 3]>,
+    /// Balconies and bay windows: where its face is further out than SKIN.
+    pub bulges: Vec<Bulge>,
+    /// Where one comes out of it at the level of the street, and which way: its stairs,
+    /// and the rooms one can go into.
+    pub doors: Vec<(P2, P2)>,
+    /// The walls with shops in them, from corner to corner, what is before them to the
+    /// right.
+    pub shops: Vec<(P2, P2)>,
+}
+
+/// Part of a wall that stands out of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Bulge {
+    /// The wall: the edge of the outline from this corner.
+    pub wall: u32,
+    /// Along it, from its first corner, and up it, metres.
+    pub along: (f32, f32),
+    pub up: (f32, f32),
+    /// How far out of the outline its face is.
+    pub out: f32,
+}
+
+/// How far out of the outline the face of a building is between two places on one of its
+/// walls: the skin of the wall, or the balcony that stands before it there.
+pub fn proud(ring: &[P2], bulges: &[Bulge], from: P2, to: P2, up: (f32, f32)) -> f32 {
+    let mut out = SKIN;
+    for b in bulges {
+        let i = b.wall as usize;
+        if i >= ring.len() || b.up.0 >= up.1 || b.up.1 <= up.0 {
+            continue;
+        }
+        let (a, c) = (ring[i], ring[(i + 1) % ring.len()]);
+        let dir = c.sub(a).norm();
+        let (p, q) = (from.sub(a), to.sub(a));
+        if p.dot(dir.right()).abs() > 0.8 || q.dot(dir.right()).abs() > 0.8 {
+            continue;
+        }
+        let (s, t) = (p.dot(dir), q.dot(dir));
+        if s.min(t) < b.along.1 && s.max(t) > b.along.0 {
+            out = out.max(b.out);
+        }
+    }
+    out
+}
+
+/// What the facade has to know of the rooms behind it and the boards on it.
+#[derive(Clone, Debug, Default)]
+pub struct Known {
+    pub fronts: Vec<Front>,
+    /// Boards with a name from the map: (wall, from, to), metres along it.
+    pub boards: Vec<(usize, f32, f32)>,
+}
+
+/// The street side of a room you can go into, on the wall it faces the street with.
+/// Everything is in metres along that wall from its first corner.
+#[derive(Clone, Debug)]
+pub struct Front {
+    pub wall: usize,
+    pub from: f32,
+    pub to: f32,
+    pub door: (f32, f32),
+    pub windows: Vec<(f32, f32)>,
+    /// A shop or somewhere people live.
+    pub shop: bool,
+    /// How far inside the outline its door hangs.
+    pub inset: f32,
+    /// Only a back door: the wall round it is whatever it was.
+    pub back: bool,
+    pub id: i64,
+}
+
+impl Front {
+    /// The fronts of `room` on the outline `ring` of its building: its street side, and
+    /// the back door if it has one.
+    pub fn of(ring: &[P2], room: &Interior) -> Vec<Front> {
+        let shop = !matches!(room.kind, InteriorKind::PlayerHome | InteriorKind::NeighbourHome | InteriorKind::Residential | InteriorKind::BasementShelter);
+        let place = |at: P2, outward: P2| -> Option<(usize, f32, f32, f32)> {
+            let mut best: Option<(f32, usize, f32, f32, f32)> = None;
+            for i in 0..ring.len() {
+                let (a, c) = (ring[i], ring[(i + 1) % ring.len()]);
+                let len = a.dist(c);
+                if len < 0.3 {
+                    continue;
+                }
+                let dir = c.sub(a).norm();
+                if dir.right().dot(outward) < 0.95 {
+                    continue;
+                }
+                let s = at.sub(a).dot(dir);
+                // Out of the outline is positive.
+                let off = at.sub(a).dot(dir.right());
+                if s < -0.2 || s > len + 0.2 || !(-1.3..=0.3).contains(&off) {
+                    continue;
+                }
+                if best.is_none_or(|b| off.abs() < b.0) {
+                    best = Some((off.abs(), i, s, dir.dot(room.u).signum(), off));
+                }
+            }
+            best.map(|(_, i, s, way, off)| (i, s, way, -off))
+        };
+        let mut out = Vec::new();
+        if let Some((wall, s, way, inset)) = place(room.origin, room.v.mul(-1.0)) {
+            let len = ring[wall].dist(ring[(wall + 1) % ring.len()]);
+            let span = |a: f32, b: f32| (s + (way * a).min(way * b), s + (way * a).max(way * b));
+            let half = room.front_door.width * 0.5;
+            let mut windows: Vec<(f32, f32)> = room.windows.iter().map(|w| span(w.u_a, w.u_b)).filter(|w| w.0 > 0.1 && w.1 < len - 0.1).collect();
+            windows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (from, to) = span(-room.half_w, room.half_w);
+            out.push(Front {
+                wall,
+                from: from.max(0.0),
+                to: to.min(len),
+                door: span(room.front_door.u_center - half, room.front_door.u_center + half),
+                windows,
+                shop,
+                inset: inset.max(0.0),
+                back: false,
+                id: room.id as i64,
+            });
+        }
+        if let Some(d) = &room.back_door {
+            if let Some((wall, s, _, inset)) = place(room.to_world(d.u_center, room.depth), room.v) {
+                let half = d.width * 0.5;
+                out.push(Front { wall, from: s - half - 0.3, to: s + half + 0.3, door: (s - half, s + half), windows: Vec::new(), shop: false, inset: inset.max(0.0), back: true, id: room.id as i64 });
+            }
+        }
+        out
+    }
 }
 
 /// Width and height of a crown's drum, by kind; None for kinds that carry no crown.
@@ -32,61 +192,91 @@ pub fn crown_drum(kind: Kind) -> Option<(f32, f32)> {
     }
 }
 
-const GROUND_SHOP: f32 = 3.9;
-const BAY: f32 = 3.3;
-
-struct Edge<'a> {
-    a: P2,
-    dir: P2,
-    out: P2,
-    len: f32,
-    soup: &'a mut Soup,
+/// How one building is put together.
+pub(crate) struct Style<'a> {
+    b: &'a Building,
+    kind: Kind,
+    pal: &'a Palette,
+    /// What its walls are made of.
+    of: Surface,
+    wall: Rgb,
+    trim: Rgb,
+    band: Rgb,
+    /// How dirty they have got.
+    grime: f32,
+    /// How high the shops' floor is; 0 without shops.
+    ground: f32,
+    floor_h: f32,
+    floors: usize,
+    top: f32,
+    parapet: f32,
+    /// The length of its longest wall.
+    longest: f32,
+    /// The corners of its walls, where it has a pitched roof on them.
+    pitched: Option<[P2; 4]>,
+    /// Whether there is snow: the cotton curtains are up then.
+    winter: bool,
 }
 
-impl Edge<'_> {
-    fn at(&self, along: f32, up: f32, proud: f32) -> [f32; 3] {
-        world(self.a.add(self.dir.mul(along)).add(self.out.mul(proud)), up)
-    }
-
-    /// A flat piece on this wall: from `s0` to `s1` along it, `h0` to `h1` up it,
-    /// standing `proud` metres off the wall so nothing fights for the same depth.
-    fn piece(&mut self, s0: f32, s1: f32, h0: f32, h1: f32, proud: f32, colour: Rgb) {
-        if s1 - s0 < 0.02 || h1 - h0 < 0.02 {
-            return;
+impl<'a> Style<'a> {
+    fn new(b: &'a Building, dress: Dress, pal: &'a Palette) -> Style<'a> {
+        let top = b.height;
+        let ground = if dress.shops { GROUND_SHOP.min(top) } else { 0.0 };
+        let floors = (((top - ground) / b.floor_h).round() as i32).max(if ground > 0.0 { 0 } else { 1 }) as usize;
+        let (of, wall, trim, band) = match dress.kind {
+            Kind::CentralSalmon => (Surface::Plaster, "central_salmon", "central_pilaster", "central_cream"),
+            Kind::CentralBaroque => (Surface::Plaster, "baroque_red", "baroque_white", "baroque_white"),
+            Kind::CentralClassical => (Surface::Stone, "classical_grey", "baroque_white", "tile_white"),
+            Kind::YellowCrimson => (Surface::Plaster, "resi_yellow", "resi_cream", "resi_crimson"),
+            Kind::TanTile => (Surface::Tile, "tile_tan", "tile_cream", "tile_cream"),
+            Kind::SalmonYellow => (Surface::Plaster, "salmon_block", "tile_cream", "bay_yellow"),
+            Kind::LowBrick => (Surface::Tile, "tile_white", "tile_white", "brick_red"),
+            Kind::FarBank if hash01(b.id, 3) < 0.55 => (Surface::Brick, "far_bank_brick", "far_bank_white", "far_bank_brick"),
+            Kind::FarBank => (Surface::Plaster, "far_bank_white", "far_bank_white", "far_bank_white"),
+        };
+        let ring = &b.footprint;
+        let longest = (0..ring.len()).map(|i| ring[i].dist(ring[(i + 1) % ring.len()])).fold(0.0, f32::max);
+        let pitched = roofs::pitched(b, dress.kind).then(|| roofs::four(ring)).flatten();
+        // No two blocks were painted from the same tin, or in the same year.
+        let aged = |c: Rgb, k: u32| c.mix(pal.get("parapet"), 0.16 * hash01(b.id, k)).mix(pal.get("asphalt"), 0.07 * hash01(b.id, k + 1));
+        Style {
+            b,
+            kind: dress.kind,
+            pal,
+            of,
+            wall: aged(pal.get(wall), 8100),
+            trim: aged(pal.get(trim), 8110),
+            band: aged(pal.get(band), 8120),
+            grime: 0.18 + 0.55 * hash01(b.id, 8130),
+            ground,
+            floor_h: if floors > 0 { (top - ground) / floors as f32 } else { b.floor_h },
+            floors,
+            top,
+            parapet: if dress.kind == Kind::FarBank || pitched.is_some() { 0.0 } else { crate::cutaway::PARAPET },
+            longest,
+            pitched,
+            winter: !pal.get("snow").is_none(),
         }
-        let corners = [self.at(s0, h0, proud), self.at(s1, h0, proud), self.at(s1, h1, proud), self.at(s0, h1, proud)];
-        let normal = world_dir(self.out);
-        self.soup.quad(corners, normal, colour);
     }
-}
 
-fn piece_on(soup: &mut Soup, a: P2, dir: P2, out: P2, s0: f32, s1: f32, h0: f32, h1: f32, proud: f32, colour: Rgb) {
-    let at = |along: f32, up: f32| world(a.add(dir.mul(along)).add(out.mul(proud)), up);
-    soup.quad([at(s0, h0), at(s1, h0), at(s1, h1), at(s0, h1)], world_dir(out), colour);
-}
-
-fn box_on(soup: &mut Soup, a: P2, dir: P2, out: P2, s0: f32, s1: f32, h0: f32, h1: f32, p0: f32, p1: f32, colour: Rgb) {
-    if s1 - s0 < 0.02 || h1 - h0 < 0.02 || p1 - p0 < 0.01 {
-        return;
+    fn h(&self, salt: u32) -> f32 {
+        hash01(self.b.id, salt)
     }
-    // The back of a flush fixture is already a wall. Keep all exposed
-    // surfaces (including the backs of stand-off units) and shared corners.
-    let point = |s:f32, p:f32, h:f32| world(a.add(dir.mul(s)).add(out.mul(p)),h);
-    let panel = |s:f32,p:f32| [point(s,p,h0),point(s,p,h1)];
-    let [a0,a1]=panel(s0,p1);
-    let [b0,b1]=panel(s1,p1);
-    let [c0,c1]=panel(s1,p0);
-    let [d0,d1]=panel(s0,p0);
-    soup.quad([a0,b0,b1,a1], world_dir(out), colour);
-    soup.quad([b0,c0,c1,b1], world_dir(dir), colour);
-    soup.quad([d0,a0,a1,d1], world_dir(dir.mul(-1.)), colour);
-    soup.quad([a1,b1,c1,d1], [0.,1.,0.], colour);
-    if p0 > 0.0 {soup.quad([c0,d0,d1,c1], world_dir(out.mul(-1.)), colour);}
-}
 
-fn ac_unit(soup: &mut Soup, pal: &Palette, a: P2, dir: P2, out: P2, cx: f32, h0: f32, p0: f32) {
-    box_on(soup, a, dir, out, cx - 0.38, cx + 0.38, h0, h0 + 0.48, p0, p0 + 0.28, pal.get("ac_white"));
-    piece_on(soup, a, dir, out, cx - 0.26, cx + 0.08, h0 + 0.07, h0 + 0.41, p0 + 0.29, pal.get("shopfront"));
+    /// What its walls are drawn with.
+    fn skin(&self, soup: &mut Soup) {
+        soup.pen(self.of, 0.0, self.grime);
+    }
+
+    /// Of the kinds that stand on Central Street.
+    fn central(&self) -> bool {
+        matches!(self.kind, Kind::CentralSalmon | Kind::CentralBaroque | Kind::CentralClassical)
+    }
+
+    /// Blocks of flats.
+    fn flats(&self) -> bool {
+        matches!(self.kind, Kind::YellowCrimson | Kind::TanTile | Kind::SalmonYellow)
+    }
 }
 
 /// Bays along a wall of this length: (count, first centre, spacing).
@@ -100,255 +290,76 @@ fn bays(len: f32) -> (usize, f32, f32) {
     (n, 0.6 + step * 0.5, step)
 }
 
-pub fn build(b: &Building, dress: Dress, pal: &Palette) -> Built {
+pub fn build(b: &Building, dress: Dress, pal: &Palette, known: &Known) -> Built {
     let mut out = Built::default();
+    let st = Style::new(b, dress, pal);
     let ring = &b.footprint;
     let n = ring.len();
-    let parapet = if dress.kind == Kind::FarBank { 0.0 } else { crate::cutaway::PARAPET };
-    let top = b.height;
-    let ground = if dress.shops { GROUND_SHOP.min(top) } else { 0.0 };
-    let floors_above = (((top - ground) / b.floor_h).round() as i32).max(if ground > 0.0 { 0 } else { 1 }) as usize;
-    let floor_h = if floors_above > 0 { (top - ground) / floors_above as f32 } else { b.floor_h };
-
-    let (wall, trim, band) = match dress.kind {
-        Kind::CentralSalmon => (pal.get("central_salmon"), pal.get("central_pilaster"), pal.get("central_cream")),
-        Kind::CentralBaroque => (pal.get("baroque_red"), pal.get("baroque_white"), pal.get("baroque_white")),
-        Kind::CentralClassical => (pal.get("classical_grey"), pal.get("baroque_white"), pal.get("tile_white")),
-        Kind::YellowCrimson => (pal.get("resi_yellow"), pal.get("resi_cream"), pal.get("resi_crimson")),
-        Kind::TanTile => (pal.get("tile_tan"), pal.get("tile_cream"), pal.get("tile_cream")),
-        Kind::SalmonYellow => (pal.get("salmon_block"), pal.get("tile_cream"), pal.get("bay_yellow")),
-        Kind::LowBrick => (pal.get("tile_white"), pal.get("tile_white"), pal.get("brick_red")),
-        Kind::FarBank => {
-            let brick = hash01(b.id, 3) < 0.55;
-            let c = if brick { pal.get("far_bank_brick") } else { pal.get("far_bank_white") };
-            (c, c, c)
-        }
-    };
-    let frame = pal.get("window_frame");
-    let glass = pal.get("glass_day");
+    let (top, parapet) = (st.top, st.parapet);
 
     for i in 0..n {
-        let a = ring[i];
-        let c = ring[(i + 1) % n];
+        let (a, c) = (ring[i], ring[(i + 1) % n]);
         let len = a.dist(c);
         if len < 0.3 {
             continue;
         }
         let dir = c.sub(a).norm();
         let outw = dir.right();
-        {
-            let mut e = Edge { a, dir, out: outw, len, soup: &mut out.solid };
-            // The wall itself, up past the roof as a parapet.
-            e.piece(0.0, len, 0.0, top + parapet, 0.0, wall);
-            if dress.kind == Kind::FarBank {
-                continue;
+        let face = [world(a, 0.0), world(c, 0.0), world(c, top + parapet), world(a, top + parapet)];
+        out.ghost.quad(face, world_dir(outw), st.wall);
+        st.skin(&mut out.solid);
+        if !seen(outw) || dress.kind == Kind::FarBank {
+            out.solid.quad(face, world_dir(outw), st.wall);
+            if dress.kind == Kind::FarBank && seen(outw) {
+                storeys::far(&mut Wall { a, c, dir, out: outw, len, soup: &mut out.solid }, &st, i);
             }
-            if dress.kind == Kind::LowBrick {
-                e.piece(0.0, len, 0.0, (top * 0.45).min(3.2), 0.02, band);
-            }
-            // Cornice.
-            if matches!(dress.kind, Kind::CentralSalmon | Kind::CentralBaroque | Kind::CentralClassical) {
-                e.piece(0.0, len, top - 0.35, top + parapet, 0.18, trim);
-                e.piece(0.0, len, ground - 0.25, ground + 0.15, 0.14, trim);
-            }
-            if dress.kind == Kind::TanTile {
-                for f in 0..=floors_above {
-                    let h = ground + f as f32 * floor_h;
-                    e.piece(0.0, len, h - 0.18, h + 0.12, 0.03, trim);
-                }
-            }
-            e.service(pal, top, b.id.wrapping_add(i as i64 * 191));
+            continue;
         }
 
-        let (count, first, step) = bays(len);
-        // Ground floor: shops.
-        if ground > 0.0 && count > 0 {
-            for k in 0..count {
-                let cx = first + k as f32 * step;
-                let half = step * 0.5 - 0.25;
-                let bay_key = (i * 37 + k) as u32;
-                let shut = dress.kind == Kind::LowBrick && hash01(b.id, 100 + bay_key) < 0.35;
-                if shut {
-                    piece_on(&mut out.solid, a, dir, outw, cx - half, cx + half, 0.15, 2.9, 0.05, pal.get("shutter"));
-                    for slat in 0..7 {
-                        let sh = 0.35 + slat as f32 * 0.36;
-                        piece_on(&mut out.solid, a, dir, outw, cx - half + 0.04, cx + half - 0.04, sh, sh + 0.05, 0.06, pal.get("granite_dark"));
-                    }
-                } else {
-                    piece_on(&mut out.solid, a, dir, outw, cx - half, cx + half, 0.0, 3.0, 0.04, pal.get("shopfront"));
-                    let lit = hash01(b.id, 200 + bay_key) < 0.7;
-                    let target = if lit { &mut out.lit } else { &mut out.glass };
-                    piece_on(target, a, dir, outw, cx - half + 0.15, cx + half - 0.15, 0.45, 2.62, 0.07, glass);
+        let fronts: Vec<&Front> = known.fronts.iter().filter(|f| f.wall == i).collect();
+        let boards: Vec<(f32, f32)> = known.boards.iter().filter(|w| w.0 == i).map(|w| (w.1, w.2)).collect();
+        out.doors.extend(fronts.iter().map(|f| (a.add(dir.mul((f.door.0 + f.door.1) * 0.5)), outw)));
+        let mut w = Wall { a, c, dir, out: outw, len, soup: &mut out.solid };
+        // The outline itself, behind the face: only doorways go through it.
+        let mut doors: Vec<Hole> = fronts.iter().map(|f| Hole { s0: f.door.0, s1: f.door.1, h0: 0.0, h1: shops::DOOR_HEAD }).collect();
+        Hole::tidy(&mut doors, 0.0, len);
+        w.pierced((0.0, len), (0.0, top + parapet), &doors, 0.0, st.wall);
 
-                    let seed = b.id.wrapping_add(bay_key as i64 * 373);
-                    if hash01(seed, 417) < 0.74 {
-                        Edge {a,dir,out:outw,len,soup:&mut out.solid}.stall(pal,cx,half,seed,k%2==0||count==1);
-                    }
-                    if k % 2 == 0 || count == 1 {
-                        let door_w = (half * 0.48).clamp(0.42, 0.62);
-                        let curtain = if hash01(b.id, 300 + bay_key) < 0.55 {
-                            pal.get("curtain_green")
-                        } else {
-                            pal.get("curtain_maroon")
-                        };
-                        piece_on(&mut out.solid, a, dir, outw, cx - door_w, cx + door_w, 0.22, 2.35, 0.08, curtain);
-                        let stitch = curtain.mix(pal.get("shopfront"), 0.35);
-                        piece_on(&mut out.solid, a, dir, outw, cx - door_w * 0.38 - 0.02, cx - door_w * 0.38 + 0.02, 0.24, 2.33, 0.095, stitch);
-                        piece_on(&mut out.solid, a, dir, outw, cx + door_w * 0.38 - 0.02, cx + door_w * 0.38 + 0.02, 0.24, 2.33, 0.095, stitch);
-                        piece_on(&mut out.glass, a, dir, outw, cx - 0.16, cx + 0.16, 1.45, 1.85, 0.10, glass);
-                        let couplet = pal.get("baroque_red");
-                        piece_on(&mut out.solid, a, dir, outw, cx - door_w - 0.11, cx - door_w - 0.01, 0.35, 2.32, 0.085, couplet);
-                        piece_on(&mut out.solid, a, dir, outw, cx + door_w + 0.01, cx + door_w + 0.11, 0.35, 2.32, 0.085, couplet);
-                        piece_on(&mut out.solid, a, dir, outw, cx - door_w - 0.11, cx + door_w + 0.11, 2.34, 2.52, 0.085, couplet);
-
-                        let s0 = cx - door_w - 0.25;
-                        let s1 = cx + door_w + 0.25;
-                        box_on(&mut out.solid, a, dir, outw, s0, s1, 0.0, 0.14, 0.0, 0.52, pal.get("granite_paving"));
-                        box_on(&mut out.solid, a, dir, outw, s0 + 0.06, s1 - 0.06, 0.14, 0.26, 0.0, 0.28, pal.get("granite_dark"));
-                        if matches!(dress.kind, Kind::TanTile | Kind::LowBrick) {
-                            let iron = pal.get("rail_iron");
-                            for rs in [s0 + 0.06, s1 - 0.06] {
-                                let p_bot = world(a.add(dir.mul(rs)).add(outw.mul(0.48)), 0.14);
-                                let p_top = world(a.add(dir.mul(rs)).add(outw.mul(0.06)), 0.26);
-                                let r_bot = world(a.add(dir.mul(rs)).add(outw.mul(0.48)), 0.82);
-                                let r_top = world(a.add(dir.mul(rs)).add(outw.mul(0.06)), 1.02);
-                                out.solid.beam(p_bot, r_bot, 0.045, iron);
-                                out.solid.beam(p_top, r_top, 0.045, iron);
-                                out.solid.beam(r_bot, r_top, 0.045, iron);
-                            }
-                        }
-                    }
-                    if matches!(dress.kind, Kind::TanTile | Kind::LowBrick) {
-                        let canopy = if dress.kind == Kind::TanTile { pal.get("awning_teal") } else { pal.get("baroque_red") };
-                        box_on(&mut out.solid, a, dir, outw, cx - half + 0.05, cx + half - 0.05, 2.62, 2.78, 0.0, 0.34, canopy);
-                        box_on(&mut out.solid, a, dir, outw, cx - half + 0.07, cx + half - 0.07, 2.78, 2.82, 0.02, 0.32, pal.get("snow"));
-                    }
-                    if hash01(b.id, 400 + bay_key) < 0.42 {
-                        ac_unit(&mut out.solid, pal, a, dir, outw, cx + half - 0.42, 2.12, 0.0);
-                    }
-                }
+        // Where two faces that are seen meet, they go on to the corner between them.
+        let neighbour = |j: usize, far: bool| -> Option<f32> {
+            let (p, q) = (ring[j], ring[(j + 1) % n]);
+            let other = q.sub(p).norm();
+            if p.dist(q) < 0.3 || !seen(other.right()) {
+                return None;
+            }
+            let (before, after) = if far { (dir, other) } else { (other, dir) };
+            let turn = before.cross(after).atan2(before.dot(after));
+            (turn > 0.01).then(|| (SKIN * (turn * 0.5).tan()).min(0.4))
+        };
+        let (near, far) = (neighbour((i + n - 1) % n, false), neighbour((i + 1) % n, true));
+        let (s0, s1) = (-near.unwrap_or(0.0), len + far.unwrap_or(0.0));
+        for (s, joined, forward) in [(0.0, near.is_some(), false), (len, far.is_some(), true)] {
+            let d = if forward { dir } else { dir.mul(-1.0) };
+            if !joined && seen(d) {
+                st.skin(w.soup);
+                w.side(s, (0.0, top + parapet), (0.0, SKIN), forward, st.wall);
             }
         }
-        // Upper floors.
-        for f in 0..floors_above {
-            let base = ground + f as f32 * floor_h;
-            let sill = base + 0.95;
-            let head = base + floor_h - 0.55;
-            match dress.kind {
-                Kind::YellowCrimson => {
-                    // The crimson apron under every row of windows: the thing you remember.
-                    piece_on(&mut out.solid, a, dir, outw, 0.0, len, base + 0.05, sill - 0.05, 0.06, band);
-                }
-                Kind::CentralSalmon => {
-                    piece_on(&mut out.solid, a, dir, outw, 0.0, len, base + 0.1, sill - 0.1, 0.03, band);
-                }
-                _ => {}
-            }
-            for k in 0..count {
-                let cx = first + k as f32 * step;
-                let key = (f * 1009 + i * 37 + k) as u32;
-                let stair = k % 4 == 3 && matches!(dress.kind, Kind::YellowCrimson | Kind::TanTile | Kind::SalmonYellow);
-                let mut w = match dress.kind {
-                    Kind::TanTile => step * 0.36,
-                    Kind::YellowCrimson => step * 0.34,
-                    Kind::CentralClassical => step * 0.3,
-                    _ => step * 0.27,
-                };
-                if stair {
-                    w = 0.5;
-                }
-                let (mut s, mut h) = (sill, head);
-                if stair {
-                    s = base + 1.3;
-                    h = base + floor_h - 0.3;
-                }
-                if dress.kind == Kind::SalmonYellow && k % 3 == 1 {
-                    // The yellow bay: a column of bay windows running up the block.
-                    piece_on(&mut out.solid, a, dir, outw, cx - step * 0.42, cx + step * 0.42, base, base + floor_h, 0.1, band);
-                    w = step * 0.36;
-                }
-                if dress.kind == Kind::LowBrick && f == 0 && ground == 0.0 {
-                    s = base + 1.0;
-                }
-                piece_on(&mut out.solid, a, dir, outw, cx - w - 0.09, cx + w + 0.09, s - 0.09, h + 0.09, 0.12, frame);
-                if dress.kind == Kind::CentralBaroque || dress.kind == Kind::CentralClassical {
-                    // An arched head, as three short pieces.
-                    piece_on(&mut out.solid, a, dir, outw, cx - w * 0.8, cx + w * 0.8, h + 0.09, h + 0.34, 0.12, frame);
-                    piece_on(&mut out.solid, a, dir, outw, cx - w * 0.45, cx + w * 0.45, h + 0.34, h + 0.5, 0.12, frame);
-                }
-                let lit = hash01(b.id, 5000 + key) < 0.42;
-                let target = if lit { &mut out.lit } else { &mut out.glass };
-                // Vary reflected sky and drawn blinds by flat, independent of the night light.
-                let fade = hash01(b.id, 54000 + key);
-                let pane = if fade < 0.35 {
-                    glass.mix(pal.get("asphalt"), 0.44)
-                } else {
-                    glass.mix(frame, 0.35 * (fade - 0.35))
-                };
-                piece_on(target, a, dir, outw, cx - w, cx + w, s, h, 0.15, pane);
-                if !stair && h-s>0.86 && w>0.62 && hash01(b.id, 64370 + key)<0.21 {
-                    let seed=b.id.wrapping_add(key as i64*379);
-                    Edge {a,dir,out:outw,len,soup:&mut out.solid}.home(pal,cx,w,s,h,seed);
-                }
-                // Glazing bars and snow-capped sill.
-                piece_on(&mut out.solid, a, dir, outw, cx - 0.035, cx + 0.035, s, h, 0.17, frame);
-                let trans_h = s + (h - s) * 0.65;
-                piece_on(&mut out.solid, a, dir, outw, cx - w, cx + w, trans_h - 0.03, trans_h + 0.03, 0.17, frame);
-                piece_on(&mut out.solid, a, dir, outw, cx - w - 0.10, cx + w + 0.10, s - 0.14, s - 0.05, 0.16, pal.get("snow"));
-                if !stair && s - base >= 0.72 && w >= 0.6 && hash01(b.id, 6000 + key) < 0.09 {
-                    ac_unit(&mut out.solid, pal, a, dir, outw, cx + w * 0.45, s - 0.62, 0.10);
-                }
-            }
-            // Pilasters between bays on Central Street.
-            if matches!(dress.kind, Kind::CentralSalmon | Kind::CentralBaroque) && count > 1 {
-                for k in 0..=count {
-                    let px = first - step * 0.5 + k as f32 * step;
-                    piece_on(&mut out.solid, a, dir, outw, px - 0.22, px + 0.22, base, base + floor_h, 0.1, trim);
-                }
-            }
+        let span = (s0, s1);
+        if st.ground > 0.0 {
+            shops::along(&mut w, &st, i, span, &fronts, &boards);
+            out.shops.push((a, c));
         }
-        // Gables standing on the cornice of the long salmon blocks.
-        if dress.kind == Kind::CentralSalmon && count >= 4 {
-            let mut k = 2;
-            while k < count {
-                let cx = first + k as f32 * step;
-                let p = |along: f32, up: f32| world(a.add(dir.mul(along)).add(outw.mul(0.16)), up);
-                out.solid.tri(
-                    [p(cx - step * 0.9, top + parapet), p(cx + step * 0.9, top + parapet), p(cx, top + parapet + 1.7)],
-                    world_dir(outw),
-                    trim,
-                );
-                k += 5;
-            }
+        storeys::up(&mut w, &st, i, span, &fronts, &boards, &mut out.bulges, &mut out.doors, &mut out.ghost);
+    }
+    // Down to the ground, which lies a little lower than the floors.
+    for soup in [&mut out.solid, &mut out.ghost] {
+        for p in soup.pos.iter_mut().filter(|p| p[1] == 0.0) {
+            p[1] = FOOT;
         }
     }
 
-    // Roof, under snow, and the inner face of the parapet.
-    // The roof: under snow in winter, the roof itself when the snow has gone, one of
-    // a few by building (Palette::seasonal).
-    let keys: &[&str] = if dress.kind == Kind::FarBank { &["far_roof_top", "far_roof_top_2"] } else { &["roof_top", "roof_top_2", "roof_top_3"] };
-    let key = keys[((hash01(b.id, 7000) * keys.len() as f32) as usize).min(keys.len() - 1)];
-    let roof = pal.get_or(key, pal.get_or("roof_top", pal.get("snow")));
-    if dress.kind == Kind::FarBank {
-        out.solid.flat(ring, top, roof);
-    } else {
-        out.solid.flat(ring, top, roof);
-        for i in 0..n {
-            let a = ring[i];
-            let c = ring[(i + 1) % n];
-            let dir = a.sub(c).norm();
-            if a.dist(c) < 0.3 {
-                continue;
-            }
-            // Seen from inside the roof: the wall's back.
-            let inw = dir.right();
-            out.solid.quad(
-                [world(c, top), world(a, top), world(a, top + parapet), world(c, top + parapet)],
-                world_dir(inw),
-                pal.get("parapet"),
-            );
-        }
-    }
+    roofs::over(&mut out, &st, ring);
 
     // A crown on one corner: the red cone of the salmon blocks, the green dome of the red ones.
     // The drum is turned with the wall and the facets of the cone face the walls, so neither
@@ -357,19 +368,23 @@ pub fn build(b: &Building, dress: Dress, pal: &Palette) -> Built {
     if let Some(((centre, yaw), w, h)) = place {
         let drum = 2.3;
         let mut c = Soup::default();
+        c.pen(Surface::Plaster, 0.0, 0.4);
         match dress.kind {
             Kind::CentralBaroque => {
-                c.boxed(centre, top, [w, h, w], yaw, trim);
+                c.boxed(centre, top, [w, h, w], yaw, st.trim);
+                c.pen(Surface::Steel, 0.35, 0.5);
                 c.cone_turned(centre, top + h, drum * 1.05, 2.6, 12, yaw + std::f32::consts::PI / 12.0, pal.get("dome_green"));
                 c.cone_turned(centre, top + h + 2.0, 0.25, 1.6, 6, yaw + std::f32::consts::PI / 6.0, pal.get("dome_green"));
             }
             _ => {
-                c.boxed(centre, top, [w, h, w], yaw, band);
+                c.boxed(centre, top, [w, h, w], yaw, st.band);
+                c.pen(Surface::Steel, 0.35, 0.5);
                 c.cone_turned(centre, top + h, drum * 1.05, 5.2, 8, yaw + std::f32::consts::PI / 8.0, pal.get("spire_red"));
             }
         }
         out.crown = c.triangle_list();
         out.solid.append(&c);
+        out.ghost.append(&c);
     }
     out
 }

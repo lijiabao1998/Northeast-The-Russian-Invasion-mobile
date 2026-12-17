@@ -36,7 +36,7 @@ from mathutils.bvhtree import BVHTree  # noqa: E402
 import kit  # noqa: E402
 import surfaces  # noqa: E402
 
-FAMILIES = ['russian_tanks', 'russian_light', 'chinese', 'wheeled', 'civil', 'weapons', 'people', 'street']
+FAMILIES = ['russian_tanks', 'russian_light', 'chinese', 'wheeled', 'civil', 'weapons', 'people', 'street', 'landmarks']
 
 
 def models():
@@ -331,6 +331,7 @@ def bake(low, model, groups, size, samples, reach):
     images = {}
     for stage in ('colour', 'mask'):
         img = bpy.data.images.new(f'bake.{stage}', size, size, alpha=False, float_buffer=True, is_data=True)
+        img.pixels.foreach_set(np.full(size * size * 4, BARE, dtype=np.float32))
         images[stage] = img
     # One low object for each group, sharing the layout.
     lows = []
@@ -368,7 +369,7 @@ def bake(low, model, groups, size, samples, reach):
             lows[gi].select_set(True)
             lows[gi].hide_render = False
             bpy.context.view_layer.objects.active = lows[gi]
-            bpy.ops.object.bake(type='EMIT', use_selected_to_active=True, cage_extrusion=reach, max_ray_distance=reach * 2.2, margin=max(3, size // 170), margin_type='EXTEND', use_clear=False)
+            bpy.ops.object.bake(type='EMIT', use_selected_to_active=True, cage_extrusion=reach, max_ray_distance=reach * 2.2, margin=0, use_clear=False)
             lows[gi].hide_render = True
         bpy.data.objects.remove(high)
     for ob in lows:
@@ -377,9 +378,34 @@ def bake(low, model, groups, size, samples, reach):
     for stage, img in images.items():
         px = np.empty(size * size * 4, dtype=np.float32)
         img.pixels.foreach_get(px)
-        out[stage] = px.reshape(size, size, 4)[..., :3].copy()
+        out[stage] = fill_bare(px.reshape(size, size, 4)[..., :3].copy(), max(4, size // 128))
         bpy.data.images.remove(img)
     return out
+
+
+# What a pixel holds before anything is baked on it.
+BARE = -9.0
+
+
+def fill_bare(px, reach):
+    """Carry the colour at the edge of every piece a few pixels over the bare ground
+    between them. Over nothing else: groups share the picture, and a margin laid by
+    each bake ran white snow into the shapes next to it."""
+    bare = px[..., 0] < -1.0
+    px[bare] = 0.0
+    for _ in range(reach):
+        if not bare.any():
+            break
+        full = (~bare).astype(np.float32)
+        total = np.zeros_like(px)
+        count = np.zeros(bare.shape, dtype=np.float32)
+        for dy, dx in ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+            total += np.roll(px * full[..., None], (dy, dx), (0, 1))
+            count += np.roll(full, (dy, dx), (0, 1))
+        near = bare & (count > 0)
+        px[near] = total[near] / count[near][:, None]
+        bare = bare & ~near
+    return px
 
 
 def to_srgb(a):
@@ -547,7 +573,9 @@ def look(name, low, groups, pics, path, model, quick, snow=True):
     sc.cycles.use_denoising = True
     sc.render.resolution_x, sc.render.resolution_y = 1000, 680
     sc.view_settings.view_transform = 'AgX'
-    cam.data.ortho_scale = span * 0.98
+    # Wide enough for something long, high enough for something tall.
+    tall = (hi[2] - lo[2]) * math.cos(math.radians(36)) + math.hypot(hi[0] - lo[0], hi[1] - lo[1]) * math.sin(math.radians(36))
+    cam.data.ortho_scale = max(span * 0.98, tall * 1.05 * 1000 / 680) if tall > span * 0.75 else span * 0.98
     tiles = []
     for az in (35, 215, 125, 300):
         a = math.radians(az)

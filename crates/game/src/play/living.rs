@@ -1,6 +1,7 @@
 //! Physical accents over authoritative state. Nothing here ticks the world.
 use super::{
     driver::Spring,
+    seasons::PINE,
     snow::{spot, Surface},
     PlayState,
 };
@@ -9,8 +10,9 @@ use sim::{
     figure::{rig, AnimState, Frame, Pose},
     geom::{hash01, P2},
     look::{Rgb, SnowCover},
-    soup::{world, Soup},
+    soup::{linear, world, Soup},
     street::Front,
+    surface::{Pen, Surface as Made},
     survival::{Weather, WorldSim},
 };
 
@@ -271,95 +273,147 @@ pub(super) const FROST: Rgb = Rgb {
     b: 0.86,
 };
 
+/// Something small and round in a box of its kind: an apple, a frozen pear, a lump of coal.
+fn round(g: &mut Soup, at: P2, foot: f32, r: f32, colour: Rgb) {
+    const SIDES: u32 = 6;
+    let (first, c, uv) = (g.pos.len() as u32, linear(colour), g.pen.uv());
+    for (up, out) in [(0.0f32, 1.0f32), (0.69, 0.72)] {
+        for k in 0..SIDES {
+            let a = k as f32 / SIDES as f32 * std::f32::consts::TAU;
+            let d = P2::new(a.cos(), a.sin());
+            g.pos.push(world(at.add(d.mul(r * out)), foot + r * up));
+            g.nor.push([d.x * out, up, -d.y * out]);
+        }
+    }
+    g.pos.push(world(at, foot + r));
+    g.nor.push([0.0, 1.0, 0.0]);
+    g.col.resize(g.pos.len(), c);
+    g.uv.resize(g.pos.len(), uv);
+    for k in 0..SIDES {
+        let (i, j) = (first + k, first + (k + 1) % SIDES);
+        g.idx.extend([i, j, j + SIDES, i, j + SIDES, i + SIDES, i + SIDES, j + SIDES, first + 2 * SIDES]);
+    }
+}
+
+/// Something flat that lies on the ground.
+pub(super) fn sheet(g: &mut Soup, at: P2, up: f32, size: [f32; 2], yaw: f32, colour: Rgb) {
+    let (u, v) = (P2::new(yaw.cos(), yaw.sin()), P2::new(-yaw.sin(), yaw.cos()));
+    let ring = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(a, b): (f32, f32)| at.add(u.mul(a * size[0])).add(v.mul(b * size[1])));
+    g.flat(&ring, up, colour);
+}
+
 /// Derive the same small diorama even if intermediate days were slept through.
 fn goods(g: &mut Soup, at: P2, dir: P2, base: f32, f: Front, i: usize, winter: bool) {
     let key = i as i64;
+    let h = |n: u32| hash01(key, n);
     let yaw = dir.y.atan2(dir.x);
     let pt = |x: f32, z: f32| at.add(dir.mul(x)).add(dir.right().mul(z));
-    let mut block = |x, z, h, size, c| g.boxed(pt(x, z), base + h, size, yaw, c);
-    let stack = f.layers(i);
-    // Produce crates with cross battens. A searched shop has empty boxes
-    // and loose wrapping. No loot or pathing state is created by the art.
-    for j in 0..2 {
-        let x = j as f32 * 0.79;
-        let z = if j == 1 { 0.12 } else { 0. };
-        let bottom = if f.searched { 0.025 } else { 0.19 };
-        block(x, z, 0., [0.74, bottom, 0.58], WOOD);
-        for side in [-1., 1.] {
-            block(x, z + side * 0.265, 0.06, [0.73, 0.24, 0.043], OAK);
-            block(x + side * 0.342, z, 0.06, [0.048, 0.24, 0.55], OAK);
-            block(x + side * 0.216, z + 0.30, 0.04, [0.072, 0.28, 0.048], WOOD);
+    let lies = if winter { 1.0 } else { 0.0 };
+    // Boards lie along, snow on whatever faces up.
+    let boards = Pen { turn: 64, ..Pen::new(Made::Wood, 0.45 * lies, 0.45) };
+    // What is for sale is wiped off now and then.
+    let wares = Pen::new(Made::Plain, 0.16 * lies, 0.0);
+    let drift = Pen::new(Made::Snow, 1.0, 0.2);
+    let stack = f.layers(i) as u32;
+    // Two boxes of slats, open at the top. A searched shop has empty ones and loose
+    // wrapping. No loot or pathing state is created by the art.
+    for j in 0..2u32 {
+        let mid = pt(j as f32 * 0.79, if j == 1 { 0.12 } else { 0. });
+        let tilt = yaw + 0.09 * (h(20 + j) - 0.5);
+        let way = P2::new(tilt.cos(), tilt.sin());
+        let on = |u: f32, v: f32| mid.add(way.mul(u)).add(way.right().mul(v));
+        g.pen = boards;
+        g.boxed(mid, base + 0.02, [0.70, 0.03, 0.54], tilt, WOOD);
+        for (u, v) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+            g.boxed(on(u * 0.335, v * 0.255), base, [0.05, 0.29, 0.05], tilt, WOOD);
         }
-        if !f.searched {
-            for n in 0..3 {
-                let col = if f.outage {
-                    COAL
-                } else if (i + j) % 2 == 0 {
-                    RED
-                } else {
-                    PAPER
-                };
-                block(
-                    x - 0.21 + n as f32 * 0.21,
-                    z,
-                    0.17,
-                    [0.195, 0.18 + hash01(key, n + 51) * 0.17, 0.41],
-                    col,
-                );
-            }
+        for n in 0..4u32 {
+            let (hand, up) = ((n % 2) as f32 * 2. - 1., base + 0.05 + (n / 2) as f32 * 0.125);
+            let tone = |k: u32| OAK.mix(WOOD, 0.55 * h(100 + j * 16 + n * 2 + k));
+            g.boxed(on(0., hand * 0.287), up, [0.74, 0.095, 0.022], tilt, tone(0));
+            g.boxed(on(hand * 0.363, 0.), up, [0.022, 0.095, 0.55], tilt, tone(1));
         }
         if winter && stack > 0 {
-            block(x, z - 0.26, 0.30, [0.73, 0.054, 0.085], FROST);
+            g.pen = drift;
+            g.block(on(0., -0.287), base + 0.27, [0.75, 0.022 + 0.008 * stack as f32, 0.05], tilt, 0.012, FROST);
+        }
+        if f.searched {
+            continue;
+        }
+        // What is sold out here in the cold, heaped a little: red haws, cabbages,
+        // tangerines, frozen pears. When the power is out it is coal.
+        let (ware, r) = match (i + j as usize) % 4 {
+            _ if f.outage => (COAL, 0.074),
+            0 => (RED, 0.062),
+            1 => (PAPER.mix(PINE, 0.35), 0.108),
+            2 => (RED.mix(OAK, 0.55), 0.060),
+            _ => (COAL.mix(WOOD, 0.45), 0.066),
+        };
+        g.pen = wares;
+        g.boxed(mid, base + 0.05, [0.68, 0.155, 0.52], tilt, ware.mix(COAL, 0.55));
+        let (m, n) = ((0.66 / (2. * r)) as u32, (0.50 / (2. * r)) as u32);
+        for k in 0..m * n {
+            let s = |q: u32| h(1000 + j * 512 + k * 8 + q);
+            let place = |k: u32, m: u32| (k as f32 + 0.5) / m as f32 * 2. - 1.;
+            let (u, v) = (place(k % m, m), place(k / m, n));
+            let p = on(u * 0.33 + (s(0) - 0.5) * r * 0.6, v * 0.25 + (s(1) - 0.5) * r * 0.6);
+            let foot = base + 0.18 + 0.075 * (1. - 0.5 * (u * u + v * v)) + 0.02 * s(2);
+            let bruise = if s(4) < 0.5 { WOOD } else { PAPER };
+            round(g, p, foot, r * (0.88 + 0.22 * s(3)), ware.mix(bruise, 0.24 * s(5)));
         }
     }
     if f.displaced {
-        // Makeshift canvas cover and wooden supports.
-        for x in [-0.34, 1.13] {
-            block(x, -0.24, 0., [0.07, 1.21, 0.07], WOOD);
+        // Canvas over it on four sticks, from the wall down towards the street.
+        let (back, front) = (base + 1.36, base + 1.12);
+        g.pen = Pen::new(Made::Wood, 0., 0.5);
+        for (x, z, up) in [(-0.36, -0.46, back), (1.16, -0.46, back), (-0.36, 0.44, front), (1.16, 0.44, front)] {
+            g.boxed(pt(x, z), base, [0.055, up - base, 0.055], yaw, WOOD);
         }
-        block(0.40, -0.14, 1.16, [1.68, 0.08, 0.92], CYAN);
-        block(0.40, 0.31, 1.06, [1.68, 0.14, 0.057], CYAN);
-        if winter {
-            block(0.46, -0.25, 1.24, [1.45, 0.076, 0.58], FROST);
+        g.pen = Pen::new(Made::Plain, 0.80 * lies, 0.0);
+        for w in [(-0.56, back + 0.02), (-0.05, (back + front) * 0.5 - 0.035), (0.53, front + 0.01), (0.55, front - 0.14)].windows(2) {
+            let edge = |x: f32, (z, up): (f32, f32)| world(pt(x, z), up);
+            g.panel([edge(-0.48, w[1]), edge(1.28, w[1]), edge(1.28, w[0]), edge(-0.48, w[0])], CYAN);
         }
     }
     if i % 3 == 0 && !f.outage {
         // Warm drink urn. Keep the spout clear of the canopy.
-        block(-0.69, 0.13, 0., [0.43, 0.38, 0.53], WOOD);
-        block(-0.69, 0.13, 0.38, [0.31, 0.38, 0.29], CYAN);
-        block(-0.69, 0.13, 0.75, [0.34, 0.04, 0.32], PAPER);
-        block(-0.69, 0.13, 0.79, [0.09, 0.07, 0.09], COAL);
+        let (p, b) = (pt(-0.69, 0.13), base + 0.38);
+        g.pen = boards;
+        g.boxed(p, base, [0.43, 0.38, 0.50], yaw, WOOD);
+        g.pen = Pen::default();
+        g.turned(p, &[(b, 0.145), (b + 0.02, 0.157), (b + 0.34, 0.157), (b + 0.36, 0.145)], 14, CYAN);
+        g.turned(p, &[(b + 0.355, 0.166), (b + 0.38, 0.166), (b + 0.42, 0.05), (b + 0.42, 0.)], 14, PAPER);
+        g.turned(p, &[(b + 0.42, 0.026), (b + 0.455, 0.034), (b + 0.47, 0.)], 8, COAL);
     }
     if f.outage {
-        block(-0.68, 0.04, 0., [0.42, 0.53, 0.51], COAL);
-        block(-0.68, 0.04, 0.37, [0.44, 0.065, 0.53], RED);
+        // An iron stove with its ring red.
+        let p = pt(-0.68, 0.04);
+        g.pen = Pen::default();
+        g.turned(p, &[(base, 0.21), (base + 0.05, 0.235), (base + 0.44, 0.235), (base + 0.50, 0.20), (base + 0.50, 0.)], 12, COAL);
+        g.turned(p, &[(base + 0.355, 0.243), (base + 0.41, 0.243)], 12, RED);
     }
-    for n in 0..stack {
-        let h = n as f32 * 0.121;
-        block(
-            1.69,
-            0.08,
-            h,
-            [0.91 + hash01(key, 681 + n as u32) * 0.29, 0.117, 0.47],
-            if n % 2 == 0 { OAK } else { WOOD },
+    // Split timber against the cold, more of it as the weeks go by.
+    g.pen = boards;
+    for n in 0..stack * 3 {
+        let s = |q: u32| h(681 + n * 4 + q);
+        let row = (n % 3) as f32 - 1.;
+        g.boxed(
+            pt(1.69 + 0.10 * (s(0) - 0.5), 0.08 + row * 0.158),
+            base + (n / 3) as f32 * 0.121,
+            [0.91 + 0.22 * s(1), 0.112, 0.146],
+            yaw + 0.07 * (s(2) - 0.5),
+            OAK.mix(WOOD, s(3)),
         );
     }
     if stack > 1 && winter {
-        block(1.67, 0.07, stack as f32 * 0.121, [1.02, 0.12, 0.48], FROST);
+        g.pen = drift;
+        g.block(pt(1.67, 0.07), base + stack as f32 * 0.121, [1.04, 0.07, 0.48], yaw, 0.03, FROST);
     }
     if f.searched || f.displaced {
-        for j in 0..4 {
-            let p = pt(
-                hash01(key, 41 + j) * 1.47,
-                0.52 + hash01(key, 61 + j) * 0.64,
-            );
-            g.boxed(
-                p,
-                base + 0.008,
-                [0.19, 0.009, 0.27],
-                yaw + hash01(key, 771 + j) * 4.,
-                PAPER,
-            );
+        g.pen = Pen::default();
+        for j in 0..5u32 {
+            let p = pt(h(41 + j) * 1.47, 0.52 + h(61 + j) * 0.64);
+            sheet(g, p, base + 0.012 + j as f32 * 0.001, [0.20, 0.28], yaw + h(771 + j) * 4., PAPER);
         }
     }
 }
@@ -462,7 +516,8 @@ pub(super) fn rebuild(
                 .push((pos.sub(dir.mul(0.69)).add(dir.right().mul(0.13)), y));
         }
         goods(&mut g, pos, dir, y, f, i, snow);
-        super::seasons::verge(&mut g,&surface,pos,dir,f,i,snow);
+        let door = sim.doors[i].at.sub(pos).dot(dir);
+        super::seasons::verge(&mut g, &surface, pos, dir, door, f, i, snow);
     }
     for id in cache.chunks.drain(..) {
         commands.entity(id).despawn();
@@ -473,8 +528,8 @@ pub(super) fn rebuild(
         let entity = commands
             .spawn((
                 Goods,
-                Mesh3d(meshes.add(crate::to_mesh(&tile))),
-                MeshMaterial3d(mats.matte.clone()),
+                Mesh3d(meshes.add(crate::patina::town(&tile))),
+                MeshMaterial3d(mats.town.clone()),
                 Visibility::Inherited,
             ))
             .id();

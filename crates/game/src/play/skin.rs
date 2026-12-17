@@ -22,6 +22,7 @@ pub(crate) struct Live {
     driver: Driver,
     gesture: super::living::Gesture,
     pub(super) trail: super::snow::Trail,
+    feet: super::snow::Stride,
     /// The child that is what they carry.
     hand: Option<Entity>,
     /// The coat and the joints their mesh was last bent to.
@@ -221,7 +222,7 @@ pub(super) fn apply(
             let contact = view.driver.strike;
             root.rotation = Quat::from_rotation_y(facing + std::f32::consts::FRAC_PI_2);
             if outside {
-                root.translation.y = surface.at(at) + super::vault_hop_y(vault);
+                root.translation.y = view.feet.on(at, surface.at(at), t) + super::vault_hop_y(vault);
             }
             if local && outside && alive && !play.paused && !crate::coop::active() {
                 tape.record(super::take::Sample {

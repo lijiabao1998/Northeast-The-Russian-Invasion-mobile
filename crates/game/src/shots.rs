@@ -56,9 +56,35 @@ const WARM_UP_SECS: f32 = 10.0;
 const SETTLE: u32 = 50;
 const AFTER: u32 = 30;
 
+/// The first seconds go to putting the town on the graphics card and to building
+/// pipelines, and show nothing. At least this many seconds (NORTHEAST_SHOT_WARM), and
+/// then until no pipeline is waiting any more, which depends on the machine.
+fn warming(frames: &mut u32, time: &Time) -> bool {
+    *frames += 1;
+    let least = std::env::var("NORTHEAST_SHOT_WARM").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(WARM_UP_SECS);
+    let gone = time.elapsed_secs();
+    gone < least || *frames < 60 || (gone < 300.0 && !crate::ready::for_frames(20))
+}
+
+/// NORTHEAST_SHOT_AT=x,y,zoom,hour;x,y,zoom,hour;... : pictures (or timings) of these
+/// places instead. (NORTHEAST_SHOT_RAIN=1: all of them under rain cloud.)
+pub(crate) fn asked() -> Option<Vec<View>> {
+    let list = std::env::var("NORTHEAST_SHOT_AT").ok()?;
+    let mut views = Vec::new();
+    for (k, one) in list.split(';').filter(|s| !s.trim().is_empty()).enumerate() {
+        let n: Vec<f32> = one.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let &[x, y, zoom, hour] = n.as_slice() else {
+            warn!("NORTHEAST_SHOT_AT: {one} is not x,y,zoom,hour");
+            continue;
+        };
+        views.push(View { name: format!("at_{:02}", k + 1).leak(), at: P2::new(x, y), zoom, hour });
+    }
+    Some(views).filter(|v| !v.is_empty())
+}
+
 pub fn install(app: &mut App, dir: String) {
     let _ = std::fs::create_dir_all(&dir);
-    let views = views();
+    let views = asked().unwrap_or_else(views);
     app.insert_resource(PlanSeed { dir, views }).add_systems(Startup, retarget.after(crate::setup)).add_systems(Update, run);
 }
 
@@ -112,11 +138,7 @@ fn run(
     heihe: Res<crate::Heihe>,
 ) {
     let Some(mut plan) = plan else { return };
-    // The first seconds go to uploading some 2,600 building meshes and building pipelines, and
-    // show nothing. Counted in seconds: how many frames that takes depends on the machine.
-    *warm += 1;
-    let warm_up = std::env::var("NORTHEAST_SHOT_WARM").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(WARM_UP_SECS);
-    if time.elapsed_secs() < warm_up || *warm < 60 {
+    if warming(&mut warm, &time) {
         return;
     }
     // A picture is read back from the GPU some frames after it is asked for.
@@ -145,6 +167,7 @@ fn run(
         who.at = at;
         transform.translation = Vec3::new(at.x, 0.0, -at.y);
         clock.hour = hour;
+        clock.overcast = f32::from(u8::from(std::env::var_os("NORTHEAST_SHOT_RAIN").is_some()));
         let (eye, projection) = &mut *eye;
         eye.zoom = zoom;
         set_zoom(projection, zoom);
@@ -692,12 +715,7 @@ fn run_combat(
         return;
     };
 
-    *warm += 1;
-    let warm_up = std::env::var("NORTHEAST_SHOT_WARM")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .unwrap_or(WARM_UP_SECS);
-    if time.elapsed_secs() < warm_up || *warm < 60 {
+    if warming(&mut warm, &time) {
         return;
     }
     if !capturing.is_empty() {
@@ -805,12 +823,7 @@ fn run_menu(
     capturing: Query<(), With<Capturing>>,
 ) {
     let Some(mut plan) = plan else { return };
-    *warm += 1;
-    let warm_up = std::env::var("NORTHEAST_SHOT_WARM")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .unwrap_or(WARM_UP_SECS);
-    if time.elapsed_secs() < warm_up || *warm < 60 {
+    if warming(&mut warm, &time) {
         return;
     }
     if !capturing.is_empty() {
@@ -888,7 +901,7 @@ struct InteriorPlan {
     report: Vec<String>,
 }
 
-const INTERIOR_NAMES: [&str; 38] = [
+const INTERIOR_NAMES: [&str; 41] = [
     "01_shop_interior_lit",
     "02_blackout_ambush_indoor",
     "03_player_home_stove",
@@ -927,15 +940,26 @@ const INTERIOR_NAMES: [&str; 38] = [
     "36_townspeople",
     "37_shell_burst",
     "38_parked_cars",
+    "39_shelled_across_the_street",
+    "40_the_same_wall_in_april",
+    "41_the_same_wall_lit",
 ];
+
+/// The next picture to take, from this one on: NORTHEAST_INTERIOR_ONLY=21,24 takes only
+/// those (counted from 1).
+fn next_interior(from: usize) -> usize {
+    let only: Vec<usize> = std::env::var("NORTHEAST_INTERIOR_ONLY").ok().map_or(Vec::new(), |v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect());
+    (from..INTERIOR_NAMES.len()).find(|i| only.is_empty() || only.contains(&(i + 1))).unwrap_or(INTERIOR_NAMES.len())
+}
 
 fn retarget_interior(mut commands: Commands, seed: Option<Res<InteriorPlanSeed>>) {
     let Some(seed) = seed else { return };
     // NORTHEAST_INTERIOR_FROM=<n> starts at the n-th picture (counted from 1).
     let from = std::env::var("NORTHEAST_INTERIOR_FROM").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+    let from = next_interior(from.max(1) - 1);
     commands.insert_resource(InteriorPlan {
         dir: seed.dir.clone(),
-        index: from.clamp(1, INTERIOR_NAMES.len()) - 1,
+        index: from,
         frames: 0,
         times: Vec::new(),
         report: Vec::new(),
@@ -1339,7 +1363,7 @@ fn configure_interior_scene(
             clock.flashlight_on = sim.flashlight_on;
             (pat, if idx == 17 { 2.6 } else { 1.45 }, Vec::new())
         }
-        19..=21 => {
+        19..=21 | 38..=40 => {
             // 20: 13:10 on 20 January in your own flat after knocking through to
             // the flat next door (sim::walls): a hole you walk through in the party
             // wall, you standing in it; a crawl hole boarded over beside it; the
@@ -1349,6 +1373,13 @@ fn configure_interior_scene(
             // second one upstairs went off on the front wall (Ground::burst_short),
             // holes and soot on the shell and brick in the street.
             // 22: 13:10, in front of the party wall with the 动手 panel open.
+            // 39: the same two rounds on a block that nothing hides, from further off:
+            // the holes in a wall that is there.
+            // 40: the same wall on 20 April, 13:00: planks over one hole, plastic or
+            // boards over the windows, a hole dug to the street from within, and a flat
+            // that has burnt out.
+            // 41: the wall of 39 at 18:45 on the first evening, the windows round the holes
+            // and the lamps in the street lit.
             use sim::shot::Spot;
             use sim::walls::{self as w, Beyond, Side};
             let still = sim::survival::SimInput { clock_running: true, ..Default::default() };
@@ -1361,13 +1392,20 @@ fn configure_interior_scene(
             for i in 0..sim.interiors.len() {
                 sim.mark_swept(i);
             }
-            sim.hour = 24.0 * 3.0
+            let day = match idx {
+                39 => 93,
+                40 => 0,
+                _ => 3,
+            };
+            sim.hour = 24.0 * day as f32
                 + match idx {
                     19 => hm(16, 40),
-                    20 => hm(11, 30),
+                    20 | 38 => hm(11, 30),
+                    39 => hm(13, 0),
+                    40 => hm(18, 45),
                     _ => hm(13, 10),
                 };
-            sim.mornings = 4;
+            sim.mornings = day + 1;
             sim.squads.clear();
             sim.weather_override = Some(Weather::Clear);
             sim.weather = Weather::Clear;
@@ -1490,7 +1528,7 @@ fn configure_interior_scene(
                 face = w::outward(&sim.interiors[home], c.side);
             }
             let mut tracers = Vec::new();
-            if idx == 20 {
+            if matches!(idx, 20 | 38..=40) {
                 // Two T-72B3 125 mm HE rounds (structural damage from
                 // data/russia/forces.json) on the front of a block near yours whose
                 // street side faces the camera, on the first and second floors up
@@ -1505,9 +1543,17 @@ fn configure_interior_scene(
                     .collect();
                 blocks.sort_by(|a, b| sim.interiors[*a].origin.dist(near_home).total_cmp(&sim.interiors[*b].origin.dist(near_home)));
                 let mut target = None;
+                let view = sim::cutaway::View::from_offset(sim::cutaway::EYE_OFFSET);
+                let hidden = |at: P2| {
+                    let near = heihe.city.buildings.iter().filter(|b| b.bank == sim::city::Bank::China && b.centroid.dist(at) < 120.0);
+                    near.into_iter().any(|b| sim::cutaway::Prism::new(&b.footprint, b.height, &view).hides(at, &view, 1.0))
+                };
                 for j in blocks {
                     let intr = &sim.interiors[j];
                     let out_dir = w::outward(intr, Side::Front);
+                    if idx > 37 && hidden(intr.front_door.outside.add(out_dir.mul(7.0))) {
+                        continue;
+                    }
                     let past_j = &sim.beyond[j];
                     let hits: Vec<(P2, P2, u8)> = w::cells(intr, Side::Front)
                         .iter()
@@ -1536,8 +1582,40 @@ fn configure_interior_scene(
                         tracers.push(TracerFx { from: [street.x, 1.9, -street.y], to: [at.x, floor as f32 * sim::interior::FLOOR_H + 1.1, -at.y], friendly: false, muzzle: true, rocket: false });
                     }
                     let intr = &sim.interiors[j];
-                    pat = intr.front_door.outside.add(w::outward(intr, Side::Front).mul(3.0));
+                    pat = intr.front_door.outside.add(w::outward(intr, Side::Front).mul(if idx > 37 { 4.5 } else { 3.0 }));
                     face = w::outward(intr, Side::Front).mul(-1.0);
+                    let house = intr.building_id;
+                    if idx == 40 {
+                        tracers.clear();
+                    }
+                    if idx == 39 {
+                        tracers.clear();
+                        out.breaks.clear();
+                        let mut n = 0;
+                        for k in 0..sim.interiors.len() {
+                            if sim.interiors[k].building_id != house || sim.interiors[k].kind == InteriorKind::BasementShelter {
+                                continue;
+                            }
+                            for win in &mut sim.interiors[k].windows {
+                                (win.broken, win.film, win.boarded) = [(true, true, false), (true, false, true), (true, false, false), (false, false, false)][n % 4];
+                                n += 1;
+                            }
+                            if k != j {
+                                // Between the door and the windows, if there is wall there.
+                                let dug = w::cells(&sim.interiors[k], Side::Front).last().map(|c| c.i);
+                                let past_k = sim.beyond[k].clone();
+                                for _ in 0..2 {
+                                    dug.and_then(|i| w::knock(&mut sim.interiors[k], Some(&past_k), 0, Side::Front, i));
+                                }
+                            }
+                            for s in sim.interiors[k].scars.iter_mut().filter(|s| s.floor == 1 && s.open > 0) {
+                                s.plugged = true;
+                            }
+                        }
+                        if let Some(f) = sim.interiors[j].floors.last_mut() {
+                            f.fire = sim::fire::Fire::Burnt;
+                        }
+                    }
                 }
                 breaks.extend(out.breaks);
                 sim.body = sim::survival::Body::default();
@@ -1548,10 +1626,12 @@ fn configure_interior_scene(
             sim.inv.nails = 30;
             sim.player_at = pat;
             sim.player_floor = 0;
+            // The tick above was at dawn: the power was still on at 18:45 the evening before.
+            sim.blackout &= idx != 40;
             sim.tick(&heihe.city, &heihe.ground, forces, &still, 0.05);
             sim.player_at = pat;
             sim.player_floor = 0;
-            if idx == 20 {
+            if matches!(idx, 20 | 38..=40) {
                 sim.active_interior = None;
                 sim.cutaway_interior = None;
             } else {
@@ -1570,7 +1650,7 @@ fn configure_interior_scene(
             clock.blackout = sim.blackout;
             clock.fog = 0.0;
             clock.flashlight_on = sim.flashlight_on;
-            (pat, match idx { 19 => 2.3, 20 => 2.3, _ => 1.45 }, tracers)
+            (pat, match idx { 19 | 20 => 2.3, 38..=40 => 1.8, _ => 1.45 }, tracers)
         }
         16 => {
             // 17: 11:20 on 27 January, the eleventh day, one floor up in your own
@@ -1892,12 +1972,7 @@ fn run_interior(
         return;
     };
 
-    *warm += 1;
-    let warm_up = std::env::var("NORTHEAST_SHOT_WARM")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .unwrap_or(WARM_UP_SECS);
-    if time.elapsed_secs() < warm_up || *warm < 60 {
+    if warming(&mut warm, &time) {
         return;
     }
     if !capturing.is_empty() {
@@ -1921,6 +1996,7 @@ fn run_interior(
         let mut aim = None;
         pending_bursts.clear();
         let (pat, zoom, tracers) = configure_interior_scene(plan.index, &heihe, &play.forces, &mut play.sim, &mut clock, &mut thrown, &mut aim, &mut pending_bursts);
+        clock.overcast = crate::play::overcast(play.sim.weather);
         play.cursor_world = aim.map(|a| a.at);
         play.aim_h = aim.and_then(|a| a.h);
         play.aim_vehicle = aim.and_then(|a| a.vehicle);
@@ -1985,6 +2061,6 @@ fn run_interior(
     plan.frames += 1;
     if plan.frames > SETTLE + AFTER {
         plan.frames = 0;
-        plan.index += 1;
+        plan.index = next_interior(plan.index + 1);
     }
 }

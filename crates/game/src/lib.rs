@@ -20,9 +20,11 @@ mod map_ui;
 mod menu_ui;
 pub mod perf;
 mod play;
+mod ready;
 mod shots;
 mod sky;
 mod patina;
+mod surface;
 mod film;
 pub mod touch;
 
@@ -33,6 +35,7 @@ use bevy::{
     mesh::Indices,
     prelude::*,
     render::render_resource::PrimitiveTopology,
+    tasks::{block_on, poll_once, AsyncComputeTaskPool, Task},
 };
 use sim::{city::City, geom::P2, look::Palette, soup::Soup, walk::Ground};
 
@@ -71,26 +74,19 @@ pub struct Eye {
 #[derive(Component)]
 struct ClockText;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Part {
-    Solid,
-    Window,
-}
-
-/// A piece of a building that is cut away when the building hides you.
+/// A building, which is cut away when it hides you.
 #[derive(Component)]
 struct Cut {
     /// The building up to its parapet, and its crown if it has one (sim::cutaway::Occluder).
     block: usize,
     building_id: i64,
-    part: Part,
     hidden: bool,
     peeled: bool,
-    /// The building's own mesh, and the same shape in plain white that is drawn as
-    /// glass while it hides you (made the first time it does). Glass tinted by the
-    /// building's own colours turned dark once the roofs lost their snow.
-    own_mesh: Option<Handle<Mesh>>,
-    glass_mesh: Option<Handle<Mesh>>,
+    /// The pale outline drawn in its place, made the first time it hides you
+    /// (sim::facade::Built::ghost).
+    ghost: Option<Entity>,
+    /// What is left of it on the ground, made when it first goes (sim::scene::plan).
+    plan: Option<Entity>,
 }
 
 /// The speck that keeps the cut-away's shader built (see setup).
@@ -105,11 +101,11 @@ struct TownMesh;
 /// The materials the town is drawn with, kept to draw it again.
 #[derive(Resource)]
 struct TownMaterials {
-    masonry: Handle<StandardMaterial>,
+    /// Walls, roofs, streets, snow banks and what stands in them (`surface`).
+    town: Handle<surface::TownMaterial>,
     matte: Handle<StandardMaterial>,
     /// Leaves are seen from both sides.
     leafy: Handle<StandardMaterial>,
-    snowy: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
     window_glow: Handle<StandardMaterial>,
     lamp_glow: Handle<StandardMaterial>,
@@ -119,40 +115,47 @@ struct TownMaterials {
 #[derive(Resource)]
 pub struct SeasonShown(pub sim::look::Season);
 
-/// The materials buildings are drawn with, for --bench to draw them merged.
+/// The plain materials, for whatever else is drawn in the town.
 #[derive(Resource)]
 struct Mats {
     matte: Handle<StandardMaterial>,
     glass: Handle<StandardMaterial>,
-    glow: Handle<StandardMaterial>,
+    /// What the town itself is drawn with: for what stands in the street with it.
+    town: Handle<surface::TownMaterial>,
 }
 
 #[derive(Resource)]
 struct Cutaway {
     view: sim::cutaway::View,
-    solid: Handle<StandardMaterial>,
     ghost: Handle<StandardMaterial>,
 }
 
-// Replaced atomically with the town, including on a season change. All
-// parts of a building share one visibility result at the current footprint.
+// Replaced atomically with the town, including on a season change.
 #[derive(Resource, Default)]
 struct TownCuts {
     blocks: Vec<(sim::cutaway::Occluder, bool)>,
+    /// What stands in for each building, until it is first needed.
+    ghosts: Vec<Soup>,
+    /// Where one comes out of each.
+    doors: Vec<Vec<(P2, P2)>>,
     last: Option<(f32, f32, bool, Option<i64>)>,
 }
 
 /// Buildings between the camera and you turn to glass; enterable buildings peel completely off.
 fn cut_away(
+    mut commands: Commands,
     eye: Single<&Eye>,
     cutaway: Option<Res<Cutaway>>,
     cache: Option<ResMut<TownCuts>>,
     play: Option<Res<play::PlayState>>,
     player: Single<&Player>,
+    (heihe, mats): (Option<Res<Heihe>>, Option<Res<Mats>>),
     mut meshes: ResMut<Assets<Mesh>>,
-    mut parts: Query<(&mut Cut, &mut MeshMaterial3d<StandardMaterial>, &mut Mesh3d, &mut Visibility)>,
+    mut parts: Query<(&mut Cut, &mut Visibility)>,
+    mut ghosts: Query<&mut Visibility, Without<Cut>>,
 ) {
     let (Some(cutaway), Some(mut cache)) = (cutaway, cache) else { return };
+    let cache = &mut *cache;
     let peel_bid = play
         .as_deref()
         .and_then(|p| p.sim.cutaway_interior.and_then(|i| p.sim.interiors.get(i)).map(|it| it.building_id));
@@ -177,7 +180,8 @@ fn cut_away(
     if !changed {
         return;
     }
-    for (mut cut, mut material, mut mesh, mut visibility) in &mut parts {
+    let seen = |on: bool| if on { Visibility::Inherited } else { Visibility::Hidden };
+    for (mut cut, mut visibility) in &mut parts {
         let hide = cache.blocks[cut.block].1;
         let peel = peel_bid == Some(cut.building_id);
         if hide == cut.hidden && peel == cut.peeled {
@@ -185,36 +189,36 @@ fn cut_away(
         }
         cut.hidden = hide;
         cut.peeled = peel;
-        if peel {
-            *visibility = Visibility::Hidden;
-        } else {
-            match cut.part {
-                Part::Solid => {
-                    *visibility = Visibility::Inherited;
-                    if hide && cut.glass_mesh.is_none() {
-                        let white = meshes.get(&mesh.0).map(|m| {
-                            let mut w = m.clone();
-                            if let Some(bevy::mesh::VertexAttributeValues::Float32x4(c)) = w.attribute_mut(Mesh::ATTRIBUTE_COLOR) {
-                                // Keep the pale outline but let the player read through overlapping roofs.
-                                c.iter_mut().for_each(|v| *v = [0.59, 0.70, 0.83, 0.55]);
-                            }
-                            w
-                        });
-                        if let Some(w) = white {
-                            cut.own_mesh = Some(mesh.0.clone());
-                            cut.glass_mesh = Some(meshes.add(w));
-                        }
-                    }
-                    let shape = if hide { &cut.glass_mesh } else { &cut.own_mesh };
-                    if let Some(h) = shape {
-                        mesh.0 = h.clone();
-                    }
-                    material.0 = if hide { cutaway.ghost.clone() } else { cutaway.solid.clone() };
-                }
-                Part::Window => {
-                    *visibility = if hide { Visibility::Hidden } else { Visibility::Inherited };
+        *visibility = seen(!hide && !peel);
+        let pale = hide && !peel;
+        match cut.ghost {
+            Some(ghost) => {
+                if let Ok(mut v) = ghosts.get_mut(ghost) {
+                    *v = seen(pale);
                 }
             }
+            None if pale => {
+                if let Some(shape) = cache.ghosts.get_mut(cut.block).map(std::mem::take).filter(|s| s.triangles() > 0) {
+                    cut.ghost = Some(commands.spawn((Mesh3d(meshes.add(patina::pale(&shape))), MeshMaterial3d(cutaway.ghost.clone()), Visibility::Inherited, TownMesh)).id());
+                }
+            }
+            None => {}
+        }
+        match cut.plan {
+            Some(plan) => {
+                if let Ok(mut v) = ghosts.get_mut(plan) {
+                    *v = seen(hide || peel);
+                }
+            }
+            None if hide || peel => {
+                let (Some(heihe), Some(mats)) = (heihe.as_deref(), mats.as_deref()) else { continue };
+                let Some(b) = heihe.city.buildings.iter().find(|b| b.id == cut.building_id) else { continue };
+                let rooms: Vec<_> = play.as_deref().map_or(&[][..], |p| &p.sim.interiors).iter().filter(|r| r.building_id == b.id).collect();
+                let doors = cache.doors.get(cut.block).map_or(&[][..], Vec::as_slice);
+                let plan = sim::scene::plan(&b.footprint, doors, &rooms, b.id, &heihe.palette);
+                cut.plan = Some(commands.spawn((Mesh3d(meshes.add(patina::town(&plan))), MeshMaterial3d(mats.town.clone()), Visibility::Inherited, TownMesh)).id());
+            }
+            None => {}
         }
     }
 }
@@ -322,6 +326,8 @@ pub fn run() {
         // A hidden window may count as unfocused, which would hold it to 60 updates a second.
         app.insert_resource(bevy::winit::WinitSettings::continuous());
     }
+    surface::install(&mut app);
+    ready::install(&mut app);
     audio::install(&mut app, interactive);
     play::install(&mut app, interactive, combat_dir.is_some() || interior_dir.is_some());
     map_ui::install(&mut app, interactive || combat_dir.is_some() || interior_dir.is_some(), interactive);
@@ -364,6 +370,7 @@ pub fn setup(
     gfx: Res<graphics::Graphics>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut town_materials: ResMut<Assets<surface::TownMaterial>>,
     mut images: ResMut<Assets<Image>>,
     assets: Res<AssetServer>,
     clock: Res<Clock>,
@@ -371,13 +378,14 @@ pub fn setup(
     can: Option<Res<bevy::image::CompressedImageFormatSupport>>,
 ) {
     let season = sim::look::Season::at(clock.hour);
-    let scene = sim::scene::build(&heihe.city, &heihe.palette.seasonal(&season));
+    let drawn = Drawn::of(&heihe.city, &heihe.palette, season);
 
     let matte = materials.add(StandardMaterial { perceptual_roughness: 0.92, reflectance: 0.18, ..default() });
     let leafy = materials.add(StandardMaterial { perceptual_roughness: 0.92, reflectance: 0.18, cull_mode: None, ..default() });
-    let crust = images.add(patina::crust(0.83));
-    let masonry = materials.add(StandardMaterial { base_color_texture: Some(images.add(patina::crust(0.42))), perceptual_roughness: 0.9, reflectance: 0.20, ..default() });
-    let snowy = materials.add(StandardMaterial { base_color_texture: Some(crust), perceptual_roughness: 0.77, reflectance: 0.3, ..default() });
+    let packing = can.map(|c| play::blocks::Packing::of(c.0)).unwrap_or_default();
+    info!("pictures: {packing:?}");
+    let (walls, coming) = surface::setup(&heihe.palette, &season, !interactive.play, packing, &mut town_materials, &mut images);
+    commands.insert_resource(coming);
     let glass = materials.add(StandardMaterial { perceptual_roughness: 0.18, reflectance: 0.6, ..default() });
     // Their light is in real units, so the camera's exposure must apply to it:
     // a lit window is invisible at noon and bright at night, as it is.
@@ -399,42 +407,36 @@ pub fn setup(
     });
     let view = sim::cutaway::View::from_offset(EYE_OFFSET.to_array());
     let town = TownMaterials {
-        masonry: masonry.clone(),
+        town: walls.clone(),
         matte: matte.clone(),
         leafy,
-        snowy,
         glass: glass.clone(),
         window_glow: window_glow.clone(),
         lamp_glow: lamp_glow.clone(),
     };
-    let surface = play::snow::Surface::bake(&scene.ground);
-    spawn_town(&mut commands, &scene, &season, &surface, &mut meshes, &town);
-    let packing = can.map(|c| play::blocks::Packing::of(c.0)).unwrap_or_default();
-    info!("model pictures: {packing:?}");
     let mut models = play::models::Models::load(&mut meshes, &mut materials, !interactive.play, packing);
-    play::models::park(&mut commands, &scene.stands, &surface, &mut models, &mut materials, season.snow != sim::look::SnowCover::None, TownMesh);
-    commands.insert_resource(surface);
-    commands.insert_resource(models);
-    commands.insert_resource(town);
-    commands.insert_resource(SeasonShown(season));
-    // A speck of the cut-away material that is always on screen, so its shader is built at the
-    // start. Otherwise the first time a building is cut away the whole frame comes out empty.
-    // Made by to_mesh like every building, so it has the same vertex layout and the
-    // pipeline built for it is the one a cut-away building uses.
-    let mut dot = Soup::default();
-    dot.boxed(P2::new(0.0, 0.0), 0.0, [0.02, 0.02, 0.02], 0.0, sim::look::Rgb { r: 1.0, g: 1.0, b: 1.0 });
-    let speck = commands.spawn((Mesh3d(meshes.add(to_mesh(&dot))), MeshMaterial3d(ghost.clone()), Transform::from_xyz(0.0, 0.01, 0.0), Speck)).id();
-    commands.insert_resource(Cutaway { view, solid: masonry, ghost });
-    commands.insert_resource(Mats { matte: matte.clone(), glass: glass.clone(), glow: window_glow.clone() });
-    commands.insert_resource(sky::GlowMaterials { lamps: lamp_glow, windows: window_glow.clone() });
-
     let sodium = heihe.palette.get("lamp_sodium");
     // One light per lamp head, or one per post as bright as its heads together.
     let lights: Vec<([f32; 3], f32)> = if gfx.lamp_per_head {
-        scene.lamp_heads.iter().map(|h| (*h, 1.0)).collect()
+        drawn.scene.lamp_heads.iter().map(|h| (*h, 1.0)).collect()
     } else {
-        scene.lamp_posts.iter().map(|(at, heads)| (*at, *heads as f32)).collect()
+        drawn.scene.lamp_posts.iter().map(|(at, heads)| (*at, *heads as f32)).collect()
     };
+    boards::spawn(&mut commands, &drawn.scene.boards, &mut meshes, &mut materials, &mut images);
+    put_up(&mut commands, drawn, &mut meshes, &mut materials, &mut models, &town);
+    commands.insert_resource(models);
+    commands.insert_resource(town);
+    // A speck of the cut-away material that is always on screen, so its shader is built at the
+    // start. Otherwise the first time a building is cut away the whole frame comes out empty.
+    // Made by patina::pale like their outlines, so it has the same vertex layout and the
+    // pipeline built for it is the one a cut-away building uses.
+    let mut dot = Soup::default();
+    dot.boxed(P2::new(0.0, 0.0), 0.0, [0.02, 0.02, 0.02], 0.0, sim::look::Rgb { r: 1.0, g: 1.0, b: 1.0 });
+    let speck = commands.spawn((Mesh3d(meshes.add(patina::pale(&dot))), MeshMaterial3d(ghost.clone()), Transform::from_xyz(0.0, 0.01, 0.0), Speck)).id();
+    commands.insert_resource(Cutaway { view, ghost });
+    commands.insert_resource(Mats { matte: matte.clone(), glass: glass.clone(), town: walls });
+    commands.insert_resource(sky::GlowMaterials { lamps: lamp_glow, windows: window_glow.clone() });
+
     for (head, heads) in &lights {
         commands.spawn((
             // A 250 W sodium lamp gives about 28,000 lumens. sky::apply shows the lights after dark.
@@ -451,8 +453,6 @@ pub fn setup(
             sky::StreetLamp,
         ));
     }
-
-    boards::spawn(&mut commands, &scene.boards, &mut meshes, &mut materials, &mut images);
 
     // Their body comes with play::skin::setup.
     let spawn = heihe.city.spawn;
@@ -504,77 +504,88 @@ pub fn setup(
     ));
 }
 
-/// The town's meshes: the ground, the far bank, the Chinese bank one building at a
-/// time (so the one in front of you can be cut away), the street furniture, the
-/// windows and the lamp heads. The lamps' lights and the signboards stand where they
-/// stand whatever the season, so they are not here.
-fn spawn_town(
+/// The town of one season, drawn and not yet put up. Drawing it takes a second or two,
+/// so when the season turns that is done on another thread while the old town stands.
+struct Drawn {
+    season: sim::look::Season,
+    scene: sim::scene::Scene,
+    surface: play::snow::Surface,
+    /// The ground in tiles, the far bank, the street furniture.
+    streets: Vec<Mesh>,
+    /// The Chinese bank one building at a time, so the one in front of you can be cut away.
+    blocks: Vec<Mesh>,
+    trees: Vec<Mesh>,
+    lamps: Vec<Mesh>,
+    cuts: TownCuts,
+    fronts: facade::Fronts,
+}
+
+impl Drawn {
+    fn of(city: &City, palette: &Palette, season: sim::look::Season) -> Drawn {
+        let mut scene = sim::scene::build(city, &palette.seasonal(&season));
+        let view = sim::cutaway::View::from_offset(EYE_OFFSET.to_array());
+        let town = |soups: &[Soup]| -> Vec<Mesh> { soups.iter().map(patina::town).collect() };
+        let mut streets = town(&patina::tiles(&scene.ground));
+        streets.extend(town(&patina::tiles(&scene.heaps)));
+        streets.push(patina::town(&scene.buildings));
+        streets.extend(town(&scene.props.chunks(54.0)));
+        Drawn {
+            season,
+            surface: play::snow::Surface::bake(&scene.ground),
+            streets,
+            blocks: scene.blocks.iter().map(|b| patina::town(&b.solid)).collect(),
+            trees: scene.tree_shapes.iter().map(patina::plain).collect(),
+            lamps: scene.lamp_glow.chunks(120.0).iter().map(patina::plain).collect(),
+            fronts: facade::Fronts::of(&scene),
+            cuts: TownCuts {
+                // The same occluder the sim's tests check.
+                blocks: scene.blocks.iter().map(|b| (sim::cutaway::Occluder::of_block(b, &view), false)).collect(),
+                ghosts: scene.blocks.iter_mut().map(|b| std::mem::take(&mut b.ghost)).collect(),
+                doors: scene.blocks.iter_mut().map(|b| std::mem::take(&mut b.doors)).collect(),
+                last: None,
+            },
+            scene,
+        }
+    }
+}
+
+/// Put a town up: its meshes, the cars and the landmarks that stand in it, and what the
+/// game asks about it. The lamps' lights and the signboards stand where they stand
+/// whatever the season, so they are not here.
+fn put_up(
     commands: &mut Commands,
-    scene: &sim::scene::Scene,
-    season: &sim::look::Season,
-    surface: &play::snow::Surface,
+    town: Drawn,
     meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    models: &mut play::models::Models,
     m: &TownMaterials,
 ) {
-    // Snow is a little glossier than earth and grass.
-    if season.snow == sim::look::SnowCover::None {
-        commands.spawn((Mesh3d(meshes.add(patina::plain(&scene.ground))), MeshMaterial3d(m.matte.clone()), TownMesh));
-    } else {
-        for tile in patina::tiles(&scene.ground) {
-            commands.spawn((Mesh3d(meshes.add(patina::surface(&tile))), MeshMaterial3d(m.snowy.clone()), TownMesh));
-        }
+    let Drawn { season, scene, surface, streets, blocks, trees, lamps, cuts, fronts } = town;
+    for mesh in streets {
+        commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(m.town.clone()), TownMesh));
     }
-    commands.spawn((Mesh3d(meshes.add(patina::plain(&scene.buildings))), MeshMaterial3d(m.matte.clone()), TownMesh));
-    let view = sim::cutaway::View::from_offset(EYE_OFFSET.to_array());
-    let mut cuts = TownCuts::default();
-    for (index, block) in scene.blocks.iter().enumerate() {
-        // The same occluder the sim's tests check.
-        cuts.blocks.push((sim::cutaway::Occluder::of_block(block, &view), false));
+    for (index, (mesh, block)) in blocks.into_iter().zip(&scene.blocks).enumerate() {
         commands.spawn((
-            Mesh3d(meshes.add(patina::surface(&block.solid))),
-            MeshMaterial3d(m.masonry.clone()),
-            Cut { block: index, building_id: block.id, part: Part::Solid, hidden: false, peeled: false, own_mesh: None, glass_mesh: None },
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(m.town.clone()),
+            Cut { block: index, building_id: block.id, hidden: false, peeled: false, ghost: None, plan: None },
             TownMesh,
         ));
-        if block.glass.triangles() > 0 {
-            commands.spawn((
-                Mesh3d(meshes.add(patina::plain(&block.glass))),
-                MeshMaterial3d(m.glass.clone()),
-                Cut { block: index, building_id: block.id, part: Part::Window, hidden: false, peeled: false, own_mesh: None, glass_mesh: None },
-                TownMesh,
-            ));
-        }
-        if block.lit.triangles() > 0 {
-            commands.spawn((
-                Mesh3d(meshes.add(patina::plain(&block.lit))),
-                MeshMaterial3d(m.window_glow.clone()),
-                Cut { block: index, building_id: block.id, part: Part::Window, hidden: false, peeled: false, own_mesh: None, glass_mesh: None },
-                TownMesh,
-            ));
-        }
     }
-    for tile in patina::tiles(&scene.heaps) {
-        commands.spawn((Mesh3d(meshes.add(patina::surface(&tile))), MeshMaterial3d(m.snowy.clone()), TownMesh));
-    }
-    for chunk in scene.props.chunks(54.0) {
-        commands.spawn((Mesh3d(meshes.add(patina::plain(&chunk))), MeshMaterial3d(m.matte.clone()), TownMesh));
-    }
-    let shapes: Vec<_> = scene.tree_shapes.iter().map(|s| meshes.add(patina::plain(s))).collect();
+    let shapes: Vec<_> = trees.into_iter().map(|s| meshes.add(s)).collect();
     let bark = if matches!(season.foliage, sim::look::Foliage::Bare | sim::look::Foliage::Fallen) { &m.matte } else { &m.leafy };
     for t in &scene.trees {
         let at = Transform::from_xyz(t.at.x, surface.at(t.at).max(0.0), -t.at.y).with_rotation(Quat::from_rotation_y(t.yaw)).with_scale(Vec3::splat(t.scale));
         commands.spawn((Mesh3d(shapes[t.shape].clone()), MeshMaterial3d(bark.clone()), at, TownMesh));
     }
-    if scene.glass.triangles() > 0 {
-        commands.spawn((Mesh3d(meshes.add(patina::plain(&scene.glass))), MeshMaterial3d(m.glass.clone()), TownMesh));
+    for mesh in lamps {
+        commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(m.lamp_glow.clone()), TownMesh));
     }
-    if scene.lit.triangles() > 0 {
-        commands.spawn((Mesh3d(meshes.add(patina::plain(&scene.lit))), MeshMaterial3d(m.window_glow.clone()), TownMesh));
-    }
-    for chunk in scene.lamp_glow.chunks(120.0) {
-        commands.spawn((Mesh3d(meshes.add(patina::plain(&chunk))), MeshMaterial3d(m.lamp_glow.clone()), TownMesh));
-    }
+    play::models::park(commands, &scene, &surface, models, materials, season.snow != sim::look::SnowCover::None, TownMesh);
     commands.insert_resource(cuts);
+    commands.insert_resource(fronts);
+    commands.insert_resource(surface);
+    commands.insert_resource(SeasonShown(season));
 }
 
 /// When the season turns (the snow goes or comes, the river opens or freezes, the
@@ -584,28 +595,42 @@ fn season_town(
     mut commands: Commands,
     clock: Res<Clock>,
     heihe: Res<Heihe>,
-    town: Option<Res<TownMaterials>>,
-    mut shown: Option<ResMut<SeasonShown>>,
+    interactive: Res<play::Interactive>,
+    (town, shown): (Option<Res<TownMaterials>>, Option<Res<SeasonShown>>),
+    mut next: Local<Option<(sim::look::Season, std::time::Instant, Task<Drawn>)>>,
+    mut hour: Local<f32>,
     mut meshes: ResMut<Assets<Mesh>>,
     (mut models, mut materials): (ResMut<play::models::Models>, ResMut<Assets<StandardMaterial>>),
+    mut town_materials: ResMut<Assets<surface::TownMaterial>>,
     old: Query<Entity, With<TownMesh>>,
 ) {
-    let (Some(town), Some(shown)) = (town, shown.as_deref_mut()) else { return };
+    let (Some(town), Some(shown)) = (town, shown) else { return };
     let season = sim::look::Season::at(clock.hour);
+    // After a save is loaded, and for a picture, the old town has no business on the screen.
+    let wait = !interactive.play || (clock.hour - std::mem::replace(&mut *hour, clock.hour)).abs() > 6.0;
+    if next.as_ref().is_some_and(|n| n.0 != season) {
+        *next = None;
+    }
     if season == shown.0 {
         return;
     }
+    let (_, began, work) = next.get_or_insert_with(|| {
+        let (city, palette) = (heihe.city.clone(), heihe.palette.clone());
+        (season, std::time::Instant::now(), AsyncComputeTaskPool::get().spawn(async move { Drawn::of(&city, &palette, season) }))
+    });
+    let drawn = if wait { Some(block_on(&mut *work)) } else { block_on(poll_once(&mut *work)) };
+    let Some(drawn) = drawn else { return };
+    let took = began.elapsed();
+    *next = None;
     let t0 = std::time::Instant::now();
     for e in &old {
         commands.entity(e).despawn();
     }
-    let scene = sim::scene::build(&heihe.city, &heihe.palette.seasonal(&season));
-    let surface = play::snow::Surface::bake(&scene.ground);
-    spawn_town(&mut commands, &scene, &season, &surface, &mut meshes, &town);
-    play::models::park(&mut commands, &scene.stands, &surface, &mut models, &mut materials, season.snow != sim::look::SnowCover::None, TownMesh);
-    commands.insert_resource(surface);
-    info!("the town drawn again for {:?} in {:?}", season, t0.elapsed());
-    shown.0 = season;
+    put_up(&mut commands, drawn, &mut meshes, &mut materials, &mut models, &town);
+    if let Some(mut m) = town_materials.get_mut(&town.town) {
+        surface::season(&mut m, &heihe.palette, &season);
+    }
+    info!("the town drawn again for {season:?} in {took:?}, put up in {:?}", t0.elapsed());
 }
 
 fn walk(time: Res<Time>, keys: Res<ButtonInput<KeyCode>>, heihe: Res<Heihe>, mut player: Single<(&mut Player, &mut Transform)>) {

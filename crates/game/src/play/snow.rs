@@ -12,9 +12,12 @@ use std::{
 };
 
 type Cell = (i32, i32);
+/// Squares of eight metres.
 fn cell(p: P2) -> Cell {
-    ((p.x * 0.0625).floor() as i32, (p.y * 0.0625).floor() as i32)
+    ((p.x * 0.125).floor() as i32, (p.y * 0.125).floor() as i32)
 }
+/// The open ground, under everything that is laid on it.
+const FIELD: f32 = -0.06;
 #[derive(Resource, Default)]
 pub(crate) struct Surface {
     cells: HashMap<Cell, Vec<u32>>,
@@ -30,7 +33,8 @@ impl Surface {
             let points = [tri[0], tri[1], tri[2]].map(|i| s.pos[i as usize]);
             let p = points.map(|v| P2::new(v[0], -v[2]));
             let heights = points.map(|v| v[1]);
-            if heights.iter().any(|&h| h > 0.55) {
+            // Roofs of nothing one can stand on, and the field itself.
+            if heights.iter().any(|&h| h > 0.55) || heights.iter().all(|&h| h < FIELD + 0.002) {
                 continue;
             }
             let id = map.triangles.len() as u32;
@@ -52,7 +56,7 @@ impl Surface {
         map
     }
     pub fn at(&self, p: P2) -> f32 {
-        let mut h = -0.06f32;
+        let mut h = FIELD;
         for &index in self
             .cells
             .get(&cell(p))
@@ -72,6 +76,30 @@ impl Surface {
             }
         }
         h
+    }
+}
+
+/// How high a walker's feet are. A kerb or the edge of a bank of snow is taken in a
+/// stride, not at a jump.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Stride(Option<(P2, f32, f32)>);
+impl Stride {
+    /// Over ground this high at `p`, at `t` on the town's clock.
+    pub fn on(&mut self, p: P2, ground: f32, t: f32) -> f32 {
+        let y = match self.0 {
+            Some((q, y, was)) if q.dist(p) < 1.5 && (0.0..0.4).contains(&(t - was)) => {
+                let y = ground + (y - ground) * (-12.0 * (t - was)).exp();
+                if (y - ground).abs() < 0.0008 { ground } else { y }
+            }
+            // Just come, or put down somewhere else.
+            _ => ground,
+        };
+        self.0 = Some((p, y, t));
+        y
+    }
+    /// Standing on it, nothing more to come.
+    pub fn down(&self, ground: f32) -> bool {
+        self.0.is_some_and(|(_, y, _)| y == ground)
     }
 }
 

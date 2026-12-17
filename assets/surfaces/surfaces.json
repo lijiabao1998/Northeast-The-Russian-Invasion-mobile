@@ -1,0 +1,80 @@
+{
+ "_about": "Made by tools/surfaces/make.py, in the order of sim::surface::Surface. metres: how much of the world one picture covers. depth: how far its relief goes from its lowest to its highest, in metres.",
+ "surfaces": [
+  {
+   "name": "plaster",
+   "metres": 5.0,
+   "depth": 0.006
+  },
+  {
+   "name": "tile",
+   "metres": 2.4,
+   "depth": 0.004
+  },
+  {
+   "name": "brick",
+   "metres": 2.0,
+   "depth": 0.01
+  },
+  {
+   "name": "stone",
+   "metres": 3.6,
+   "depth": 0.018
+  },
+  {
+   "name": "concrete",
+   "metres": 4.0,
+   "depth": 0.008
+  },
+  {
+   "name": "felt",
+   "metres": 8.0,
+   "depth": 0.022
+  },
+  {
+   "name": "steel",
+   "metres": 4.0,
+   "depth": 0.045
+  },
+  {
+   "name": "asphalt",
+   "metres": 12.0,
+   "depth": 0.018
+  },
+  {
+   "name": "pavers",
+   "metres": 2.4,
+   "depth": 0.01
+  },
+  {
+   "name": "slabs",
+   "metres": 4.8,
+   "depth": 0.009
+  },
+  {
+   "name": "yard",
+   "metres": 12.0,
+   "depth": 0.022
+  },
+  {
+   "name": "snow",
+   "metres": 14.0,
+   "depth": 0.13
+  },
+  {
+   "name": "packed",
+   "metres": 9.0,
+   "depth": 0.035
+  },
+  {
+   "name": "grass",
+   "metres": 7.0,
+   "depth": 0.06
+  },
+  {
+   "name": "wood",
+   "metres": 2.0,
+   "depth": 0.008
+  }
+ ]
+}

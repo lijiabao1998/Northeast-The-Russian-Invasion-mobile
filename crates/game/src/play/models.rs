@@ -39,6 +39,8 @@ pub const PLAIN: Wear = Wear::Dyed(NEUTRAL, NEUTRAL);
 const NEUTRAL: [u8; 3] = [0xa0; 3];
 /// What stands at the kerb (sim::scene::Stand).
 pub const CARS: [&str; 6] = ["sedan", "suv", "van", "trike", "covered", "bins"];
+/// What there is only one or two of in the town (sim::scene::Landmark).
+pub const LANDMARKS: [&str; 6] = ["topiary", "pushkin", "bag", "mother", "goods_arch", "hovercraft"];
 /// What people put in the street, and what flies over it (tools/models/street.py).
 pub const PROPS: [&str; 17] = [
     "sandbags", "gate", "barrel", "concrete", "trench", "dugout", "wire", "quad", "fpv", "lancet", "crate", "pack", "grenade", "stall", "loose_track", "road_wheel",
@@ -109,7 +111,7 @@ impl Models {
         for name in CARS {
             out.add(name, meshes);
         }
-        for name in PROPS {
+        for name in PROPS.into_iter().chain(LANDMARKS) {
             out.add(name, meshes);
             out.paint(name, Wear::Whole, materials);
         }
@@ -222,18 +224,28 @@ pub struct Parked {
     burnt: Option<f32>,
 }
 
-/// Put out everything that stands at the kerb, its snow on it. `also` marks the
-/// entities for the next time the town is drawn.
+/// Put out everything that stands at the kerb and the landmarks, their snow on them.
+/// `also` marks the entities for the next time the town is drawn.
 pub fn park(
     commands: &mut Commands,
-    stands: &[sim::scene::Stand],
+    scene: &sim::scene::Scene,
     surface: &super::snow::Surface,
     models: &mut Models,
     materials: &mut Assets<StandardMaterial>,
     winter: bool,
     also: impl Bundle + Copy,
 ) {
-    for s in stands {
+    let turned = |dir: sim::geom::P2| Quat::from_rotation_y(dir.x.atan2(-dir.y));
+    for l in &scene.landmarks {
+        models.ask(l.model, Wear::Whole);
+        let Some((body, skin)) = models.prop(l.model, Wear::Whole) else { continue };
+        let at = Transform::from_xyz(l.at.x, l.up, -l.at.y).with_rotation(turned(l.dir));
+        commands.spawn((Mesh3d(body), MeshMaterial3d(skin.clone()), at, also));
+        if let Some(snow) = models.mesh(l.model, "snow").filter(|_| winter) {
+            commands.spawn((Mesh3d(snow.clone()), MeshMaterial3d(skin), at, also));
+        }
+    }
+    for s in &scene.stands {
         let wear = Wear::Painted([s.paint.r, s.paint.g, s.paint.b].map(|v| (v * 255.0 + 0.5) as u8));
         let skin = models.paint(s.model, wear, materials);
         models.paint(s.model, Wear::Burnt, materials);
@@ -245,7 +257,7 @@ pub fn park(
             .into_iter()
             .fold(f32::MAX, f32::min)
             .max(0.0);
-        let at = Transform::from_xyz(s.at.x, floor, -s.at.y).with_rotation(Quat::from_rotation_y(s.dir.x.atan2(-s.dir.y)));
+        let at = Transform::from_xyz(s.at.x, floor, -s.at.y).with_rotation(turned(s.dir));
         let lies = models.mesh(s.model, "snow").filter(|_| winter && s.snowed).cloned();
         let snow = lies.map(|m| commands.spawn((Mesh3d(m), MeshMaterial3d(skin.clone()), at, also)).id());
         commands.spawn((Mesh3d(body), MeshMaterial3d(skin), at, Parked { at: s.at, floor, model: s.model, wear, snow, burnt: None }, also));
@@ -305,7 +317,7 @@ pub fn supply(
             skin.asked &= matches!(wear, Wear::Dyed(..));
         }
         for (name, wear) in models.kinds.iter().flat_map(|(n, k)| k.skins.keys().map(move |w| (n.clone(), *w))).collect::<Vec<_>>() {
-            if matches!(wear, Wear::Painted(_)) {
+            if matches!(wear, Wear::Painted(_)) || LANDMARKS.contains(&name.as_str()) {
                 models.ask(&name, wear);
             }
         }
@@ -363,7 +375,9 @@ pub fn supply(
     }
 }
 
-pub(super) fn jpeg(file: &str) -> Option<(usize, Vec<u8>)> {
+/// A square picture out of assets/models (or beside it), as red, green, blue and one more
+/// byte a pixel.
+pub(crate) fn jpeg(file: &str) -> Option<(usize, Vec<u8>)> {
     let p = sim::model::path(file);
     let bytes = std::fs::read(&p).map_err(|e| warn!("{}: {e}", p.display())).ok()?;
     let img = Image::from_buffer(&bytes, ImageType::Extension("jpg"), CompressedImageFormats::NONE, true, ImageSampler::Default, RenderAssetUsages::MAIN_WORLD)
