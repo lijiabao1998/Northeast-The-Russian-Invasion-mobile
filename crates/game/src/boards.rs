@@ -67,6 +67,108 @@ fn draw_line(canvas: &mut [u8], w: usize, h: usize, fonts: &Fonts, text: &str, p
     }
 }
 
+/// The words on all the other shops' boards, in one picture: how much of each pixel is
+/// letter. town.wesl (`word`) knows where each stands in it.
+pub struct Sheet {
+    pub size: (u32, u32),
+    pub levels: u32,
+    pub data: Vec<u8>,
+}
+
+const SHEET: (usize, usize) = (1840, 2624);
+
+/// A line of them, as high as `rect` (left, top, width, height) and spread along it.
+/// Written boards have thick letters and the font's are thin: each is drawn `thick`
+/// pixels out to every side.
+fn set_line(page: &mut [u8], fonts: &Fonts, text: &str, rect: [f32; 4], thick: i32) {
+    let pick = |c: char| if fonts.latin.lookup_glyph_index(c) != 0 { &fonts.latin } else { &fonts.han };
+    let [left, top, wide, high] = rect;
+    let grown = 2.0 * thick as f32;
+    // How high the letters stand and how far they reach, at a size of 100.
+    let at = |px: f32| {
+        text.chars().fold((0.0f32, 0.0f32, 0.0f32), |(low, up, long), c| {
+            let m = pick(c).metrics(c, px);
+            (low.min(m.ymin as f32), up.max(m.ymin as f32 + m.height as f32), long + m.advance_width)
+        })
+    };
+    let (low, up, long) = at(100.0);
+    if long <= 0.0 || up <= low {
+        return;
+    }
+    let px = (100.0 * (high - grown) / (up - low)).min(100.0 * (wide - grown) / long);
+    let (low, up, long) = at(px);
+    let count = text.chars().count() as f32;
+    let gap = if count > 1.0 { ((wide * 0.94 - long) / (count - 1.0)).clamp(0.0, px * 0.55) } else { 0.0 };
+    let base = top + high * 0.5 + (up + low) * 0.5;
+    let mut pen = left + (wide - long - gap * (count - 1.0)) * 0.5;
+    for c in text.chars() {
+        let (m, shape) = pick(c).rasterize(c, px);
+        let (x0, y0) = ((pen + m.xmin as f32).round() as i32, (base - m.ymin as f32 - m.height as f32).round() as i32);
+        for (k, &on) in shape.iter().enumerate().filter(|(_, on)| **on > 0) {
+            let (x, y) = (x0 + (k % m.width) as i32, y0 + (k / m.width) as i32);
+            for dy in -thick..=thick {
+                for dx in -thick..=thick {
+                    let (x, y) = (x + dx, y + dy);
+                    if dx * dx + dy * dy <= thick * thick + 1 && x >= 0 && y >= 0 && (x as usize) < SHEET.0 && (y as usize) < SHEET.1 {
+                        let i = y as usize * SHEET.0 + x as usize;
+                        page[i] = page[i].max(on);
+                    }
+                }
+            }
+        }
+        pen += m.advance_width + gap;
+    }
+}
+
+pub fn sheet() -> Option<Sheet> {
+    use sim::facade::{DOWN, HOUSE, HOUSES, NOTICES, TRADES};
+    let fonts = fonts()?;
+    let mut page = vec![0u8; SHEET.0 * SHEET.1];
+    for (i, (zh, ru)) in TRADES.iter().enumerate() {
+        let (x, y) = ((i % 4) as f32 * 460.0, (i / 4) as f32 * 100.0);
+        let ru = ru.to_uppercase();
+        if i % 2 == 0 {
+            // Chinese over Russian.
+            set_line(&mut page, &fonts, zh, [x + 40.0, y + 5.0, 380.0, 60.0], 2);
+            set_line(&mut page, &fonts, &ru, [x + 20.0, y + 71.0, 420.0, 23.0], 1);
+        } else {
+            // Beside it.
+            set_line(&mut page, &fonts, zh, [x + 8.0, y + 12.0, 220.0, 76.0], 2);
+            set_line(&mut page, &fonts, &ru, [x + 240.0, y + 32.0, 212.0, 36.0], 1);
+        }
+        let (k, n) = (i + usize::from(DOWN) - 48, zh.chars().count() as f32);
+        let (x, y) = ((k % 16) as f32 * 115.0, 2000.0 + (k / 16) as f32 * 205.0);
+        for (j, c) in zh.chars().enumerate() {
+            let each = (197.0 / n).min(98.0);
+            set_line(&mut page, &fonts, &c.to_string(), [x + 8.0, y + 102.5 + each * (j as f32 - 0.5 * n) + 0.05 * each, 99.0, each * 0.90], 2);
+        }
+    }
+    // The numbers of the houses and the notices, one after another.
+    let (down, across) = NOTICES.split_last()?;
+    let houses = (1..=HOUSES).map(|n| format!("{n}号楼"));
+    for (k, words) in houses.chain(across.iter().map(|w| w.to_string())).enumerate() {
+        let k = usize::from(HOUSE) - 96 + k;
+        set_line(&mut page, &fonts, &words, [(k % 4) as f32 * 460.0 + 20.0, 1200.0 + (k / 4) as f32 * 100.0 + 10.0, 420.0, 80.0], 2);
+    }
+    for (j, c) in down.chars().enumerate() {
+        set_line(&mut page, &fonts, &c.to_string(), [924.0, 1904.0 + 47.0 * j as f32, 48.0, 45.0], 1);
+    }
+    let (mut data, mut now, mut levels) = (page.clone(), SHEET, 1);
+    while now.0 > 1 || now.1 > 1 {
+        let next = ((now.0 / 2).max(1), (now.1 / 2).max(1));
+        let mut half = Vec::with_capacity(next.0 * next.1);
+        for y in 0..next.1 {
+            for x in 0..next.0 {
+                let at = |dx: usize, dy: usize| u32::from(page[(y * 2 + dy).min(now.1 - 1) * now.0 + (x * 2 + dx).min(now.0 - 1)]);
+                half.push(((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8);
+            }
+        }
+        data.extend_from_slice(&half);
+        (page, now, levels) = (half, next, levels + 1);
+    }
+    Some(Sheet { size: (SHEET.0 as u32, SHEET.1 as u32), levels, data })
+}
+
 pub fn spawn(
     commands: &mut Commands,
     boards: &[Board],
@@ -165,5 +267,47 @@ pub fn spawn(
                 ..default()
             })),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every word is in its place in the sheet and none runs over into the next.
+    #[test]
+    fn the_sheet_has_every_word_in_its_place() {
+        use sim::facade::{DOWN, HOUSE, NOTICE, NOTICES};
+        let sheet = sheet().expect("no fonts");
+        let (w, h) = (sheet.size.0 as usize, sheet.size.1 as usize);
+        let full: usize = (0..sheet.levels).map(|k| (w >> k).max(1) * (h >> k).max(1)).sum();
+        assert_eq!(sheet.data.len(), full);
+        if let Ok(to) = std::env::var("NORTHEAST_LETTERS") {
+            let rgb = sheet.data[..w * h].iter().flat_map(|v| [*v; 3]).collect::<Vec<u8>>();
+            let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+            out.extend(rgb);
+            std::fs::write(to, out).unwrap();
+        }
+        let place = |code: u8| match usize::from(code) {
+            c @ 0..48 => (c % 4 * 460, c / 4 * 100, 460, 100),
+            c @ 48..96 => ((c - 48) % 16 * 115, 2000 + (c - 48) / 16 * 205, 115, 205),
+            126 => (920, 1900, 56, 100),
+            c => ((c - 96) % 4 * 460, 1200 + (c - 96) / 4 * 100, 460, 100),
+        };
+        for code in (0..48).chain(DOWN..DOWN + 48).chain(HOUSE..NOTICE + NOTICES.len() as u8) {
+            let (x0, y0, wide, high) = place(code);
+            let (mut on, mut rim) = (0usize, 0usize);
+            for y in y0..y0 + high {
+                for x in x0..x0 + wide {
+                    if sheet.data[y * w + x] > 128 {
+                        on += 1;
+                        rim += usize::from(x < x0 + 2 || x >= x0 + wide - 2 || y < y0 + 2 || y >= y0 + high - 2);
+                    }
+                }
+            }
+            let part = on as f32 / (wide * high) as f32;
+            assert!((0.03..0.6).contains(&part), "word {code}: {part} of its place is letter");
+            assert_eq!(rim, 0, "word {code} runs out of its place");
+        }
     }
 }

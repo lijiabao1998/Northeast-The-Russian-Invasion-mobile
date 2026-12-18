@@ -101,8 +101,13 @@ pub fn apply(
     ),
     glow: Option<Res<GlowMaterials>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    (cutaway, gfx, town): (Option<Res<crate::Cutaway>>, Res<crate::graphics::Graphics>, Option<Res<crate::TownMaterials>>),
-    (mut last, mut lamps_were_on, mut blackout_was, mut ghost_state, mut last_fog, mut last_cloud, mut flashlight_was): (
+    (cutaway, gfx, town, mut walls): (
+        Option<Res<crate::Cutaway>>,
+        Res<crate::graphics::Graphics>,
+        Option<Res<crate::TownMaterials>>,
+        ResMut<Assets<crate::surface::TownMaterial>>,
+    ),
+    (mut last, mut lamps_were_on, mut blackout_was, mut ghost_state, mut last_fog, mut last_cloud, mut flashlight_was, mut rained): (
         Local<f32>,
         Local<Option<bool>>,
         Local<Option<bool>>,
@@ -110,6 +115,7 @@ pub fn apply(
         Local<f32>,
         Local<f32>,
         Local<Option<bool>>,
+        Local<Option<f32>>,
     ),
 ) {
     let lamp_on = lamps_on(clock.hour) && !clock.blackout;
@@ -225,13 +231,26 @@ pub fn apply(
     // Keep the camera pipeline warm and change uniforms once per transition.
     if let Some(town) = town.as_deref() {
         let on = clock.fog >= 0.01;
-        for handle in [&town.matte, &town.masonry, &town.snowy, &town.glass, &town.window_glow, &town.lamp_glow]
+        for handle in [&town.matte, &town.leafy, &town.glass, &town.window_glow, &town.lamp_glow]
             .into_iter().chain(cutaway.as_ref().map(|c| &c.ghost))
         {
             if materials.get(handle).is_some_and(|m| m.fog_enabled != on) {
                 if let Some(mut m) = materials.get_mut(handle) {
                     m.fog_enabled = on;
                 }
+            }
+        }
+        // The streets stay wet for a while after the rain. In a few steps: every change
+        // has the whole town prepared again.
+        if cloud > 0.0 {
+            *rained = Some(clock.hour);
+        }
+        let dry = rained.map_or(f32::MAX, |at| (clock.hour - at).abs());
+        let wet = if cloud > 0.0 { 1.0 } else if dry < 0.6 { 0.6 } else if dry < 1.6 { 0.3 } else { 0.0 };
+        let now = crate::surface::Weather { power: !clock.blackout, wet, fog: on };
+        if walls.get(&town.town).is_some_and(|m| crate::surface::weather_now(m) != now) {
+            if let Some(mut m) = walls.get_mut(&town.town) {
+                crate::surface::set_weather(&mut m, now);
             }
         }
     }

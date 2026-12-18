@@ -80,7 +80,8 @@
     "roof_port_light": {"hex": "#DEDDD3", "from": "may-port-2020"},
     "roof_port_brown": {"hex": "#7E493B", "from": "may-port-2020"},
     "far_roof_red": {"hex": "#7F3A3F", "from": "boat-blag-2017"},
-    "far_roof_grey_metal": {"hex": "#5A6266", "from": "boat-blag-2017"}
+    "far_roof_grey_metal": {"hex": "#5A6266", "from": "boat-blag-2017"},
+    "barge_roof": {"hex": "#A04756", "from": "river-wheel", "note": "read in the shade, the blue of it taken out by the white wall below"}
   },
   "ground": {
     "granite_paving": {"hex": "#908E8A", "from": "central-1"},
@@ -172,6 +173,14 @@
     "bag_red": {"hex": "#B51F24", "from": "central-2"},
     "bench_wood": {"hex": "#7A5234", "from": "central-2"},
     "chimney_brick": {"hex": "#8B5A46", "from": "central-2"},
+    "chimney_yellow": {"hex": "#978D74", "from": "central-2", "note": "the lit face of the square chimney, a third lighter: the street is exposed for the evening sky"},
+    "lamp_grey": {"hex": "#AFB9C4", "from": "pushkin", "note": "read in the shade, set right by the white wall beside it"},
+    "barge_hull": {"hex": "#395355", "from": "river-wheel", "note": "as barge_roof"},
+    "barge_waterline": {"hex": "#264D61", "from": "river-wheel", "note": "as barge_roof"},
+    "promenade_stone": {"hex": "#B0B0A6", "from": "promenade-2010"},
+    "flag_blue": {"hex": "#4396D1", "from": "promenade-2010"},
+    "flag_pink": {"hex": "#F08FCB", "from": "promenade-2010"},
+    "flag_green": {"hex": "#2F743C", "from": "promenade-2010", "note": "three times as light: it hangs in the shade of a willow"},
     "trike_teal": {"hex": "#287C78", "from": "street-night-4"},
     "camo_cover": {"hex": "#5E5B4A", "from": "street-night-2"},
     "pole_concrete": {"hex": "#8E908E", "from": "street-night-4"},

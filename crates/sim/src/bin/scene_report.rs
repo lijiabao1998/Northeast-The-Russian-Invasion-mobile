@@ -23,17 +23,25 @@ fn main() {
     };
     let scene = sim::scene::build(&city, &pal);
     let tris = |s: &sim::soup::Soup| s.triangles();
-    let (mut solid, mut glass, mut lit, mut meshes, mut crowns) = (0, 0, 0, 0, 0);
+    let (mut solid, mut corners, mut ghost, mut glass, mut lit, mut crowns, mut bulges) = (0, 0, 0, 0, 0, 0, 0);
+    let mut by: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::new();
     for b in &scene.blocks {
         solid += tris(&b.solid);
-        glass += tris(&b.glass);
-        lit += tris(&b.lit);
-        meshes += 1 + usize::from(b.glass.triangles() > 0) + usize::from(b.lit.triangles() > 0);
+        corners += b.solid.pos.len();
+        ghost += tris(&b.ghost);
+        let (dark, bright) = b.solid.windows();
+        glass += dark;
+        lit += bright;
         crowns += usize::from(!b.crown.is_empty());
+        bulges += b.bulges.len();
+        for t in b.solid.idx.chunks_exact(3) {
+            *by.entry(sim::surface::Pen::read(b.solid.uv[t[0] as usize]).0).or_default() += 1;
+        }
     }
-    println!("Chinese bank: {} buildings drawn one by one, {meshes} meshes, {crowns} crowns", scene.blocks.len());
-    println!("  triangles: walls and roofs {solid}, dark windows {glass}, lit windows {lit}");
-    println!("far bank (one mesh each): buildings {}, glass {}, lit {}", tris(&scene.buildings), tris(&scene.glass), tris(&scene.lit));
+    println!("Chinese bank: {} buildings drawn one by one, one mesh each, {crowns} crowns, {bulges} balconies", scene.blocks.len());
+    println!("  triangles {solid} ({corners} corners), of them dark windows {glass}, lit windows {lit}; see-through stand-ins {ghost}");
+    println!("  by surface (sim::surface::Surface, in its order): {by:?}");
+    println!("far bank: buildings {}", tris(&scene.buildings));
     println!(
         "ground {}, props {} ({} chunks @ 120 m), lamp heads {} ({} chunks)",
         tris(&scene.ground),
@@ -51,6 +59,6 @@ fn main() {
     let each: Vec<usize> = scene.tree_shapes.iter().map(|s| s.triangles()).collect();
     println!("trees: {}, of {} shapes ({each:?} triangles), {trees} triangles if all are drawn", scene.trees.len(), each.len());
     println!("shop boards (one mesh, material and texture each): {}", scene.boards.len());
-    let total = solid + glass + lit + tris(&scene.buildings) + tris(&scene.glass) + tris(&scene.lit) + tris(&scene.ground) + tris(&scene.props) + tris(&scene.lamp_glow) + 2 * scene.boards.len();
+    let total = solid + tris(&scene.buildings) + tris(&scene.ground) + tris(&scene.props) + tris(&scene.lamp_glow) + 2 * scene.boards.len();
     println!("triangles in all: {total}");
 }

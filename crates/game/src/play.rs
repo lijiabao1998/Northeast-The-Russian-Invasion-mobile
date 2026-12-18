@@ -140,6 +140,9 @@ pub struct FigureAtlas {
 #[derive(Component)]
 pub struct PedActor {
     pub idx: usize,
+    feet: snow::Stride,
+    /// Still on the way up or down to the ground there.
+    rising: bool,
 }
 
 #[derive(Component)]
@@ -181,6 +184,8 @@ pub struct ActorPools {
     soldiers: HashMap<u32, Entity>,
     soldier_reactions: HashMap<u32, motion::Reaction>,
     militia_reactions: HashMap<u32, motion::Reaction>,
+    /// The soldiers' and the militia's feet on the street.
+    feet: [HashMap<u32, snow::Stride>; 2],
     militia: HashMap<u32, Entity>,
     soldier_guns: HashMap<u32, Entity>,
     militia_guns: HashMap<u32, Entity>,
@@ -626,8 +631,8 @@ pub fn setup_play(
     }
     for chunk in portals.chunks(120.0) {
         commands.spawn((
-            Mesh3d(meshes.add(to_mesh(&chunk))),
-            MeshMaterial3d(mats.matte.clone()),
+            Mesh3d(meshes.add(crate::patina::town(&chunk))),
+            MeshMaterial3d(mats.town.clone()),
         ));
     }
     commands.insert_resource(InteriorVisuals::default());
@@ -640,7 +645,7 @@ pub fn setup_play(
                 Mesh3d(h.mesh.clone()),
                 MeshMaterial3d(h.skin.clone()),
                 Transform::from_xyz(ped.at.x, 0.0, -ped.at.y).with_rotation(Quat::from_rotation_y(ped.facing + std::f32::consts::FRAC_PI_2)),
-                PedActor { idx },
+                PedActor { idx, feet: default(), rising: false },
             ));
         }
     }
@@ -1726,14 +1731,14 @@ pub fn sync_actors(
     mut commands: Commands,
     time: Res<Time>,
     (mut puffs, surface, walkers): (ResMut<puffs::Puffs>, Res<snow::Surface>, Query<&skin::Live>),
-    heihe: Res<Heihe>,
+    (heihe, fronts): (Res<Heihe>, Res<crate::facade::Fronts>),
     play: Res<PlayState>,
     atlas: Res<FigureAtlas>,
     (mats, models): (Res<Mats>, Res<models::Models>),
     mut meshes: ResMut<Assets<Mesh>>,
     mut pools: ResMut<ActorPools>,
     mut interiors_vis: Option<ResMut<InteriorVisuals>>,
-    mut peds: Query<(&PedActor, &mut Transform, &mut Visibility, &mut Mesh3d)>,
+    mut peds: Query<(&mut PedActor, &mut Transform, &mut Visibility, &mut Mesh3d)>,
     mut pool_q: PoolQuery,
     mut intr_vis_q: Query<&mut Visibility, (With<InteriorPart>, Without<PooledActor>, Without<PedActor>, Without<IndoorLightKind>, Without<FlashlightSpot>)>,
     (mut lights_q, mut spot_q, mut materials, mut last_beam_fog, mut lie): (
@@ -1745,7 +1750,7 @@ pub fn sync_actors(
     ),
 ) {
     lie.tidy(surface.is_changed());
-    for (pa, mut tf, mut vis, mut mesh) in &mut peds {
+    for (mut pa, mut tf, mut vis, mut mesh) in &mut peds {
         let Some(ped) = play.sim.pedestrians.get(pa.idx) else {
             vis.set_if_neq(Visibility::Hidden);
             continue;
@@ -1756,9 +1761,12 @@ pub fn sync_actors(
         }
         let visible_again = vis.set_if_neq(Visibility::Inherited);
         if surface.is_changed() || tf.is_added() || visible_again
-            || tf.translation.x != ped.at.x || tf.translation.z != -ped.at.y
+            || tf.translation.x != ped.at.x || tf.translation.z != -ped.at.y || pa.rising
         {
-            tf.translation = Vec3::new(ped.at.x, surface.at(ped.at), -ped.at.y);
+            let ground = surface.at(ped.at);
+            let y = pa.feet.on(ped.at, ground, play.sim.sim_time);
+            pa.rising = !pa.feet.down(ground);
+            tf.translation = Vec3::new(ped.at.x, y, -ped.at.y);
         }
         let rotation = Quat::from_rotation_y(ped.facing + std::f32::consts::FRAC_PI_2);
         if tf.rotation != rotation {
@@ -1809,7 +1817,7 @@ pub fn sync_actors(
                 {
                     s.floor as f32 * FLOOR_H + 0.07
                 } else {
-                    0.0
+                    pools.feet[0].entry(s.id).or_default().on(s.at, lie.at(&surface, s.at), play.sim.sim_time)
                 };
                 let tf = Transform::from_xyz(s.at.x, sy + vault_hop_y(s.vault_t), -s.at.y)
                     .with_rotation(Quat::from_rotation_y(s.facing + std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(-0.13 * stagger));
@@ -1823,6 +1831,7 @@ pub fn sync_actors(
     prune_pool(&mut commands, &mut pools.soldiers, &seen);
     prune_pool(&mut commands, &mut pools.soldier_guns, &seen_guns);
     pools.soldier_reactions.retain(|id, _| seen.contains(id));
+    pools.feet[0].retain(|id, _| seen.contains(id));
 
     seen.clear();
     seen_guns.clear();
@@ -1854,7 +1863,7 @@ pub fn sync_actors(
             {
                 m.floor as f32 * FLOOR_H + 0.07
             } else {
-                0.0
+                pools.feet[1].entry(m.id).or_default().on(m.at, lie.at(&surface, m.at), play.sim.sim_time)
             };
             let tf = Transform::from_xyz(m.at.x, my + vault_hop_y(m.vault_t), -m.at.y)
                 .with_rotation(Quat::from_rotation_y(m.facing + std::f32::consts::FRAC_PI_2) * Quat::from_rotation_x(-0.13 * stagger));
@@ -1867,6 +1876,7 @@ pub fn sync_actors(
     prune_pool(&mut commands, &mut pools.militia, &seen);
     prune_pool(&mut commands, &mut pools.militia_guns, &seen_guns);
     pools.militia_reactions.retain(|id, _| seen.contains(id));
+    pools.feet[1].retain(|id, _| seen.contains(id));
 
     // Lazy-spawn / dynamically rebuild cutaway interior meshes when player_floor or structural revision changes.
     if let Some(iv) = interiors_vis.as_deref_mut() {
@@ -2092,11 +2102,11 @@ pub fn sync_actors(
             let facing = play.sim.market.facing.get(k).copied().unwrap_or(0.0);
             let variant = 10 + (id % 5) as u8;
             if let Some(h) = atlas.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim: AnimState::Idle, frame: 0 }) {
-                let tf = Transform::from_xyz(at.x, 0.0, -at.y).with_rotation(Quat::from_rotation_y(facing + std::f32::consts::FRAC_PI_2));
+                let tf = Transform::from_xyz(at.x, lie.at(&surface, *at), -at.y).with_rotation(Quat::from_rotation_y(facing + std::f32::consts::FRAC_PI_2));
                 upsert_pooled(&mut commands, &mut pools.room_npcs, &mut pool_q, id, h.mesh.clone(), &h.skin, tf, &mut seen);
             }
             let front = at.add(P2::new(facing.cos(), facing.sin()).mul(0.85));
-            let tf = Transform::from_xyz(front.x, 0.0, -front.y).with_rotation(Quat::from_rotation_y(facing + std::f32::consts::FRAC_PI_2));
+            let tf = Transform::from_xyz(front.x, lie.at(&surface, front), -front.y).with_rotation(Quat::from_rotation_y(facing + std::f32::consts::FRAC_PI_2));
             if let Some((mesh, skin)) = models.prop("stall", models::Wear::Whole) {
                 upsert_pooled(&mut commands, &mut pools.market_tables, &mut pool_q, id, mesh, &skin, tf, &mut seen_tables);
             }
@@ -2126,7 +2136,9 @@ pub fn sync_actors(
         let at = if inside {
             intr.to_world(intr.half_w * 0.43, intr.depth * 0.28)
         } else {
-            crate::facade::fire_front(intr, &heihe.city)
+            let floor = intr.floors.iter().position(|f| f.fire.burning()).unwrap_or(0);
+            let at = crate::facade::fire_fronts(intr, floor, &heihe.city, &fronts)[0];
+            P2::new(at.x, -at.z)
         };
         Some((i, intr, inside, at))
     }).collect();
@@ -2312,7 +2324,7 @@ pub fn sync_actors(
     seen.clear();
     for c in &play.sim.caches {
         if !c.collected && play.sim.hour >= c.unlock_hour {
-            let tf = Transform::from_xyz(c.at.x, 0.0, -c.at.y).with_rotation(Quat::from_rotation_y(c.id as f32 * 1.9));
+            let tf = Transform::from_xyz(c.at.x, lie.at(&surface, c.at), -c.at.y).with_rotation(Quat::from_rotation_y(c.id as f32 * 1.9));
             if let Some((mesh, skin)) = models.prop("crate", models::Wear::Whole) {
                 upsert_pooled(&mut commands, &mut pools.caches, &mut pool_q, c.id, mesh, &skin, tf, &mut seen);
             }
@@ -2323,7 +2335,7 @@ pub fn sync_actors(
     seen.clear();
     for (di, d) in play.sim.drops.iter().enumerate() {
         if !d.taken {
-            let tf = Transform::from_xyz(d.at.x, 0.0, -d.at.y).with_rotation(Quat::from_rotation_y(di as f32 * 2.4));
+            let tf = Transform::from_xyz(d.at.x, lie.at(&surface, d.at), -d.at.y).with_rotation(Quat::from_rotation_y(di as f32 * 2.4));
             if let Some((mesh, skin)) = models.prop("pack", models::Wear::Whole) {
                 upsert_pooled(&mut commands, &mut pools.drops, &mut pool_q, di as u32, mesh, &skin, tf, &mut seen);
             }
@@ -2445,7 +2457,7 @@ pub fn sync_actors(
     prune_pool(&mut commands, &mut pools.wrecks_wheel, &seen_wwhl);
 
     for sc in &play.sim.smoke_clouds {
-        puffs.cloud(Vec3::new(sc.at.x, 0.05, -sc.at.y), sc.radius, sc.ttl, sc.dark, sc.id);
+        puffs.cloud(Vec3::new(sc.at.x, lie.at(&surface, sc.at), -sc.at.y), sc.radius, sc.ttl, sc.dark, sc.id);
     }
 
     // Above the cutaway, hide higher floors rather than drawing them over the hero.
@@ -2456,9 +2468,22 @@ pub fn sync_actors(
             }
             let key = i as u32 * 256 + f as u32;
             let size = if level.fire.full() { 2.3 } else { 1.3 };
-            let at = Vec3::new(at.x, f as f32 * FLOOR_H + if inside { 0.10 } else { 0.64 }, -at.y);
-            puffs.fire(at, size, key);
-            puffs.column(at + Vec3::Y * size * 0.55, size * 0.42, if inside { 2.6 } else { 8.0 }, puffs::SOOT, key);
+            if inside {
+                let at = Vec3::new(at.x, f as f32 * FLOOR_H + 0.10, -at.y);
+                puffs.fire(at, size, key);
+                puffs.column(at + Vec3::Y * size * 0.55, size * 0.42, 2.6, puffs::SOOT, key);
+                continue;
+            }
+            // Out of the windows of each storey, or of the balconies before them; out of
+            // one only while it is small.
+            let windows = crate::facade::fire_fronts(intr, f, &heihe.city, &fronts);
+            let some = if level.fire.full() { 3 } else { 1 };
+            for (j, at) in windows.into_iter().take(some).enumerate() {
+                let key = key + j as u32 * 64;
+                let size = size * if j == 0 { 1.0 } else { 0.8 };
+                puffs.fire(at, size, key);
+                puffs.column(at + Vec3::Y * size * 0.55, size * 0.42, 8.0, puffs::SOOT, key);
+            }
         }
     }
 
@@ -2654,7 +2679,7 @@ pub fn sync_actors(
             target
         };
         let yaw = if d > 0.25 { delta.y.atan2(delta.x) + std::f32::consts::FRAC_PI_2 } else { play.sim.player_facing + std::f32::consts::FRAC_PI_2 };
-        Some(Transform::from_xyz(spot.x, 0.02, -spot.y).with_rotation(Quat::from_rotation_y(yaw + ghost_about)))
+        Some(Transform::from_xyz(spot.x, lie.at(&surface, spot) + 0.02, -spot.y).with_rotation(Quat::from_rotation_y(yaw + ghost_about)))
     } else {
         None
     };
@@ -2679,13 +2704,14 @@ pub fn sync_actors(
             }
         }
     }
-    let ring_tf = ring_pos.map(|(p, _)| Transform::from_xyz(p.x, 0.03, -p.y));
+    // A ring lies over the highest of the ground it goes round.
+    let mut laid = |p: P2, size: f32| Transform::from_xyz(p.x, lie.over(&surface, p, size) + 0.018, -p.y).with_scale(Vec3::splat(size));
+    let ring_tf = ring_pos.map(|(p, _)| laid(p, 1.0));
     upsert_slot(&mut commands, &mut pools.door_ring, &mut pool_q, atlas.ring_mesh.clone(), &atlas.ring_mat, ring_tf);
 
     let entry_tf = if play.sim.active_interior.is_none() {
         play.sim.nearest_enterable_door(play.sim.player_at, 24.0).map(|(_, d_at, d_out)| {
-            let p = d_at.lerp(d_out, 0.35);
-            Transform::from_xyz(p.x, 0.04, -p.y).with_scale(Vec3::splat(0.56))
+            laid(d_at.lerp(d_out, 0.35), 0.56)
         })
     } else {
         None
@@ -2703,16 +2729,15 @@ pub fn sync_actors(
     let mut seen_m_rings = HashSet::new();
     for m in &play.sim.militia {
         if m.hp > 0.0 {
-            let my = if m.floor > 0
+            let tf = if m.floor > 0
                 || play.sim.interiors.iter().any(|it| {
                     (it.origin.x - m.at.x).abs() < 18.0 && (it.origin.y - m.at.y).abs() < 18.0 && it.contains(m.at)
                 })
             {
-                m.floor as f32 * FLOOR_H + 0.09
+                Transform::from_xyz(m.at.x, m.floor as f32 * FLOOR_H + 0.09, -m.at.y).with_scale(Vec3::splat(0.95))
             } else {
-                0.03
+                laid(m.at, 0.95)
             };
-            let tf = Transform::from_xyz(m.at.x, my, -m.at.y).with_scale(Vec3::splat(0.95));
             upsert_pooled(
                 &mut commands,
                 &mut pools.militia_rings,
@@ -2751,9 +2776,7 @@ pub fn sync_actors(
     }
     prune_pool(&mut commands, &mut pools.xray_silhouettes, &seen_xray);
 
-    let cmd_tf = play.sim.militia_cmd_marker.map(|(p, _)| {
-        Transform::from_xyz(p.x, 0.04, -p.y).with_scale(Vec3::splat(1.35))
-    });
+    let cmd_tf = play.sim.militia_cmd_marker.map(|(p, _)| laid(p, 1.35));
     upsert_slot(
         &mut commands,
         &mut pools.cmd_ring,
@@ -2766,22 +2789,22 @@ pub fn sync_actors(
     // Thin red circular warning rings on incoming FPV / Lancet / mortar / grenade impact zones.
     let mut seen_danger = HashSet::new();
     if let Some(fpv) = &play.sim.fpv {
-        let tf = Transform::from_xyz(fpv.target.x, 0.05, -fpv.target.y).with_scale(Vec3::splat(2.8));
+        let tf = laid(fpv.target, 2.8);
         upsert_pooled(&mut commands, &mut pools.danger_rings, &mut pool_q, 100_000, atlas.circle_ring_mesh.clone(), &atlas.danger_ring_mat, tf, &mut seen_danger);
     }
     if let Some(lan) = &play.sim.lancet {
-        let tf = Transform::from_xyz(lan.target.x, 0.05, -lan.target.y).with_scale(Vec3::splat(3.5));
+        let tf = laid(lan.target, 3.5);
         upsert_pooled(&mut commands, &mut pools.danger_rings, &mut pool_q, 100_001, atlas.circle_ring_mesh.clone(), &atlas.danger_ring_mat, tf, &mut seen_danger);
     }
     for (mi, m) in play.sim.mortars.iter().enumerate() {
         if !m.friendly && m.fuse <= 2.5 {
-            let tf = Transform::from_xyz(m.target.x, 0.05, -m.target.y).with_scale(Vec3::splat(5.5));
+            let tf = laid(m.target, 5.5);
             upsert_pooled(&mut commands, &mut pools.danger_rings, &mut pool_q, 200_000 + mi as u32, atlas.circle_ring_mesh.clone(), &atlas.danger_ring_mat, tf, &mut seen_danger);
         }
     }
     for g in &play.sim.grenades {
         let pulse = 1.0 + 0.08 * (g.fuse * 10.0).sin();
-        let gy = g.floor as f32 * FLOOR_H + 0.05;
+        let gy = if g.floor > 0 { g.floor as f32 * FLOOR_H + 0.05 } else { laid(g.target, 6.5).translation.y };
         let tf = Transform::from_xyz(g.target.x, gy, -g.target.y).with_scale(Vec3::splat(6.5 * pulse));
         upsert_pooled(&mut commands, &mut pools.danger_rings, &mut pool_q, 300_000 + g.id, atlas.circle_ring_mesh.clone(), &atlas.danger_ring_mat, tf, &mut seen_danger);
     }
@@ -2790,7 +2813,7 @@ pub fn sync_actors(
 
 /// Rain falls from a sky that hides the sun. The winter's flurries and river fog
 /// keep the light they were drawn with.
-fn overcast(w: Weather) -> f32 {
+pub(crate) fn overcast(w: Weather) -> f32 {
     if w == Weather::Rain { 1.0 } else { 0.0 }
 }
 

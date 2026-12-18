@@ -55,6 +55,14 @@ blender -b --factory-startup --python tools/models/build.py -- --only t72b3 --lo
 
 `--look` also draws it from the game's height; `--draft` is quick and small. The files in `assets/models/` are what the game reads and what goes into the APK, so commit them. `tools/models/puffs.py` makes the smoke, the fire and the bursts (Python with numpy and Pillow). Sizes against the published ones and what it costs: `docs/rust-g1-receipt.md`.
 
+The town (G2). Walls with windows set into them, shops, roofs, streets, yards, the river and the landmarks. All of it is still drawn by code from the map, in `crates/sim/src/facade*` and `crates/sim/src/scene*`: the code says where a sill, a pipe or a kerb stone goes, and a hash of the place says how one house differs from the next. What a thing is made of is one line before it is drawn (`soup.pen(Surface::Brick, snow, wear)`). The shader, `assets/shaders/town.wesl`, lays the picture of that surface on it in metres, and dirt, rain, snow and frost over that. The pictures are worked out from noise (Python with numpy and Pillow); the landmarks are models (`tools/models/landmarks.py`):
+
+```bash
+python -I tools/surfaces/make.py brick asphalt
+```
+
+Commit `assets/surfaces/` too, for the same reason. `NORTHEAST_SURFACES=one` looks each picture up once, as the phone does, and `off` leaves them out. `NORTHEAST_SHOT_AT=x,y,zoom,hour;…` makes `--shots` take pictures of any place at any hour of the year (hours since the midnight before the first day) and `--bench` time them, and `NORTHEAST_SHOT_RAIN=1` takes them under rain cloud. What is new, what it costs and what is not done: `docs/rust-g2-receipt.md`.
+
 ### Controls
 
 | Action | Keys |

@@ -9,6 +9,7 @@ use crate::city::{Bank, City};
 use crate::geom::{nearest_on_segment, point_in_ring, spans_inside, P2};
 use crate::look::{Palette, Rgb};
 use crate::soup::Soup;
+use crate::surface::{Pen, Surface};
 use crate::survival::ShopKind;
 use crate::walk::Ground;
 
@@ -1357,9 +1358,21 @@ impl Interior {
 
         soup.boxed(self.to_world(0.0, -0.36), 0.005, [self.front_door.width + 0.24, 0.035, 0.76], yaw, mat_base);
         soup.boxed(self.to_world(0.0, -0.34), 0.015, [self.front_door.width + 0.06, 0.05, 0.54], yaw, threshold_col);
-        soup.boxed(self.to_world(-door_hw - 0.11, -0.22), 0.0, [0.20, 2.40, 0.24], yaw, trim_wood);
-        soup.boxed(self.to_world(door_hw + 0.11, -0.22), 0.0, [0.20, 2.40, 0.24], yaw, trim_wood);
-        soup.boxed(self.to_world(0.0, -0.22), 2.30, [self.front_door.width + 0.44, 0.24, 0.28], yaw, trim_wood);
+        // Boards upright on either side, each with the strip the door shuts against, and one
+        // across with a ledge over it, where the snow lies.
+        let along = Pen { turn: 64, ..Pen::new(Surface::Wood, 0.95, 0.55) };
+        let dark = trim_wood.mix(Rgb { r: 0.0, g: 0.0, b: 0.0 }, 0.35);
+        for side in [-1.0f32, 1.0] {
+            soup.pen(Surface::Wood, 0.0, 0.55);
+            soup.boxed(self.to_world(side * (door_hw + 0.11), -0.22), 0.0, [0.17, 2.32, 0.22], yaw, trim_wood);
+            soup.boxed(self.to_world(side * (door_hw + 0.015), -0.17), 0.0, [0.035, 2.32, 0.12], yaw, dark);
+            soup.pen(Surface::Wood, 0.95, 0.55);
+            soup.boxed(self.to_world(side * (door_hw + 0.11), -0.23), 0.0, [0.20, 0.17, 0.26], yaw, dark);
+        }
+        soup.pen = along;
+        soup.boxed(self.to_world(0.0, -0.22), 2.30, [self.front_door.width + 0.40, 0.18, 0.25], yaw, trim_wood);
+        soup.boxed(self.to_world(0.0, -0.25), 2.48, [self.front_door.width + 0.52, 0.04, 0.36], yaw, dark);
+        soup.plain();
 
         if include_leaf {
             match self.front_door.style {

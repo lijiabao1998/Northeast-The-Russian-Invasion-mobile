@@ -7,9 +7,9 @@ fn winter_batches_keep_the_geometry_and_reduce_the_payload() {
     let winter = sim::look::Season::at(18.);
     let scene = sim::scene::build(&city, &palette.seasonal(&winter));
     let (mut before, mut after, mut triangles) = (0usize, 0usize, 0usize);
-    let mut measure = |s: &Soup, textured: bool, formerly_expanded: bool| {
-        let mesh = if textured {
-            patina::surface(s)
+    let mut measure = |s: &Soup, town: bool| {
+        let mesh = if town {
+            patina::town(s)
         } else {
             patina::plain(s)
         };
@@ -17,14 +17,11 @@ fn winter_batches_keep_the_geometry_and_reduce_the_payload() {
         assert_eq!(mesh.count_vertices(), s.pos.len());
         assert_eq!(indices.len(), s.idx.len());
         assert!(indices.iter().eq(s.idx.iter().map(|&i| i as usize)));
-        assert_eq!(mesh.contains_attribute(Mesh::ATTRIBUTE_UV_0), textured);
-        let old_count = if formerly_expanded {
-            s.idx.len()
-        } else {
-            s.pos.len()
-        };
-        before += 48 * old_count + 4 * s.idx.len();
-        after += (if textured { 48 } else { 40 }) * mesh.count_vertices()
+        assert_eq!(mesh.contains_attribute(Mesh::ATTRIBUTE_UV_0), town);
+        let corner = if town { 28 } else { 40 };
+        assert_eq!(mesh.get_vertex_buffer_size(), corner * s.pos.len());
+        before += 48 * s.pos.len() + 4 * s.idx.len();
+        after += corner * mesh.count_vertices()
             + (if matches!(indices, Indices::U16(_)) {
                 2
             } else {
@@ -32,25 +29,21 @@ fn winter_batches_keep_the_geometry_and_reduce_the_payload() {
             }) * indices.len();
         triangles += s.triangles();
     };
-    for tile in patina::tiles(&scene.ground) {
-        measure(&tile, true, false);
+    for tile in patina::tiles(&scene.ground).iter().chain(&patina::tiles(&scene.heaps)) {
+        measure(tile, true);
     }
     for b in &scene.blocks {
-        measure(&b.solid, true, false);
-        measure(&b.glass, false, false);
-        measure(&b.lit, false, false);
+        measure(&b.solid, true);
     }
-    for s in [&scene.buildings, &scene.glass, &scene.lit] {
-        measure(s, false, false);
-    }
-    for s in [&scene.props, &scene.lamp_glow] {
-        let chunks = s.chunks(120.);
+    measure(&scene.buildings, true);
+    for (s, cell, town) in [(&scene.props, 54., true), (&scene.lamp_glow, 120., false)] {
+        let chunks = s.chunks(cell);
         assert_eq!(
             chunks.iter().map(Soup::triangles).sum::<usize>(),
             s.triangles()
         );
         for chunk in chunks {
-            measure(&chunk, false, true);
+            measure(&chunk, town);
         }
     }
     println!("winter triangles={triangles} vertex+index bytes before={before} after={after}");
@@ -64,7 +57,6 @@ fn cutaway_matches_the_direct_test_across_motion_zoom_and_town_rebuilds() {
     app.init_resource::<Assets<Mesh>>()
         .insert_resource(Cutaway {
             view: sim::cutaway::View::from_offset(EYE_OFFSET.to_array()),
-            solid: default(),
             ghost: default(),
         })
         .add_systems(Update, cut_away);
@@ -90,26 +82,22 @@ fn cutaway_matches_the_direct_test_across_motion_zoom_and_town_rebuilds() {
             cache
                 .blocks
                 .push((sim::cutaway::Occluder::of_block(b, &view), false));
-            for part in [Part::Solid, Part::Window] {
-                let id = app
-                    .world_mut()
-                    .spawn((
-                        Cut {
-                            block,
-                            building_id: b.id,
-                            part,
-                            hidden: false,
-                            peeled: false,
-                            own_mesh: None,
-                            glass_mesh: None,
-                        },
-                        MeshMaterial3d::<StandardMaterial>::default(),
-                        Mesh3d::default(),
-                        Visibility::Inherited,
-                    ))
-                    .id();
-                parts.push(id);
-            }
+            cache.ghosts.push(b.ghost.clone());
+            let id = app
+                .world_mut()
+                .spawn((
+                    Cut {
+                        block,
+                        building_id: b.id,
+                        hidden: false,
+                        peeled: false,
+                        ghost: None,
+                        plan: None,
+                    },
+                    Visibility::Inherited,
+                ))
+                .id();
+            parts.push(id);
         }
         app.insert_resource(cache);
         let towards = P2::new(EYE_OFFSET.x, -EYE_OFFSET.z).norm();
@@ -124,12 +112,79 @@ fn cutaway_matches_the_direct_test_across_motion_zoom_and_town_rebuilds() {
                     let hidden = mask.hides(at, &view, 2.5)
                         || (zoom > 1.5 && mask.hides(at.add(towards.mul(0.86)), &view, 2.5));
                     hits += usize::from(hidden);
-                    for &e in &parts[2 * i..2 * i + 2] {
-                        assert_eq!(app.world().get::<Cut>(e).unwrap().hidden, hidden);
-                    }
+                    // Either the building is drawn or its outline, never both.
+                    let seen = |e| *app.world().get::<Visibility>(e).unwrap() != Visibility::Hidden;
+                    let cut = app.world().get::<Cut>(parts[i]).unwrap();
+                    assert_eq!(cut.hidden, hidden);
+                    assert_eq!(seen(parts[i]), !hidden);
+                    assert_eq!(cut.ghost.is_some_and(seen), hidden);
                 }
             }
         }
     }
     assert!(hits > 0);
+}
+
+/// Drawing a town takes a second or two. The one on the screen stands until the next is
+/// ready, and then all of it goes at once; after a save is loaded no frame shows the old.
+#[test]
+fn the_old_town_stands_until_the_next_season_is_drawn() {
+    use sim::look::Season;
+    let (city, palette) = sim::load_heihe().unwrap();
+    let ground = Ground::new(&city);
+    let mut app = App::new();
+    app.add_plugins(TaskPoolPlugin::default())
+        .init_resource::<Assets<Mesh>>()
+        .init_resource::<Assets<StandardMaterial>>()
+        .init_resource::<Assets<surface::TownMaterial>>()
+        .insert_resource(Heihe { city, palette, ground })
+        .insert_resource(play::Interactive { play: true, hud: true })
+        .insert_resource(TownMaterials {
+            town: default(),
+            matte: default(),
+            leafy: default(),
+            glass: default(),
+            window_glow: default(),
+            lamp_glow: default(),
+        })
+        .add_systems(Update, season_town);
+    let models = app.world_mut().resource_scope(|w, mut meshes: Mut<Assets<Mesh>>| {
+        play::models::Models::load(&mut meshes, &mut w.resource_mut::<Assets<StandardMaterial>>(), false, default())
+    });
+    // The last patches of snow go on 5 April.
+    let (patchy, bare, july) = (1891.9, 1892.1, 4311.0);
+    assert_ne!(Season::at(patchy), Season::at(bare));
+    app.insert_resource(models)
+        .insert_resource(SeasonShown(Season::at(patchy)))
+        .insert_resource(Clock { hour: patchy, speed: 1.0, running: false, blackout: false, fog: 0.0, overcast: 0.0, flashlight_on: false });
+    let old = app.world_mut().spawn(TownMesh).id();
+    let stands = |app: &App, e: Entity| app.world().get_entity(e).is_ok();
+    let shown = |app: &App| app.world().resource::<SeasonShown>().0;
+    app.update();
+    app.world_mut().resource_mut::<Clock>().hour = bare;
+    let began = std::time::Instant::now();
+    let mut frames = 0;
+    loop {
+        app.update();
+        // The old town and the old season, or the new town and the new season.
+        assert_eq!(stands(&app, old), shown(&app) == Season::at(patchy));
+        if !stands(&app, old) {
+            break;
+        }
+        frames += 1;
+        assert!(began.elapsed().as_secs() < 300, "never drawn");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(frames > 5, "the game stood still while the town was drawn");
+    assert_eq!(shown(&app), Season::at(bare));
+    let pieces = |app: &mut App| app.world_mut().query_filtered::<(), With<TownMesh>>().iter(app.world()).count();
+    let spring = pieces(&mut app);
+    assert!(spring > 1000, "{spring} pieces");
+
+    app.world_mut().resource_mut::<Clock>().hour = july;
+    app.update();
+    assert_eq!(shown(&app), Season::at(july));
+    let summer = pieces(&mut app);
+    println!("{frames} frames went by; {spring} pieces in April, {summer} in July");
+    assert!(summer > 1000 && summer < 2 * spring, "{summer} pieces");
 }

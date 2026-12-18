@@ -1,32 +1,44 @@
-//! Winter surfaces, built once per season. Dimensions are metres. All randomness
-//! is keyed to the site; no draws from the survival or network simulation.
-use super::{hash01, nearest_on_segment, offset, world, Palette, Rgb, Soup, P2};
-use crate::{city::Road, geom::point_in_ring, soup::linear};
+//! Winter on the streets: what wheels leave of the snow, the drifts the plough throws up
+//! along the kerb, heaps. Built once for each look of the year, in metres. All randomness
+//! is keyed to the place; no draws from the survival or network simulation.
+//!
+//! None of it is drawn as snow. It is drawn as more of what it lies on, with more snow on
+//! it or less, so it runs out into the street the way the rest of the street's snow does.
+use super::{
+    hash01, nearest_on_segment,
+    street::{Along, Edge, BED, WALK},
+    world, Rgb, Soup, P2,
+};
+use crate::{
+    city::Road,
+    soup::linear,
+    surface::{Pen, Surface},
+};
 use std::f32::consts::TAU;
 
-fn vertex(g: &mut Soup, p: P2, h: f32, color: Rgb) {
-    g.pos.push(world(p, h));
-    g.col.push(linear(color));
-    g.uv.push([p.x * 0.1, p.y * 0.1]);
-    g.nor.push([0., 1., 0.]);
-}
+/// A corner of a cross-section: how far to the right it is and how high, how much snow
+/// lies there and how trodden that is.
+type Part = (f32, f32, f32, f32);
 
-// Cross-sections from left to right, joined without duplicating edge vertices.
-fn band<const N: usize>(
-    g: &mut Soup,
-    p: P2,
-    right: P2,
-    first: bool,
-    profile: [(f32, f32, Rgb); N],
-) {
-    let base = g.pos.len() as u32;
-    for (x, y, c) in profile {
-        vertex(g, p.add(right.mul(x)), y, c);
+/// The next cross-section of a strip, its corners from left to right, joined to the one
+/// before without doubling any. Of `profile`, the corners `which` are drawn; the others
+/// only say how the snow leans where they meet. The pen says what it lies on.
+fn band(g: &mut Soup, p: P2, right: P2, first: bool, colour: Rgb, profile: &[Part], which: std::ops::Range<usize>) {
+    let (base, n) = (g.pos.len() as u32, which.len() as u32);
+    for j in which {
+        let (x, y, snow, wear) = profile[j];
+        let (a, b) = (profile[j.saturating_sub(1)], profile[(j + 1).min(profile.len() - 1)]);
+        let slope = ((b.1 - a.1) / (b.0 - a.0).max(0.02)).clamp(-1.2, 1.2);
+        let l = (1.0 + slope * slope).sqrt();
+        g.pos.push(world(p.add(right.mul(x)), y));
+        g.nor.push([-right.x * slope / l, 1.0 / l, right.y * slope / l]);
+        g.col.push(linear(colour));
+        g.uv.push(Pen { snow, wear, ..g.pen }.uv());
     }
     if !first {
-        for j in 0..N as u32 - 1 {
+        for j in 0..n - 1 {
             let b = base + j;
-            let a = b - N as u32;
+            let a = b - n;
             g.idx.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
         }
     }
@@ -102,150 +114,119 @@ pub(super) fn between(roads: &[Road], own: usize, line: &[P2], middle: bool) -> 
     parts
 }
 
-pub(super) fn street(g: &mut Soup, roads: &[Road], own: usize, lift: f32, pal: &Palette) {
-    let (road, id) = (&roads[own], own as i64);
-    let snow = pal.get("snow");
-    let dirty = pal.get("snow_dirty");
-    let tar = pal.get("asphalt");
-    let roadbed = tar.mix(pal.get("asphalt_snow_film"), 0.65);
-    let walk = road.pedestrian();
-    let half = if walk { road.width.max(3.) } else { road.width } * 0.5;
-    let base = if walk {
-        pal.get("granite_paving").mix(snow, 0.35)
-    } else {
-        roadbed
-    };
-    let y = lift + if walk { 0.033 } else { 0.044 };
-    g.ribbon(&road.line, half * 2., y - 0.003, base);
-    // The road walked from end to end: where its middle is, which way is right, how
-    // far along that is, and on which of its stretches.
-    let edge = offset(&road.line, 1.);
-    let right = |corner: usize| edge[corner].sub(road.line[corner]);
-    let (mut places, mut around, mut whole) = (Vec::new(), Vec::new(), 0.);
-    for (seg, pair) in road.line.windows(2).enumerate() {
-        let len = pair[0].dist(pair[1]);
-        let steps = (len / 1.75).ceil().max(1.) as u32;
-        for k in u32::from(seg > 0)..=steps {
-            let t = k as f32 / steps as f32;
-            places.push((pair[0].lerp(pair[1], t), right(seg).lerp(right(seg + 1), t).norm(), whole + len * t, seg));
-        }
-        around.push(near(roads, own, pair[0], pair[1]));
-        whole += len;
-    }
-    // The paired ruts weave together, retaining the track width as they stray
-    // across the lane. They run out at the ends of the road, and where one laid
-    // over this one has ruts of its own.
-    for (sign, wheel) in [(-1., -1.), (-1., 1.), (1., -1.), (1., 1.)] {
-        if walk || (half < 3.1 && sign < 0.) {
+/// What the wheels have worn through to the asphalt: two tracks in each lane, straying a
+/// little from side to side, gone at the ends of the road where everybody turns off.
+/// `tracks`, 0 to 1, says how much of that there is at a place.
+pub(super) fn ruts(g: &mut Soup, walk: &Along, half: f32, (up, tar): (f32, Rgb), bed: Pen, tracks: &dyn Fn(P2) -> f32, id: i64) {
+    g.pen = bed;
+    let long = walk.long();
+    let n = (long / 2.6).ceil().max(1.0) as u32;
+    for (sign, wheel) in [(-1.0f32, -1.0f32), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+        if half < 3.1 && sign < 0.0 {
             continue;
         }
         let phase = hash01(id, 73) * TAU + sign;
-        let lane = if half < 3.1 { 0. } else { half * 0.49 * sign };
-        for (k, &(middle, right, s, seg)) in places.iter().enumerate() {
-            let grit = hash01(id * 4096, 177 + k as u32);
-            let stray = 0.23 * (s * 0.18 + phase).sin() + 0.09 * (s * 0.53 + phase).sin();
-            let p = middle.add(right.mul(lane + wheel * 0.79 + stray));
-            let [over, beside] = &around[seg];
-            let (over, beside) = (over.iter().filter(|o| o.road > own), beside.iter().filter(|o| o.road > own));
-            let room = outside(over, p).min(abreast(beside, p)).min(s).min(whole - s);
-            let there = (room / 3.).clamp(0., 1.);
-            let wear = there * (0.59 + 0.29 * (s * 0.26 + phase).cos() + 0.21 * grit).clamp(0., 1.);
-            let w = 0.17 + 0.07 * grit;
-            let profile = [
-                (-w * 2.1, y, base),
-                (-w, y, base.mix(dirty, 0.34 * grit * there)),
-                (-w * 0.54, y, base.mix(tar, wear * 0.85)),
-                (w * 0.45, y, base.mix(tar, wear)),
-                (w * 1.8, y, base),
-            ];
-            band(g, p, right, k == 0, profile);
-        }
-    }
-    // What the plough leaves along either side: a single drift from end to end,
-    // broken off where another road runs through or the next one is as good as joined
-    // to this.
-    for sign in [-1., 1.] {
-        let id = id * 2 + i64::from(sign > 0.);
-        let edge = |middle: P2, right: P2| middle.add(right.mul((half - 0.04) * sign));
-        let room = |&(middle, right, s, seg): &(P2, P2, f32, usize)| {
-            let (at, [over, beside]) = (edge(middle, right), &around[seg]);
-            (outside(over, at) - 0.3).min(abreast(beside, at) + 0.6).min(s).min(whole - s)
-        };
-        // Looked at closer together where it stops, so that it stops in a round end
-        // and not in a long point.
-        const END: f32 = 1.5;
-        let mut drift: Vec<((P2, P2, f32, usize), f32)> = Vec::new();
-        for &place in &places {
-            let here = room(&place);
-            if let Some(&(last, was)) = drift.last() {
-                let mut stops = [0., 0.08, 0.27, 0.6].map(|part| (part * END - was) / (here - was));
-                stops.sort_by(f32::total_cmp);
-                for t in stops.into_iter().filter(|t| (0.001..0.999).contains(t)) {
-                    let p = (last.0.lerp(place.0, t), last.1.lerp(place.1, t).norm(), last.2 + (place.2 - last.2) * t, place.3);
-                    drift.push((p, room(&p)));
-                }
-            }
-            drift.push((place, here));
-        }
-        let there: Vec<f32> = drift.iter().map(|(_, room)| (room / END).clamp(0., 1.)).map(|x| (x * (2. - x)).sqrt()).collect();
-        let phase = hash01(id, 74) * TAU;
-        let lump = |j: f32| hash01(id, 901 + j as u32);
+        let lane = if half < 3.1 { 0.0 } else { half * 0.49 * sign };
+        let there: Vec<f32> = (0..=n)
+            .map(|k| long * k as f32 / n as f32)
+            .map(|s| (s.min(long - s) / 3.0).clamp(0.0, 1.0) * tracks(walk.place(s).0))
+            .collect();
         let mut begun = false;
-        for (k, &((middle, right, s, seg), _)) in drift.iter().enumerate() {
-            if there[k.saturating_sub(1)..(k + 2).min(there.len())].iter().all(|&v| v <= 0.) {
-                begun = false;
-                continue;
-            }
-            let (j, part) = ((s / 1.75).floor(), (s / 1.75).fract());
-            let q = lump(j) + (lump(j + 1.) - lump(j)) * part;
-            let wave = (s * 0.45 + phase).sin();
-            let depth = there[k] * (0.42 + 0.39 * q + 0.18 * wave);
-            let high = y + depth * 0.23;
-            // Where the next roadway begins at once it runs out onto that one.
-            let foot = edge(middle, right).add(right.mul((0.82 + q) * depth * sign));
-            let next = (abreast(&around[seg][1], foot) / 0.6).clamp(0., 1.);
-            let mut profile = [
-                (-(0.42 + 0.73 * q + 0.29 * wave) * there[k], y, base),
-                (-0.39 * depth, y + 0.005, dirty.mix(base, 0.38)),
-                (0.04 * depth, high, dirty.mix(snow, 0.75)),
-                (0.52 * depth, high - 0.04 * depth, snow),
-                ((0.82 + q) * depth, y - 0.022, dirty.mix(base, 0.35).mix(roadbed, 1. - next)),
-            ];
-            if sign < 0. {
-                profile.reverse();
-                for v in &mut profile {
-                    v.0 *= sign;
+        for k in 0..=n {
+            // None where they are gone: its streaks would run across those of the other road.
+            let there = match k as usize {
+                k if there[k.saturating_sub(1)..(k + 2).min(there.len())].iter().any(|&t| t > 0.0) => there[k],
+                _ => {
+                    begun = false;
+                    continue;
                 }
-            }
-            // Give the two sides of the drift different normals in the sun.
-            let n = g.pos.len();
-            band(g, edge(middle, right), right, !begun, profile);
+            };
+            let s = long * k as f32 / n as f32;
+            let (p, dir) = walk.eased(s);
+            let grit = hash01(id * 4096, 177 + k);
+            let stray = 0.23 * (s * 0.18 + phase).sin() + 0.09 * (s * 0.53 + phase).sin();
+            let bare = there * (0.66 + 0.26 * (s * 0.26 + phase).cos() + 0.2 * grit).clamp(0.3, 1.0);
+            let (left, w) = (BED * (1.0 - 0.88 * bare), 0.15 + 0.06 * grit);
+            let right = dir.right();
+            let profile = [(-w * 2.7, up, BED, 1.0), (-w, up, left, 1.0), (w, up, left, 1.0), (w * 2.7, up, BED, 1.0)];
+            band(g, p.add(right.mul(lane + wheel * 0.79 + stray)), right, !begun, tar, &profile, 0..4);
             begun = true;
-            for (i, tilt) in [0., -0.32, -0.07, 0.23, 0.].into_iter().enumerate() {
-                let slope = tilt * depth;
-                g.nor[n + i] = [right.x * slope, (1. - slope * slope).sqrt(), -right.y * slope];
-            }
         }
     }
 }
 
-/// Snow in a heap: a ragged outline that runs out into what it lies on (`edge` is
-/// the colour there), steeper at the sides than on top.
-pub(super) fn mound(s: &mut Soup, at: P2, base: f32, h: f32, r: f32, id: i64, snow: Rgb, edge: Rgb) {
-    const SPOKES: u32 = 14;
-    const RINGS: [(f32, f32, f32); 4] = [(0.30, 0.93, 0.0), (0.58, 0.66, 0.10), (0.82, 0.26, 0.42), (1.0, 0.0, 1.0)];
-    if snow.is_none() {
-        return;
+/// What the plough throws up along the kerb, spilling over it onto the pavement: a drift
+/// here, a bare kerb there, and nothing where people keep a way through (`open`).
+pub(super) fn drift(g: &mut Soup, edge: &Edge, open: &dyn Fn(P2) -> bool, tar: Rgb, paving: Rgb, id: i64) {
+    let long = edge.long();
+    let n = (long / 1.5).ceil().max(4.0) as usize;
+    // Lumps of one size or another, the last of them meeting the first.
+    let lumps = |s: f32, size: f32, salt: u32| {
+        let m = (long / size).round().max(1.0);
+        let x = (s / long * m).min(m - 1.0e-3);
+        let (j, f) = (x.floor(), x.fract());
+        let v = |j: f32| hash01(id, salt + j.rem_euclid(m) as u32);
+        v(j) + (v(j + 1.0) - v(j)) * f * f * (3.0 - 2.0 * f)
+    };
+    let places: Vec<(P2, P2, f32, f32)> = (0..=n)
+        .map(|k| {
+            let s = long * (k % n) as f32 / n as f32;
+            let (p, out) = edge.stand(s);
+            let (slow, fast) = (lumps(s, 13.0, 100_000), lumps(s, 2.6, 300_000));
+            let a = ((0.62 * slow + 0.38 * fast - 0.39) / 0.24).clamp(0.0, 1.0);
+            (p, out, if open(p) { 0.0 } else { a * a * (3.0 - 2.0 * a) }, fast)
+        })
+        .collect();
+    const FOOT: f32 = -0.026;
+    for (on, of, colour, which) in [("road", Surface::Asphalt, tar, 0..4), ("walk", Surface::Slabs, paving, 3..6)] {
+        g.pen = Pen::new(of, 1.0, 0.4);
+        let mut begun = false;
+        for (k, &(p, out, a, fast)) in places.iter().enumerate() {
+            let beside = places[k.saturating_sub(1)].2.max(places[(k + 1).min(n)].2);
+            if a.max(beside) <= 0.02 {
+                begun = false;
+                continue;
+            }
+            let (h, deep, wide) = (a * (0.09 + 0.17 * fast), a * (0.40 + 0.75 * fast), a * (0.45 + 0.85 * (1.0 - fast)));
+            let crest = 0.064 + h;
+            let profile = [
+                (-deep - 0.07, FOOT, BED, 1.0),
+                (-0.62 * deep - 0.04, FOOT + 0.50 * (crest - FOOT), 0.97, 0.62),
+                (-0.16 * deep, FOOT + 0.92 * (crest - FOOT), 1.0, 0.42),
+                (0.07, crest, 1.0, 0.36),
+                (0.09 + 0.42 * wide, WALK + 0.016 + 0.74 * h, 1.0, 0.32),
+                (0.14 + wide, WALK + 0.005, 0.64, 0.72),
+            ];
+            debug_assert!(on == "road" || which.start == 3);
+            band(g, p, out, !begun, colour, &profile, which.clone());
+            begun = true;
+        }
     }
+}
+
+/// Snow in a heap on what the pen is set to: a ragged outline that runs out into what
+/// lies round it (the pen's snow and wear are those at the rim), steeper at the sides
+/// than on top. `dirty`: how much of it has been trodden or come off the road.
+pub fn mound(s: &mut Soup, at: P2, base: f32, h: f32, r: f32, id: i64, under: Rgb, dirty: f32) {
+    const SPOKES: u32 = 14;
+    const RINGS: [(f32, f32, f32); 4] = [(0.30, 0.93, 0.0), (0.58, 0.66, 0.0), (0.82, 0.26, 0.15), (1.0, 0.0, 1.0)];
     let n = s.pos.len() as u32;
-    vertex(s, at, base + h, snow);
-    for (k, (along, high, dull)) in RINGS.into_iter().enumerate() {
+    let rim = s.pen;
+    let vertex = |s: &mut Soup, p: P2, up: f32, out: f32, dirty: f32| {
+        let pen = Pen { snow: 1.0 + (rim.snow - 1.0) * out, wear: dirty + (rim.wear - dirty) * out, ..rim };
+        s.pos.push(world(p, up));
+        s.nor.push([0.0, 1.0, 0.0]);
+        s.col.push(linear(under));
+        s.uv.push(pen.uv());
+    };
+    vertex(s, at, base + h, 0.0, dirty);
+    for (k, (along, high, out)) in RINGS.into_iter().enumerate() {
         for i in 0..SPOKES {
             let a = i as f32 * TAU / SPOKES as f32;
             let ragged = 0.74 + 0.34 * hash01(id, i + 141) + 0.20 * hash01(id, i / 3 + 171);
             let v = P2::new(a.cos(), a.sin() * 0.78).mul(r * along * (1.0 + (ragged - 1.0) * along));
             let lump = if k < 2 { 0.80 + 0.40 * hash01(id, i * 4 + k as u32 + 412) } else { 1.0 };
-            vertex(s, at.add(v), base + h * high * lump, snow.mix(edge, (dull + 0.10 * (hash01(id, i + 60) - 0.5)).clamp(0.0, 1.0)));
+            vertex(s, at.add(v), base + h * high * lump, out, (dirty + 0.3 * (hash01(id, i + 60) - 0.5)).clamp(0.0, 1.0));
         }
     }
     let first = s.idx.len();
@@ -277,92 +258,13 @@ pub(super) fn mound(s: &mut Soup, at: P2, base: f32, h: f32, r: f32, id: i64, sn
     }
 }
 
-pub(super) fn roof(s: &mut Soup, ring: &[P2], top: f32, id: i64, pal: &Palette) {
-    let snow = pal.get("snow");
-    if snow.is_none() || ring.len() < 3 {
-        return;
-    }
-    let metal = pal.get("asphalt");
-    let dirty = pal.get("snow_dirty");
-    let margin = |p: P2| {
-        (0..ring.len())
-            .all(|j| p.dist(nearest_on_segment(p, ring[j], ring[(j + 1) % ring.len()])) > 2.65)
-    };
-    let mut vents: Vec<P2> = Vec::new();
-    for (i, &a) in ring.iter().enumerate() {
-        let b = ring[(i + 1) % ring.len()];
-        let edge = b.sub(a);
-        if edge.len() < 10. {
-            continue;
-        }
-        let dir = edge.norm();
-        let out = dir.right();
-        let key = id.wrapping_add(i as i64);
-        // Thinner snow under the parapet. Vary the band with the lee side.
-        let width = 0.46 + 0.56 * hash01(key, 172);
-        let inner = out.mul(-width);
-        let aa = a.add(dir.mul(width));
-        let bb = b.sub(dir.mul(width));
-        if [aa, bb].iter().all(|p| point_in_ring(p.add(inner), ring)) {
-            for (j, p) in [aa, bb].into_iter().enumerate() {
-                band(
-                    s,
-                    p,
-                    out,
-                    j == 0,
-                    [
-                        (-width, top + 0.014, snow),
-                        (-0.12, top + 0.014, dirty.mix(metal, 0.28)),
-                        (0., top + 0.014, metal),
-                    ],
-                );
-            }
-        }
-        // Low capped exhausts sit below the parapet. Reject concave cutouts.
-        for k in 0..(edge.len() / 14.).ceil().min(5.) as u32 {
-            let site = a
-                .lerp(b, (k as f32 + 0.5) / (edge.len() / 14.).ceil())
-                .sub(out.mul(3.6 + 1.8 * hash01(key, k + 52)));
-            if !point_in_ring(site, ring) || !margin(site) {
-                continue;
-            }
-            let yaw = dir.y.atan2(dir.x);
-            let t = hash01(key, 231 + k);
-            if t <= 0.29 || vents.iter().any(|p| p.dist(site) < 5.4) {
-                continue;
-            }
-            vents.push(site);
-            mound(
-                s,
-                site,
-                top + 0.012,
-                0.018,
-                1.45 + t * 0.48,
-                key.wrapping_add(k as i64),
-                dirty.mix(metal, 0.38),
-                snow,
-            );
-            {
-                s.boxed(
-                    site,
-                    top,
-                    [1.18, 0.42, 0.76],
-                    yaw,
-                    pal.get("parapet").mix(metal, 0.36),
-                );
-                s.boxed(site, top + 0.42, [1.31, 0.12, 0.85], yaw, metal);
-                s.boxed(site, top + 0.54, [1.25, 0.09, 0.8], yaw, snow);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::offset;
     use super::*;
 
     #[test]
-    fn neither_snow_nor_paint_runs_on_through_a_crossing() {
+    fn no_paint_runs_on_through_a_crossing() {
         let road = |width: f32, line: &[(f32, f32)]| Road {
             name: String::new(),
             name_ru: String::new(),
@@ -378,18 +280,6 @@ mod tests {
             road(10., &[(60., 4.), (90., 8.)]),
             road(10., &[(-60., 7.), (-20., 7.)]),
         ];
-        let (_, pal) = crate::load_heihe().unwrap();
-        let mut g = Soup::default();
-        street(&mut g, &roads, 0, 0., &pal);
-        let high: Vec<P2> = g.pos.iter().filter(|p| p[1] > 0.075).map(|p| P2::new(p[0], -p[2])).collect();
-        assert!(high.iter().all(|p| p.x.abs() > 4.2), "there is a bank of snow on the other road");
-        assert!([-1., 1.].iter().all(|side| high.iter().any(|p| (4.2..4.9).contains(&(p.x * side)))), "the bank ends in a point");
-        for x in [-55., -30., -8.5, 8.5, 30., 55.] {
-            for side in [-1., 1.] {
-                let snow = high.iter().any(|p| (p.x - x).abs() < 2. && (p.y * side - 5.).abs() < 5.);
-                assert_eq!(snow, x > -20. || side < 0., "snow at {x}, {side}");
-            }
-        }
         // A bend in the road alongside leaves no gap on its outer side.
         let bent = [road(10., &[(-60., 0.), (-20., 0.)]), road(10., &[(-60., 11.), (-40., 7.), (-20., 11.)])];
         let [_, beside] = near(&bent, 0, P2::new(-60., 0.), P2::new(-20., 0.));

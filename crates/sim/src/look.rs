@@ -47,18 +47,12 @@ impl Rgb {
 }
 
 /// Every colour Palette::seasonal reads from data/heihe/look.json.
-pub const SEASON_COLOURS: [&str; 21] = [
-    "granite_paving",
+pub const SEASON_COLOURS: [&str; 15] = [
     "verge_dormant_spring",
     "grass_summer",
     "grass_late_summer",
     "grass_autumn",
     "grass_autumn_straw",
-    "roof_port_light",
-    "roof_metal_red",
-    "roof_metal_blue",
-    "far_roof_red",
-    "far_roof_grey_metal",
     "road_dust_spring",
     "asphalt_summer_sun",
     "river_floes",
@@ -77,6 +71,17 @@ pub enum SnowCover {
     None,
     Patchy,
     Deep,
+}
+
+impl SnowCover {
+    /// How much of what could be under snow is.
+    pub fn lies(self) -> f32 {
+        match self {
+            SnowCover::None => 0.0,
+            SnowCover::Patchy => 0.52,
+            SnowCover::Deep => 1.0,
+        }
+    }
 }
 
 /// What the trees carry, and the grass under them.
@@ -153,9 +158,21 @@ impl Season {
     }
 }
 
+/// What the river is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum River {
+    /// A sheet from bank to bank.
+    #[default]
+    Frozen,
+    /// Floes jammed together and the new ice between them.
+    Floes,
+    Open,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Palette {
     colours: HashMap<String, Rgb>,
+    pub river: River,
     pub boards: Vec<(Rgb, Rgb)>,
     /// colour name -> the photograph it was read from
     pub sources: HashMap<String, String>,
@@ -214,29 +231,12 @@ impl Palette {
             Foliage::Autumn => pick(&["grass_autumn"]),
             Foliage::Fallen => pick(&["grass_autumn_straw"]),
         };
-        let snow = self.get("snow");
-        // Roofs: no photograph shows Heihe's roofs from above. Ordinary housing has red
-        // and blue metal roofs; flat roofs across the water read pale. Each building
-        // takes one of the three (facade.rs), and the far bank one of its own two.
-        for (key, from) in [
-            ("roof_top", "roof_port_light"),
-            ("roof_top_2", "roof_metal_red"),
-            ("roof_top_3", "roof_metal_blue"),
-            ("far_roof_top", "far_roof_red"),
-            ("far_roof_top_2", "far_roof_grey_metal"),
-        ] {
-            let Some(r) = pick(&[from]) else { continue };
-            match s.snow {
-                SnowCover::Deep => {}
-                SnowCover::Patchy => p.set(key, r.mix(snow, 0.5)),
-                SnowCover::None => p.set(key, r),
-            }
-        }
         match s.snow {
             SnowCover::Deep => {}
+            // The snow lies on it in patches: the game draws those (town.wesl).
             SnowCover::Patchy => {
                 if let Some(g) = bare_ground {
-                    p.set("snow_ground", g.mix(self.get("snow_ground"), 0.45));
+                    p.set("snow_ground", g);
                 }
             }
             SnowCover::None => {
@@ -257,15 +257,6 @@ impl Palette {
                 }
             }
         }
-        // Paving round the buildings (scene.rs): the town's granite, under the snow in
-        // winter.
-        if let Some(f) = pick(&["granite_paving"]) {
-            match s.snow {
-                SnowCover::Deep => {}
-                SnowCover::Patchy => p.set("forecourt", f.mix(self.get("snow_ground"), 0.45)),
-                SnowCover::None => p.set("forecourt", f),
-            }
-        }
         if s.thin_ice {
             // Floes and young ice. No photograph of the April break-up at Heihe was
             // found, so the November freeze-up stands in for both.
@@ -279,6 +270,7 @@ impl Palette {
                 p.set("river_ice_dark", g);
             }
             p.set("river_snow", Rgb::NONE);
+            p.river = River::Floes;
         } else if !s.river_open && s.snow != SnowCover::Deep {
             // The ice outlasts the snow on the banks. It keeps its winter face (the
             // scene mixes it with the ground colour, which is no longer snow), and
@@ -288,8 +280,9 @@ impl Palette {
             p.set("river_snow", if s.snow == SnowCover::Patchy { self.get("snow_ground") } else { Rgb::NONE });
         }
         if s.river_open {
-            // Open water under a clear sky is the sky's blue, deeper mid-river. Under
-            // cloud it reads grey (river_water_overcast); one colour is drawn for now.
+            // Open water under a clear sky is the sky's blue, deeper mid-river. (Under
+            // cloud it reads grey: the game sees to that, town.wesl.)
+            p.river = River::Open;
             if let Some(w) = pick(&["river_water_clear"]) {
                 p.set("river_surface", w);
             }

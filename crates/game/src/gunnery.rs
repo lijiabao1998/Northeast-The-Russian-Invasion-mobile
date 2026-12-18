@@ -23,8 +23,9 @@ use sim::walk::Ground;
 
 use crate::menu_ui::MenuScreen;
 use crate::play::puffs::{self, Puff};
+use crate::play::snow::Surface;
 use crate::play::{FigureAtlas, PlayState, TransientFx};
-use crate::{Eye, Heihe};
+use crate::{Eye, Heihe, EYE_OFFSET};
 
 /// The ring is never smaller than this: 2 standard deviations of a settled rifle
 /// at ten metres would be a dot.
@@ -267,7 +268,7 @@ type Labels<'w, 's, K, N> = Query<'w, 's, (&'static mut Text, &'static mut Node,
 #[allow(clippy::too_many_arguments)]
 fn draw_marks(
     play: Option<Res<PlayState>>,
-    heihe: Res<Heihe>,
+    (heihe, surface): (Res<Heihe>, Res<Surface>),
     look: Option<Res<MarkLook>>,
     menu: Option<Res<MenuScreen>>,
     map: Option<Res<crate::map_ui::TacticalMap>>,
@@ -294,6 +295,14 @@ fn draw_marks(
             .with_scale(Vec3::splat(size))
     };
     let on_screen = |p: Vec3| cam.world_to_viewport(cam_tf, p).ok();
+    // A ring on the street lies over the highest of the snow it goes round, and as
+    // much nearer the eye, which leaves it under the pointer.
+    let on_street = |p: P2, wide: f32| {
+        let r = wide * 0.5;
+        let rim = [(0.0, 0.0), (r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)];
+        let up = rim.iter().map(|&(x, y)| surface.at(P2::new(p.x + x, p.y + y))).fold(0.0f32, f32::max) + 0.04;
+        Transform::from_translation(Vec3::new(p.x, 0.0, -p.y) + EYE_OFFSET * (up / EYE_OFFSET.y)).with_scale(Vec3::splat(wide / RING_MESH))
+    };
 
     let showing = menu.as_deref().is_none_or(|m| *m == MenuScreen::Playing)
         && !map.as_ref().is_some_and(|m| m.open)
@@ -325,8 +334,13 @@ fn draw_marks(
                 } else {
                     let floor = (a.to.h / FLOOR_H).floor().max(0.0) * FLOOR_H;
                     // A drone's ring hangs in the air with it.
-                    let up = if a.to.h > 4.0 && !man && a.to.at.dist(target) > 0.5 { a.to.h } else { floor + 0.06 };
-                    Transform::from_xyz(a.to.at.x, up, -a.to.at.y).with_scale(Vec3::splat(wide / RING_MESH))
+                    let flying = a.to.h > 4.0 && !man && a.to.at.dist(target) > 0.5;
+                    if flying || floor > 0.0 {
+                        let up = if flying { a.to.h } else { floor + 0.06 };
+                        Transform::from_xyz(a.to.at.x, up, -a.to.at.y).with_scale(Vec3::splat(wide / RING_MESH))
+                    } else {
+                        on_street(a.to.at, wide)
+                    }
                 };
                 ring = Some((tf, mat.clone()));
                 if let Some((why, at)) = a.bar {
@@ -341,10 +355,7 @@ fn draw_marks(
                 // No gun: on a phone the ring is still where the militia go and
                 // things are thrown.
                 let man = touch.as_ref().is_some_and(|t| t.lock.is_some());
-                ring = Some((
-                    Transform::from_xyz(target.x, 0.06, -target.y),
-                    if man { look.target.clone() } else { look.spot.clone() },
-                ));
+                ring = Some((on_street(target, RING_MESH), if man { look.target.clone() } else { look.spot.clone() }));
             }
             if let Some(t) = pointed {
                 let words = vehicle_words(s, t, aim.as_ref().filter(|_| with_tube).zip(tube));

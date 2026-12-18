@@ -3,9 +3,8 @@
 
 use super::{frost, hash01, Palette, Rgb, Soup, P2};
 use crate::soup::linear;
+use crate::soup::v3::{add, cross, dot, norm, times, V};
 use std::f32::consts::TAU;
-
-type V = [f32; 3];
 
 /// One tree of the town: which of `Scene::tree_shapes` it is, and how it stands.
 #[derive(Clone, Copy, Debug)]
@@ -27,9 +26,11 @@ const SHAPES: usize = AVENUE + 2 * PARK;
 const HEAD: f32 = 2.6;
 
 pub(super) fn stand(city: &crate::city::City) -> Vec<Tree> {
+    // The outlines of the houses and the trees come from two maps: a few meet.
     city.trees
         .iter()
         .enumerate()
+        .filter(|(_, (at, _))| !super::building_near(city, *at, 0.25))
         .map(|(i, &(at, scale))| {
             let id = i as i64;
             let shape = (hash01(id, 3) * OLD as f32) as usize % OLD + if scale < 1.05 { OLD } else { 0 };
@@ -49,14 +50,26 @@ pub(super) fn in_park(at: P2, seed: i64) -> Tree {
     Tree { at, scale, yaw: hash01(seed, 5) * TAU, shape }
 }
 
+/// One somebody planted behind a block of flats, and nobody has cut back since.
+pub(super) fn in_yard(at: P2, seed: i64) -> Tree {
+    let kind = hash01(seed, 4);
+    let shape = if kind < 0.22 { AVENUE + (kind / 0.22 * PARK as f32) as usize % PARK } else { (hash01(seed, 5) * AVENUE as f32) as usize % AVENUE };
+    Tree { at, scale: 0.72 + 0.44 * hash01(seed, 6), yaw: hash01(seed, 7) * TAU, shape }
+}
+
 /// The snow swept up round their feet. It lies with the rest of the street's snow,
 /// and looks like it.
-pub(super) fn banks(trees: &[Tree], pal: &Palette, heaps: &mut Soup) {
-    let ground = pal.get("snow_ground");
+pub(super) fn banks(trees: &[Tree], net: &super::street::Network, walls: &super::street::Walls, pal: &Palette, heaps: &mut Soup) {
+    if pal.get("snow").is_none() {
+        return;
+    }
     for (i, t) in trees.iter().enumerate() {
         let id = 90_000 + i as i64;
         let size = t.scale * (0.80 + 0.45 * hash01(id, 5));
-        frost::mound(heaps, t.at, -0.05, 0.13 + 0.16 * size, 1.05 * size, id, pal.get("snow").mix(ground, 0.35), ground);
+        let (base, pen, colour) = super::street::under(net, t.at, pal);
+        heaps.pen = pen;
+        let wide = (1.05 * size).min(walls.off(t.at) + 0.1);
+        frost::mound(heaps, t.at, base - 0.01, 0.13 + 0.16 * size, wide, id, colour, 0.1 + 0.4 * hash01(id, 6));
     }
 }
 
@@ -71,26 +84,6 @@ pub(super) fn shapes(pal: &Palette) -> Vec<Soup> {
             }
         })
         .collect()
-}
-
-fn add(a: V, b: V) -> V {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn times(a: V, k: f32) -> V {
-    a.map(|v| v * k)
-}
-
-fn dot(a: V, b: V) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: V, b: V) -> V {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn norm(a: V) -> V {
-    times(a, 1.0 / dot(a, a).sqrt().max(1e-6))
 }
 
 /// What a limb is covered in: the bark, and the snow on whatever of it faces up.
@@ -457,7 +450,8 @@ mod tests {
             }
         }
         let stood = stand(&city);
-        assert_eq!(stood.len(), city.trees.len());
+        let gone = city.trees.len() - stood.len();
+        assert!((1..12).contains(&gone) && stood.iter().all(|t| !crate::scene::building_near(&city, t.at, 0.2)), "{gone} stood in a house");
         assert!((0..AVENUE).all(|k| stood.iter().filter(|t| t.shape == k).count() > 5), "every shape is used");
         let park: Vec<_> = crate::scene::build(&city, &pal).trees.split_off(stood.len());
         assert!((AVENUE..SHAPES).all(|k| park.iter().filter(|t| t.shape == k).count() > 5), "and in the park");

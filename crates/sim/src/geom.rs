@@ -142,9 +142,9 @@ pub fn simplify(ring: &[P2], tolerance: f32) -> Vec<P2> {
     let first: Vec<P2> = ring[a..=b].to_vec();
     let mut second: Vec<P2> = ring[b..].to_vec();
     second.extend_from_slice(&ring[..=a]);
-    let mut out = dp_line(&first, tolerance);
+    let mut out = simplify_line(&first, tolerance);
     out.pop();
-    let mut rest = dp_line(&second, tolerance);
+    let mut rest = simplify_line(&second, tolerance);
     rest.pop();
     out.extend(rest);
     if out.len() < 3 {
@@ -153,7 +153,8 @@ pub fn simplify(ring: &[P2], tolerance: f32) -> Vec<P2> {
     out
 }
 
-fn dp_line(line: &[P2], tolerance: f32) -> Vec<P2> {
+/// A line without those of its points that lie less than `tolerance` beside it; the ends stay.
+pub fn simplify_line(line: &[P2], tolerance: f32) -> Vec<P2> {
     if line.len() <= 2 {
         return line.to_vec();
     }
@@ -170,8 +171,8 @@ fn dp_line(line: &[P2], tolerance: f32) -> Vec<P2> {
     if worst <= tolerance {
         return vec![a, b];
     }
-    let mut left = dp_line(&line[..=at], tolerance);
-    let right = dp_line(&line[at..], tolerance);
+    let mut left = simplify_line(&line[..=at], tolerance);
+    let right = simplify_line(&line[at..], tolerance);
     left.pop();
     left.extend(right);
     left

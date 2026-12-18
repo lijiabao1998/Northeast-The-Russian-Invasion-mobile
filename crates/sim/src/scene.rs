@@ -1,16 +1,27 @@
 //! Everything in Heihe that is not a building: snow, the frozen river and its
-//! embankment, streets and pavements, lamps, pollarded trees, parked cars,
-//! the stone balls on Central Street, the Mother sculpture, and where each
-//! shop board hangs.
+//! embankment, streets and pavements, lamps, pollarded trees, parked cars, the
+//! landmarks (central, riverside, skyline), and where each shop board hangs.
 
 use crate::city::{Bank, City};
-use crate::facade;
+use crate::facade::{self, Known};
 use crate::geom::{hash01, nearest_on_segment, point_in_ring, P2};
-use crate::look::{dress, Palette, Rgb};
+use crate::look::{dress, Palette, Rgb, River};
 use crate::soup::{world, world_dir, Soup};
+use crate::surface::{Pen, Surface};
+use std::collections::HashMap;
 
+mod central;
+mod fittings;
 mod frost;
+mod plan;
+mod riverside;
+mod skyline;
+mod street;
+mod strolls;
 pub mod trees;
+mod yards;
+pub use frost::mound;
+pub use plan::plan;
 
 pub struct Board {
     pub centre: [f32; 3],
@@ -30,11 +41,16 @@ pub struct Block {
     pub id: i64,
     pub footprint: Vec<P2>,
     pub height: f32,
+    /// All of it.
     pub solid: Soup,
-    pub glass: Soup,
-    pub lit: Soup,
+    /// What stands in for it, see-through, while it is cut away (facade::Built::ghost).
+    pub ghost: Soup,
     /// Its corner crown's triangles in the world, as drawn (facade::Built::crown).
     pub crown: Vec<[[f32; 3]; 3]>,
+    /// Where its walls stand further out than facade::SKIN: balconies.
+    pub bulges: Vec<facade::Bulge>,
+    /// Where one comes out of it, and which way (facade::Built::doors).
+    pub doors: Vec<(P2, P2)>,
 }
 
 #[derive(Default)]
@@ -43,8 +59,9 @@ pub struct Scene {
     /// The far bank, all in one: it is across the ice and never in the way.
     pub buildings: Soup,
     pub blocks: Vec<Block>,
-    pub glass: Soup,
-    pub lit: Soup,
+    /// What the walls of each building leave room for: with it any of them can be drawn
+    /// again (facade::build), with holes in it (facade::breach).
+    pub known: HashMap<i64, Known>,
     pub props: Soup,
     /// Snow shovelled off the road and swept up round the trees.
     pub heaps: Soup,
@@ -56,6 +73,7 @@ pub struct Scene {
     pub lamp_posts: Vec<([f32; 3], usize)>,
     pub boards: Vec<Board>,
     pub stands: Vec<Stand>,
+    pub landmarks: Vec<Landmark>,
     pub trees: Vec<trees::Tree>,
     /// What they look like at this time of the year.
     pub tree_shapes: Vec<Soup>,
@@ -72,6 +90,17 @@ pub struct Stand {
     pub paint: Rgb,
     /// Left alone since the snow came: it lies on it.
     pub snowed: bool,
+}
+
+/// A model there is only one or two of in the town (tools/models/landmarks.py).
+#[derive(Clone, Copy, Debug)]
+pub struct Landmark {
+    pub model: &'static str,
+    pub at: P2,
+    /// How high its foot is. The figures begin on top of their plinths.
+    pub up: f32,
+    /// The way it looks.
+    pub dir: P2,
 }
 
 fn along(line: &[P2], every: f32, mut each: impl FnMut(P2, P2)) {
@@ -92,8 +121,7 @@ fn offset(line: &[P2], by: f32) -> Vec<P2> {
     // Positive `by` is to the right of travel.
     let mut out = Vec::with_capacity(line.len());
     for i in 0..line.len() {
-        let before = if i > 0 { line[i].sub(line[i - 1]).norm() } else { line[1].sub(line[0]).norm() };
-        let after = if i + 1 < line.len() { line[i + 1].sub(line[i]).norm() } else { before };
+        let (before, after) = crate::soup::bend(line, i);
         let dir = before.add(after).norm();
         out.push(line[i].add(dir.right().mul(by)));
     }
@@ -102,19 +130,23 @@ fn offset(line: &[P2], by: f32) -> Vec<P2> {
 
 pub fn build(city: &City, pal: &Palette) -> Scene {
     let mut scene = Scene::default();
-    ground(city, pal, &mut scene.ground);
+    scene.boards = boards(city, pal, &mut scene.props);
 
+    let known = known(city, &scene.boards);
+    let nothing = Known::default();
+    let (mut doors, mut shops) = (Vec::new(), Vec::new());
     for b in &city.buildings {
-        let mut built = facade::build(b, dress(b, city), pal);
+        let built = facade::build(b, dress(b, city), pal, known.get(&b.id).unwrap_or(&nothing));
         if b.bank == Bank::China {
-            frost::roof(&mut built.solid, &b.footprint, b.height, b.id, pal);
-            scene.blocks.push(Block { id: b.id, footprint: b.footprint.clone(), height: b.height, solid: built.solid, glass: built.glass, lit: built.lit, crown: built.crown });
+            doors.extend(&built.doors);
+            shops.extend(built.shops);
+            scene.blocks.push(Block { id: b.id, footprint: b.footprint.clone(), height: b.height, solid: built.solid, ghost: built.ghost, crown: built.crown, bulges: built.bulges, doors: built.doors });
         } else {
             scene.buildings.append(&built.solid);
-            scene.glass.append(&built.glass);
-            scene.lit.append(&built.lit);
         }
     }
+
+    scene.known = known;
 
     lamps(city, pal, &mut scene);
     scene.trees = trees::stand(city);
@@ -123,14 +155,62 @@ pub fn build(city: &City, pal: &Palette) -> Scene {
     cars(city, pal, &mut scene.stands);
     trikes(city, pal, &mut scene.stands);
     bins(city, pal, &mut scene.stands);
-    central_street(city, pal, &mut scene);
-    goods_arch(city, pal, &mut scene);
-    mother(city, pal, &mut scene);
-    riverfront(city, pal, &mut scene);
-    snow_piles(city, pal, &mut scene.heaps);
-    trees::banks(&scene.trees, pal, &mut scene.heaps);
-    scene.boards = boards(city, pal, &mut scene.props);
+    central::street(city, pal, &mut scene);
+    central::goods_arches(city, pal, &mut scene);
+    central::mother(city, pal, &mut scene);
+    riverside::front(city, pal, &mut scene);
+    skyline::wheel(city, pal, &mut scene);
+    skyline::tower(pal, &mut scene);
+    skyline::ropeway(city, pal, &mut scene);
+    skyline::far_bank(city, pal, &mut scene);
+    ground(city, pal, &doors, &shops, &mut scene);
     scene
+}
+
+/// Everything that is walked and driven on, and the snow lying on it.
+fn ground(city: &City, pal: &Palette, doors: &[(P2, P2)], shops: &[(P2, P2)], scene: &mut Scene) {
+    let Scene { ground: g, heaps, props, stands, trees, .. } = scene;
+    let net = street::Network::new(&city.roads);
+    let edges = net.kerbs();
+    let walls = street::Walls::new(city);
+    let zebras = street::zebras(&city.roads, &net);
+    yards::field(g, pal);
+    river(city, pal, g);
+    yards::shopfronts(g, &net, &walls, city, shops, pal);
+    yards::behind(&mut yards::Lot { g, heaps, props, stands, trees }, &net, &walls, city, doors, pal);
+    street::carriageways(g, &net, &zebras, &city.roads, pal);
+    street::pavements(g, &net, &edges, &walls, city, pal);
+    strolls::promenades(g, &net, &walls, city, pal);
+    street::cleared(g, heaps, &net, &edges, &zebras, city, pal);
+    square(city, pal, g);
+    trees::banks(trees, &net, &walls, pal, heaps);
+}
+
+/// What the walls of each building have to leave room for: the doors and windows of the
+/// rooms behind them, and the boards that hang on them.
+pub fn known(city: &City, boards: &[Board]) -> HashMap<i64, Known> {
+    let outline: HashMap<i64, &[P2]> = city.buildings.iter().map(|b| (b.id, b.footprint.as_slice())).collect();
+    let mut out: HashMap<i64, Known> = HashMap::new();
+    for room in crate::interior::build_interiors(city) {
+        if let Some(ring) = outline.get(&room.building_id) {
+            out.entry(room.building_id).or_default().fronts.extend(facade::Front::of(ring, &room));
+        }
+    }
+    for board in boards {
+        let (at, normal) = (P2::new(board.centre[0], -board.centre[2]), P2::new(board.normal[0], -board.normal[2]));
+        for b in city.buildings.iter().filter(|b| b.bank == Bank::China && b.centroid.dist(at) < 140.0) {
+            let n = b.footprint.len();
+            for i in 0..n {
+                let (a, c) = (b.footprint[i], b.footprint[(i + 1) % n]);
+                let dir = c.sub(a).norm();
+                let (s, off) = (at.sub(a).dot(dir), at.sub(a).dot(dir.right()));
+                if dir.right().dot(normal) > 0.98 && (0.1..0.5).contains(&off) && s > -board.width * 0.5 && s < a.dist(c) + board.width * 0.5 {
+                    out.entry(b.id).or_default().boards.push((i, s - board.width * 0.5, s + board.width * 0.5));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn oct_prism(soup: &mut Soup, at: P2, h0: f32, h1: f32, r0: f32, r1: f32, colour: Rgb) {
@@ -169,6 +249,15 @@ fn building_near(city: &City, p: P2, margin: f32) -> bool {
     false
 }
 
+/// `p`, or if the map has it in a house, `by` metres in front of the nearest wall.
+fn before_house(city: &City, p: P2, by: f32) -> P2 {
+    let Some(b) = city.buildings.iter().find(|b| b.bank == Bank::China && b.centroid.dist(p) < 85.0 && point_in_ring(p, &b.footprint)) else { return p };
+    let n = b.footprint.len();
+    let sides = (0..n).map(|i| (b.footprint[i], b.footprint[(i + 1) % n]));
+    let foot = |s: &(P2, P2)| nearest_on_segment(p, s.0, s.1);
+    sides.min_by(|x, y| p.dist(foot(x)).total_cmp(&p.dist(foot(y)))).map_or(p, |s| foot(&s).add(s.1.sub(s.0).norm().right().mul(by)))
+}
+
 fn smooth_river_out(bank: &[P2]) -> P2 {
     if bank.len() < 2 {
         return P2::new(0.40, 0.92).norm();
@@ -198,231 +287,251 @@ fn park_walk(city: &City) -> Vec<P2> {
 
 const PARK_WALK_W: f32 = 4.2;
 
-fn ground(city: &City, pal: &Palette, g: &mut Soup) {
-    let snow = pal.get("snow_ground");
-    let field = [P2::new(-1500.0, -1100.0), P2::new(1300.0, -1100.0), P2::new(1300.0, 2400.0), P2::new(-1500.0, 2400.0)];
-    g.flat(&field, -0.06, snow);
-    // Paving round the buildings, once the snow has gone (in winter it lies under
-    // the snow and is not drawn).
-    let forecourt = pal.get_or("forecourt", Rgb::NONE);
-    if !forecourt.is_none() {
-        // Four metres all round: a strip along each wall and a round at each corner
-        // (one ribbon round the whole ring would spike out at sharp corners).
-        const AROUND: f32 = 4.0;
-        let round: Vec<P2> = (0..8)
-            .map(|k| {
-                let t = k as f32 * std::f32::consts::TAU / 8.0;
-                P2::new(t.cos(), t.sin()).mul(AROUND)
-            })
-            .collect();
-        for b in city.buildings.iter().filter(|b| b.bank == Bank::China && b.footprint.len() >= 3) {
-            let n = b.footprint.len();
-            for i in 0..n {
-                let (a, c) = (b.footprint[i], b.footprint[(i + 1) % n]);
-                if a.dist(c) >= 0.3 {
-                    g.ribbon(&[a, c], AROUND * 2.0, 0.004, forecourt);
-                }
-                let at: Vec<P2> = round.iter().map(|r| a.add(*r)).collect();
-                g.flat(&at, 0.004, forecourt);
-            }
-        }
-    }
+/// Where the paths on the map begin and end.
+fn path_ends(city: &City) -> impl Iterator<Item = P2> + '_ {
+    city.roads.iter().filter(|r| r.pedestrian() && r.line.len() > 1).flat_map(|r| [r.line[0], r.line[r.line.len() - 1]])
+}
 
-    // The Heilongjiang, frozen: continuous frosted snow-ice base + subtle mid-river glare + organic pressure cracks.
-    if city.bank.len() >= 2 {
-        let ice = pal.get("river_ice");
-        // The river's face: frosted ice in winter, water once it is open.
-        let base_ice = pal.get_or("river_surface", ice.mix(snow, 0.34));
-        // Snow lying on the ice (none on open water).
-        let river_snow = pal.get_or("river_snow", snow);
-        let river_out = smooth_river_out(&city.bank);
-        for w in city.bank.windows(2) {
-            let far0 = w[0].add(river_out.mul(780.0));
-            let far1 = w[1].add(river_out.mul(780.0));
-            let mut ring = vec![w[0], w[1], far1, far0];
+/// The same in the stretches there are of it: where a path on the map runs beside it there
+/// is only that one, and the walk turns into it. With each stretch, at which of its ends it
+/// simply stops.
+fn park_walks(city: &City) -> Vec<(Vec<P2>, [bool; 2])> {
+    let line = yards::stations(&park_walk(city), |_| 5.0);
+    let paths = || city.roads.iter().filter(|r| r.pedestrian()).flat_map(|r| r.line.windows(2));
+    let path = |p: P2| paths().map(|w| crate::geom::nearest_on_segment(p, w[0], w[1])).min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
+    // Where the path itself begins or ends there, right at its end.
+    let joint = |p: P2| path_ends(city).find(|e| e.dist(p) < 12.0).or_else(|| path(p));
+    let beside: Vec<bool> = line.iter().map(|&p| path(p).is_some_and(|q| q.dist(p) < 7.5)).collect();
+    let mut out = Vec::new();
+    let mut from = 0;
+    for part in beside.chunk_by(|a, b| a == b) {
+        let to = from + part.len();
+        if !part[0] && part.len() > 4 {
+            let mut walk = line[from..to].to_vec();
+            walk.splice(0..0, (from > 0).then(|| joint(line[from.saturating_sub(2)])).flatten());
+            walk.extend((to < line.len()).then(|| joint(line[(to + 1).min(line.len() - 1)])).flatten());
+            out.push((walk, [from == 0, to == line.len()]));
+        }
+        from = to;
+    }
+    out
+}
+
+/// The Heilongjiang, and what runs along it: the promenade and the walk through the park.
+fn river(city: &City, pal: &Palette, g: &mut Soup) {
+    if city.bank.len() < 2 {
+        return;
+    }
+    let snow = pal.get("snow_ground");
+    let sheet = pal.get("river_ice");
+    // The river's face: frosted ice in winter, water once it is open.
+    let base_ice = pal.get_or("river_surface", sheet.mix(snow, 0.22));
+    let river_out = smooth_river_out(&city.bank);
+    let ice = match pal.river {
+        // With the wind's snow on it.
+        River::Frozen => Pen::new(Surface::Packed, 0.62, 0.0),
+        River::Floes => Pen::new(Surface::Floes, 0.0, 0.0),
+        River::Open => Pen::new(Surface::Water, 0.0, 0.0),
+    }
+    .along(river_out);
+    g.pen = ice;
+    // Over to the other bank: how far out, how deep it looks, how much snow lies there.
+    // Open water is a darker blue in the middle; of new ice only that along the shores has
+    // lain long enough to have any snow.
+    let across: &[(f32, f32, f32)] = match pal.river {
+        River::Frozen => &[(0.0, 0.0, 0.62), (780.0, 0.0, 0.62)],
+        River::Floes => &[(0.0, 0.0, 0.95), (9.0, 0.0, 0.74), (18.0, 0.0, 0.46), (30.0, 0.0, 0.0), (692.0, 0.0, 0.0), (712.0, 0.0, 0.6), (780.0, 0.0, 0.95)],
+        River::Open => &[(0.0, 0.0, 0.0), (60.0, 0.35, 0.0), (210.0, 0.80, 0.0), (540.0, 0.80, 0.0), (690.0, 0.35, 0.0), (780.0, 0.0, 0.0)],
+    };
+    let looks = |&(_, deep, snow): &(f32, f32, f32)| {
+        let colour = if pal.river == River::Open { base_ice.mix(sheet, deep) } else { base_ice };
+        (crate::soup::linear(colour), Pen { snow, ..ice }.uv())
+    };
+    for w in city.bank.windows(2) {
+        for (near, far) in across.iter().zip(&across[1..]) {
+            let mut ring = [w[0].add(river_out.mul(near.0)), w[1].add(river_out.mul(near.0)), w[1].add(river_out.mul(far.0)), w[0].add(river_out.mul(far.0))];
+            let nearer = [ring[0], ring[1]];
             if crate::geom::signed_area(&ring) < 0.0 {
                 ring.reverse();
             }
             if crate::geom::signed_area(&ring) > 0.5 {
+                let from = g.pos.len();
                 g.flat(&ring, -0.03, base_ice);
+                for k in from..g.pos.len() {
+                    let p = P2::new(g.pos[k][0], -g.pos[k][2]);
+                    (g.col[k], g.uv[k]) = looks(if nearer.iter().any(|q| q.dist(p) < 0.01) { near } else { far });
+                }
             }
         }
-        let smooth = decimate_bank(&city.bank, 12);
-        // Near-shore and far-shore snow-drift aprons.
-        for (idx, (dist_out, width)) in [(12.0f32, 22.0f32), (710.0, 26.0)].into_iter().enumerate() {
-            let apron: Vec<P2> = smooth.iter().map(|p| p.add(river_out.mul(dist_out))).collect();
-            g.ribbon(&apron, width, -0.021 + idx as f32 * 0.0005, river_snow.mix(base_ice, 0.32));
-        }
-        // Broad, gentle low-contrast mid-river wind-scoured blue-ice sheen.
-        let mid_channel: Vec<P2> = smooth.iter().map(|p| p.add(river_out.mul(225.0))).collect();
-        g.ribbon(&mid_channel, 145.0, -0.025, ice.mix(base_ice, 0.55));
-        // Three subtle organic pressure-crack / wind-ridge hairline streaks across the ice sheet.
-        let crack_col = pal.get("river_ice_dark").mix(base_ice, 0.55);
-        for (ci, (base_off, amp, w)) in [(48.0f32, 14.0f32, 0.8f32), (162.0, 22.0, 1.05), (335.0, 18.0, 0.72)]
-            .into_iter()
+    }
+    let smooth = decimate_bank(&city.bank, 12);
+    if pal.river == River::Frozen {
+        on_the_ice(city, pal, g, ice, base_ice, &smooth, river_out);
+    }
+
+    // The promenade on this bank: slabs, a darker course along each edge, swept down
+    // its middle. The brick walk through the park, and the far bank's embankment.
+    let stone = pal.get("granite_paving");
+    let dir = city.bank[city.bank.len() - 1].sub(city.bank[0]).norm();
+    g.pen = Pen::new(Surface::Slabs, 0.8, 0.5).along(dir);
+    let quay = offset(&city.bank, 5.0);
+    // The foot of the wall, on the river's side of it.
+    g.ribbon(&offset(&city.bank, 0.2), 0.8, 0.0165, pal.get("embankment").mix(stone, 0.3));
+    g.laid(&quay, &[(-4.5, 0.95, 0.2), (-2.4, 0.5, 0.95), (0.6, 0.42, 1.0), (4.5, 0.95, 0.25)], 0.02, stone);
+    for x in [-3.6f32, 3.6] {
+        g.pen = Pen::new(Surface::Slabs, 0.85, 0.4).along(dir);
+        g.ribbon(&offset(&city.bank, 5.0 + x), 0.6, 0.0235, pal.get("granite_dark").mix(stone, 0.25));
+    }
+    g.pen = Pen::new(Surface::Pavers, 0.8, 0.5).along(dir);
+    let half = PARK_WALK_W * 0.5;
+    let (paved, way) = (pal.get("promenade_paving_red"), g.pen);
+    for (walk, stops) in park_walks(city) {
+        let ends = [(walk[0], stops[0]), (walk[walk.len() - 1], stops[1])];
+        yards::strip(g, &walk, &[-half, -half * 0.4, half * 0.4, half], 0.024, |p, x| {
+            let (snow, wear) = if x.abs() < half * 0.5 { (0.82, 0.9) } else { (0.97, 0.2) };
+            // Nobody goes on past where it stops: there it lies under the snow.
+            let open = ends.iter().filter(|e| e.1).map(|e| p.dist(e.0) / 16.0).fold(1.0, f32::min);
+            (Pen { snow: 1.0 - (1.0 - snow) * open, wear: wear * open, ..way }, paved)
+        });
+    }
+    // A round place where a path on the map ends at it.
+    let line = park_walk(city);
+    for at in path_ends(city).filter(|&p| dist_to_poly_local(p, &line) < 7.5) {
+        let round = |r: f32| (0..28).map(|k| std::f32::consts::TAU * k as f32 / 28.0).map(|a| at.add(P2::new(a.cos(), a.sin()).mul(r))).collect::<Vec<_>>();
+        g.pen = Pen { snow: 0.9, wear: 0.5, ..way };
+        g.flat(&round(PARK_WALK_W * 0.74), 0.0712, pal.get("granite_dark").mix(stone, 0.25));
+        g.flat(&round(PARK_WALK_W * 0.74 - 0.28), 0.0718, paved);
+    }
+    let far_shore: Vec<P2> = smooth.iter().map(|p| p.add(river_out.mul(725.0))).collect();
+    g.pen(Surface::Concrete, 0.6, 0.5);
+    g.ribbon(&far_shore, 6.5, 0.15, pal.get("embankment"));
+}
+
+/// What there is to see on a sheet that lies from bank to bank: where the wind has swept it,
+/// where it has cracked, its drifts, and the tracks of the hovercraft.
+fn on_the_ice(city: &City, pal: &Palette, g: &mut Soup, ice: Pen, base_ice: Rgb, smooth: &[P2], river_out: P2) {
+    g.pen = ice;
+    // What the wind has driven up along both shores, thinning out over the ice.
+    let river_snow = pal.get_or("river_snow", pal.get("snow_ground"));
+    for (idx, (dist_out, width)) in [(12.0f32, 24.0f32), (710.0, 28.0)].into_iter().enumerate() {
+        let apron: Vec<P2> = smooth.iter().map(|p| p.add(river_out.mul(dist_out))).collect();
+        let half = width * 0.5;
+        g.laid(&apron, &[(-half, 0.62, 0.0), (-half * 0.4, 0.96, 0.1), (half * 0.4, 0.96, 0.1), (half, 0.62, 0.0)], -0.021 + idx as f32 * 0.0005, river_snow.mix(base_ice, 0.55));
+    }
+    // Swept bare in the middle, where it blows hardest.
+    let mid_channel: Vec<P2> = smooth.iter().map(|p| p.add(river_out.mul(225.0))).collect();
+    g.laid(&mid_channel, &[(-78.0, 0.62, 0.0), (-34.0, 0.34, 0.0), (34.0, 0.34, 0.0), (78.0, 0.62, 0.0)], -0.025, base_ice);
+    // Cracks right along the sheet, where the ice has pressed and opened.
+    let crack_col = pal.get("river_ice_dark").mix(base_ice, 0.35);
+    g.pen = Pen { snow: 0.12, ..ice };
+    for (ci, (base_off, amp, w)) in [(48.0f32, 14.0f32, 0.36f32), (162.0, 22.0, 0.5), (335.0, 18.0, 0.4)].into_iter().enumerate() {
+        let crack: Vec<P2> = city
+            .bank
+            .iter()
+            .step_by(3)
             .enumerate()
-        {
-            let crack: Vec<P2> = smooth
-                .iter()
-                .enumerate()
-                .map(|(i, p)| p.add(river_out.mul(base_off + ((i as f32 * 0.85 + ci as f32 * 1.9).sin()) * amp)))
-                .collect();
-            g.ribbon(&crack, w, -0.018 + ci as f32 * 0.0004, crack_col);
+            .map(|(i, p)| {
+                let stray = (i as f32 * 0.21 + ci as f32 * 1.9).sin() * amp + 3.2 * (hash01(i as i64, 8300 + ci as u32) - 0.5);
+                p.add(river_out.mul(base_off + stray))
+            })
+            .collect();
+        g.ribbon(&crack, w, -0.018 + ci as f32 * 0.0004, crack_col);
+        // And the side cracks running off it.
+        for (i, p) in crack.iter().enumerate().skip(1).step_by(3) {
+            let t = |salt: u32| hash01(i as i64 * 7 + ci as i64, salt);
+            let dir = river_out.mul(if t(8310) < 0.5 { 1.0 } else { -1.0 }).add(river_out.right().mul(1.6 * (t(8311) - 0.5)));
+            let (a, b) = (p.add(dir.mul(5.0 + 6.0 * t(8312))), p.add(dir.mul(13.0 + 14.0 * t(8313))).add(river_out.right().mul(5.0 * (t(8314) - 0.5))));
+            g.ribbon(&[*p, a, b], w * 0.5, -0.0165 + ci as f32 * 0.0004, crack_col);
         }
-        // Four staggered short wind-drifted snow patches along the river surface.
-        let patch_col = river_snow.mix(base_ice, 0.40);
-        for (pi, (i0, len, dist_out, w)) in [
-            (0usize, 5usize, 78.0f32, 7.5f32),
-            (3, 6, 148.0, 9.5),
-            (6, 5, 195.0, 6.5),
-            (8, 6, 285.0, 10.5),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let lo = i0.min(smooth.len().saturating_sub(2));
-            let hi = (lo + len).min(smooth.len());
-            if hi >= lo + 2 {
-                let seg: Vec<P2> = smooth[lo..hi]
-                    .iter()
-                    .enumerate()
-                    .map(|(j, p)| p.add(river_out.mul(dist_out + (j as f32 * 1.1).cos() * 4.5)))
-                    .collect();
-                g.ribbon(&seg, w, -0.016 + pi as f32 * 0.0005, patch_col);
+    }
+    // Long drifts the wind has laid over it, all the same way: tails that begin and
+    // end in nothing.
+    g.pen = Pen { snow: 1.0, ..ice };
+    let (west, east) = (city.bank[0], city.bank[city.bank.len() - 1]);
+    let drifts = (west.dist(east) / 26.0) as i64;
+    let wind = P2::new(0.82, -0.57);
+    for k in 0..drifts {
+        let t = |salt: u32| hash01(k, salt);
+        let shore = city.bank[((k as f32 + t(8320)) / drifts as f32 * (city.bank.len() - 1) as f32) as usize];
+        let at = shore.add(river_out.mul(26.0 + 640.0 * t(8321) * t(8322)));
+        let way = wind.add(wind.right().mul(0.34 * (t(8323) - 0.5))).norm();
+        let (long, wide) = (9.0 + 26.0 * t(8324), 0.9 + 1.9 * t(8325));
+        let n = 6;
+        let base = g.pos.len() as u32;
+        for i in 0..=n {
+            let s = i as f32 / n as f32;
+            let body = (s * (1.0 - s) * 4.0).powf(0.6) * (1.25 - 0.5 * s);
+            let mid = at.add(way.mul(long * (s - 0.5))).add(way.right().mul(1.1 * (hash01(k * 16 + i as i64, 8326) - 0.5)));
+            for (x, lies) in [(-1.0f32, 0.62f32), (-0.35, 0.62 + 0.38 * body), (0.35, 0.62 + 0.38 * body), (1.0, 0.62)] {
+                g.pos.push(world(mid.add(way.right().mul(x * wide * (0.25 + 0.75 * body))), -0.016 + (k % 8) as f32 * 0.0004));
+                g.nor.push([0.0, 1.0, 0.0]);
+                g.col.push(crate::soup::linear(base_ice));
+                g.uv.push(Pen { snow: lies, ..g.pen }.uv());
             }
         }
-
-        // The Chinese riverside promenade + inland Heilongjiang Park stone-brick walkway + far-bank embankment.
-        g.ribbon(&offset(&city.bank, 5.0), 9.0, 0.02, pal.get("granite_paving"));
-        g.ribbon(&park_walk(city), PARK_WALK_W, 0.024, pal.get("pavement_brick").mix(pal.get_or("snow_tint", snow), 0.14));
-        let far_shore: Vec<P2> = smooth.iter().map(|p| p.add(river_out.mul(725.0))).collect();
-        g.ribbon(&far_shore, 6.5, 0.15, pal.get("embankment"));
-
-        // Curved winter patrol / hovercraft apron trails leading out from the winter slipway.
-        let along_bank = P2::new(-river_out.y, river_out.x);
-        let slipway_start = P2::new(-95.0, 82.0);
-        let ice_trail = [
-            slipway_start,
-            slipway_start.add(river_out.mul(55.0)).add(along_bank.mul(12.0)),
-            slipway_start.add(river_out.mul(160.0)).add(along_bank.mul(45.0)),
-            slipway_start.add(river_out.mul(340.0)).add(along_bank.mul(70.0)),
-            slipway_start.add(river_out.mul(560.0)).add(along_bank.mul(30.0)),
-            slipway_start.add(river_out.mul(710.0)).add(along_bank.mul(-10.0)),
-        ];
-        for side in [-1.4f32, 1.4] {
-            g.ribbon(&offset(&ice_trail, side), 0.75, -0.010, pal.get("river_ice_dark").mix(river_snow, 0.3));
+        for i in 0..n {
+            for j in 0..3 {
+                let a = base + i * 4 + j;
+                g.idx.extend_from_slice(&[a, a + 1, a + 4, a + 1, a + 5, a + 4]);
+            }
         }
     }
 
-    let winter = !pal.get("snow").is_none();
-    let brick = pal.get("pavement_brick").mix(pal.get_or("snow_tint", snow), if winter { 0.62 } else { 0.18 });
-    let asphalt = pal.get("asphalt").mix(pal.get("asphalt_snow_film"), 0.42);
-    for (i, road) in city.roads.iter().enumerate() {
-        let lift = i as f32 * 0.0006;
-        if winter {
-            frost::street(g, &city.roads, i, lift, pal);
-        }
-        if road.pedestrian() {
-            if !winter {
-                g.ribbon(&road.line, road.width.max(3.0), 0.03 + lift, pal.get("granite_paving"));
-            }
-            if road.width >= 8.0 {
-                g.ribbon(&road.line, 1.6, 0.034 + lift, pal.get("granite_dark"));
-            }
-            if road.name == "中央街" {
-                for side in [-1.0f32, 1.0] {
-                    g.ribbon(&offset(&road.line, side * (road.width * 0.5 - 1.8)), 0.32, 0.036 + lift, pal.get("tactile_yellow"));
-                }
-            }
-            continue;
-        }
-        g.ribbon(&road.line, road.width + 7.0, 0.012 + lift, brick);
-        if !winter {
-            g.ribbon(&road.line, road.width, 0.04 + lift, asphalt);
-        }
-        if road.width >= 8.5 {
-            let yellow = pal.get("road_line_yellow");
-            for part in frost::between(&city.roads, i, &road.line, true) {
-                g.ribbon(&part, 0.16, 0.05 + lift, yellow.mix(asphalt, if winter { 0.40 } else { 0.0 }));
-            }
-            for side in [-1.0f32, 1.0] {
-                for part in frost::between(&city.roads, i, &offset(&road.line, side * (road.width * 0.5 - 0.12)), false) {
-                    g.ribbon(&part, 0.14, 0.048 + lift, yellow);
-                }
-            }
-        }
-        if winter { continue; }
-        // Broad wear on the dry road.
-        for side in [-1.0f32, 1.0] {
-            g.ribbon(&offset(&road.line, side * road.width * 0.24), 0.9, 0.045 + lift, pal.get("asphalt").mix(asphalt, 0.5));
-        }
-    }
-    // Zebra crosswalks at the main downtown intersections.
-    let xings = [
-        P2::new(-139.5, -256.1),
-        P2::new(-188.3, -353.4),
-        P2::new(-97.1, -167.0),
-        P2::new(-378.8, -258.1),
-        P2::new(-332.0, -162.4),
-        P2::new(-493.2, -203.9),
-        P2::new(-446.6, -106.3),
+    // Where the hovercraft run out from the slipway.
+    let along_bank = P2::new(-river_out.y, river_out.x);
+    let slipway_start = P2::new(-95.0, 82.0);
+    let ice_trail = [
+        slipway_start,
+        slipway_start.add(river_out.mul(55.0)).add(along_bank.mul(12.0)),
+        slipway_start.add(river_out.mul(160.0)).add(along_bank.mul(45.0)),
+        slipway_start.add(river_out.mul(340.0)).add(along_bank.mul(70.0)),
+        slipway_start.add(river_out.mul(560.0)).add(along_bank.mul(30.0)),
+        slipway_start.add(river_out.mul(710.0)).add(along_bank.mul(-10.0)),
     ];
-    let stripe_col = pal.get("zebra_white").mix(pal.get("asphalt_snow_film"), 0.25);
-    for ix in xings {
-        for road in city.roads.iter().filter(|r| !r.pedestrian() && r.width >= 6.0) {
-            for k in 0..road.line.len() {
-                if road.line[k].dist(ix) > 2.0 {
-                    continue;
-                }
-                let mut dirs = Vec::new();
-                if k > 0 && road.line[k - 1].dist(road.line[k]) > 8.0 {
-                    dirs.push(road.line[k - 1].sub(road.line[k]).norm());
-                }
-                if k + 1 < road.line.len() && road.line[k + 1].dist(road.line[k]) > 8.0 {
-                    dirs.push(road.line[k + 1].sub(road.line[k]).norm());
-                }
-                for away in dirs {
-                    let side = away.right();
-                    for s in 0..6 {
-                        let across = (s as f32 - 2.5) * (road.width * 0.13);
-                        let c = ix.add(away.mul(6.5)).add(side.mul(across));
-                        let ring = [
-                            c.sub(side.mul(0.225)).sub(away.mul(1.6)),
-                            c.add(side.mul(0.225)).sub(away.mul(1.6)),
-                            c.add(side.mul(0.225)).add(away.mul(1.6)),
-                            c.sub(side.mul(0.225)).add(away.mul(1.6)),
-                        ];
-                        g.flat(&ring, 0.058, stripe_col);
-                    }
-                }
+    g.pen = Pen { snow: 0.4, wear: 1.0, ..ice };
+    for side in [-1.4f32, 1.4] {
+        g.laid(&offset(&ice_trail, side), &[(-0.7, 0.62, 0.3), (-0.25, 0.30, 1.0), (0.25, 0.30, 1.0), (0.7, 0.62, 0.3)], -0.010, pal.get("river_ice_dark").mix(river_snow, 0.3));
+    }
+}
+
+/// How far Mother Square reaches from the sculpture, and how far towards the river.
+const PLAZA: (f32, f32) = (26.5, 16.0);
+
+/// An eight-sided ring round `at`, flatter on its north side, where the embankment is.
+fn plaza(at: P2, (r, north): (f32, f32)) -> Vec<P2> {
+    (0..8)
+        .map(|k| {
+            let a = (k as f32 + 0.5) * std::f32::consts::TAU / 8.0;
+            at.add(P2::new(a.cos() * r, a.sin() * if a.sin() > 0.0 { north } else { r }))
+        })
+        .collect()
+}
+
+/// Mother Square: an eight-sided plaza in two kinds of granite round the sculpture.
+fn square(city: &City, pal: &Palette, g: &mut Soup) {
+    let (light, dark) = (pal.get("granite_paving"), pal.get("granite_dark"));
+    for l in city.landmarks.iter().filter(|l| l.kind == "sculpture") {
+        let ring = |r: f32, north: f32| plaza(l.at, (r, north));
+        g.pen = Pen::new(Surface::Slabs, 0.62, 0.6);
+        g.flat(&plaza(l.at, PLAZA), 0.050, light);
+        // Courses of dark stone round it, and one out to each corner.
+        g.pen = Pen::new(Surface::Slabs, 0.5, 0.8);
+        g.flat(&ring(15.5, 10.5), 0.054, dark);
+        for (r, north) in [(25.9f32, 15.5f32), (20.8, 13.2)] {
+            let round = ring(r, north);
+            for k in 0..8 {
+                let (a, b) = (round[k], round[(k + 1) % 8]);
+                g.pen = Pen::new(Surface::Slabs, 0.6, 0.6).along(b.sub(a).norm());
+                g.ribbon(&[a, b], 0.6, 0.0525 + k as f32 * 0.0001, dark);
             }
         }
-    }
-    // Mother Square: octagonal two-tone granite plaza around the sculpture with radial stone walkways.
-    for l in city.landmarks.iter().filter(|l| l.kind == "sculpture") {
-        let mut oct_outer = Vec::with_capacity(8);
-        let mut oct_inner = Vec::with_capacity(8);
-        for k in 0..8 {
-            let a = (k as f32 + 0.5) * std::f32::consts::TAU / 8.0;
-            let p = P2::new(a.cos(), a.sin());
-            // Keep slightly compact on north side toward the river embankment.
-            let ry_out = if p.y > 0.0 { 16.0 } else { 26.5 };
-            let ry_in = if p.y > 0.0 { 10.5 } else { 15.5 };
-            oct_outer.push(l.at.add(P2::new(p.x * 26.5, p.y * ry_out)));
-            oct_inner.push(l.at.add(P2::new(p.x * 15.5, p.y * ry_in)));
+        for (a, b) in ring(15.0, 10.2).into_iter().zip(ring(26.0, 15.7)) {
+            g.pen = Pen::new(Surface::Slabs, 0.6, 0.6).along(b.sub(a).norm());
+            g.ribbon(&[a, b], 0.45, 0.0535, dark);
         }
-        g.flat(&oct_outer, 0.05, pal.get("granite_paving"));
-        g.flat(&oct_inner, 0.058, pal.get("granite_dark"));
-        g.flat(
-            &[
-                P2::new(l.at.x - 7.0, l.at.y - 7.0),
-                P2::new(l.at.x + 7.0, l.at.y - 7.0),
-                P2::new(l.at.x + 7.0, l.at.y + 7.0),
-                P2::new(l.at.x - 7.0, l.at.y + 7.0),
-            ],
-            0.07,
-            pal.get("granite_paving").mix(pal.get("granite_dark"), 0.5),
-        );
+        g.pen = Pen::new(Surface::Slabs, 0.4, 1.0);
+        let inner = [P2::new(-7.0, -7.0), P2::new(7.0, -7.0), P2::new(7.0, 7.0), P2::new(-7.0, 7.0)].map(|d| l.at.add(d));
+        g.flat(&inner, 0.058, light.mix(dark, 0.5));
     }
 }
 
@@ -444,9 +553,10 @@ fn nearest_road_dir(city: &City, p: P2) -> (P2, f32) {
 fn lamps(city: &City, pal: &Palette, scene: &mut Scene) {
     let post = pal.get("lamp_post");
     for (i, at) in city.lamps.iter().enumerate() {
+        let at = &before_house(city, *at, 0.6);
         let (dir, _) = nearest_road_dir(city, *at);
         let yaw = dir.y.atan2(dir.x);
-        scene.props.boxed(*at, 0.0, [0.40, 0.05, 0.40], yaw, post);
+        scene.props.boxed(*at, 0.0, [0.40, 0.078, 0.40], yaw, post);
         oct_prism(&mut scene.props, *at, 0.05, 0.95, 0.125, 0.115, post);
         oct_prism(&mut scene.props, *at, 0.95, 7.55, 0.085, 0.052, post);
         oct_prism(&mut scene.props, *at, 7.40, 7.75, 0.080, 0.070, post);
@@ -532,6 +642,9 @@ fn poles_and_wires(city: &City, pal: &Palette, props: &mut Soup) {
 fn cars(city: &City, pal: &Palette, stands: &mut Vec<Stand>) {
     let paints = ["car_white", "car_white", "car_silver", "car_white", "car_black", "car_silver"];
     for (i, at) in city.cars.iter().enumerate() {
+        if building_near(city, *at, 0.0) {
+            continue;
+        }
         let id = i as i64;
         let (dir, d) = nearest_road_dir(city, *at);
         // Most are left the way the traffic runs on their side of the road.
@@ -606,316 +719,6 @@ fn trikes(city: &City, pal: &Palette, stands: &mut Vec<Stand>) {
     }
 }
 
-fn central_street(city: &City, pal: &Palette, scene: &mut Scene) {
-    let guandu = P2::new(-378.8, -258.1);
-    let pushkin = P2::new(-228.0, -333.5);
-    let red_bag = P2::new(-272.0, -311.5);
-    let rainbow = P2::new(-316.0, -289.5);
-    let mut main_dir = P2::new(-0.8944, 0.4472);
-
-    for road in city.roads.iter().filter(|r| r.name == "中央街") {
-        if road.line.len() >= 2 {
-            main_dir = road.line[1].sub(road.line[0]).norm();
-        }
-        // Stone balls along both edges of the pedestrian street.
-        for side in [-1.0f32, 1.0] {
-            let edge = offset(&road.line, side * (road.width * 0.5 - 0.6));
-            along(&edge, 9.0, |p, _| {
-                if city.in_traffic(p, 0.3) {
-                    return;
-                }
-                scene.props.boxed(p, 0.0, [0.5, 0.18, 0.5], 0.0, pal.get("granite_dark"));
-                scene.props.cone(p, 0.18, 0.34, 0.36, 8, pal.get("bollard_stone"));
-                scene.props.cone(p, 0.5, 0.2, 0.16, 8, pal.get("snow"));
-            });
-            // Pedestrian lamps with paired red medallions (ref00, ref05, ref07).
-            let lamp_edge = offset(&road.line, side * (road.width * 0.5 - 1.25));
-            along(&lamp_edge, 18.0, |p, dir| {
-                if city.in_traffic(p, 0.3) {
-                    return;
-                }
-                let yaw = dir.y.atan2(dir.x);
-                scene.props.boxed(p, 0.0, [0.14, 5.0, 0.14], 0.0, pal.get("lamp_post"));
-                scene.props.boxed(p, 5.0, [0.58, 0.10, 0.58], 0.0, pal.get("lamp_post"));
-                scene.lamp_glow.boxed(p, 4.84, [0.44, 0.14, 0.44], 0.0, pal.get("lamp_sodium"));
-                scene.lamp_heads.push(world(p, 4.75));
-                scene.lamp_posts.push((world(p, 4.75), 1));
-                scene.props.beam(world(p.sub(dir.mul(0.42)), 3.1), world(p.add(dir.mul(0.42)), 3.1), 0.06, pal.get("lamp_post"));
-                for m_side in [-1.0f32, 1.0] {
-                    let mp = p.add(dir.mul(m_side * 0.36));
-                    scene.props.boxed(mp, 2.84, [0.54, 0.54, 0.05], yaw, pal.get("central_cream"));
-                    scene.props.boxed(mp, 2.88, [0.46, 0.46, 0.07], yaw, pal.get("medallion_red"));
-                }
-            });
-        }
-        // Centreline Russian onion-dome topiary towers and wooden benches (ref07, ref08).
-        along(&road.line, 38.0, |p, dir| {
-            if p.dist(guandu) < 10.0 || p.dist(pushkin) < 8.0 || p.dist(red_bag) < 8.0 || p.dist(rainbow) < 8.0 {
-                return;
-            }
-            let yaw = dir.y.atan2(dir.x);
-            let topiary = pal.get("topiary_green");
-            scene.props.boxed(p, 0.0, [2.1, 0.55, 2.1], yaw, pal.get("granite_dark"));
-            scene.props.boxed(p, 0.55, [1.85, 0.22, 1.85], yaw, pal.get("central_cream"));
-            scene.props.boxed(p, 0.77, [1.9, 0.06, 1.9], yaw, pal.get("snow"));
-            scene.props.cone_turned(p, 0.8, 0.82, 2.3, 8, yaw, topiary);
-            scene.props.boxed(p, 2.4, [1.05, 0.8, 1.05], yaw, topiary);
-            oct_prism(&mut scene.props, p, 3.2, 3.55, 0.52, 0.78, topiary);
-            scene.props.cone_turned(p, 3.55, 0.78, 1.25, 8, yaw, topiary);
-            scene.props.boxed(p, 4.7, [0.08, 0.55, 0.08], yaw, pal.get("road_line_yellow"));
-            scene.props.boxed(p, 4.95, [0.32, 0.08, 0.08], yaw, pal.get("road_line_yellow"));
-            for end in [-1.0f32, 1.0] {
-                let bp = p.add(dir.mul(end * 3.2));
-                scene.props.boxed(bp, 0.42, [1.7, 0.08, 0.52], yaw, pal.get("bench_wood"));
-                scene.props.boxed(bp.add(dir.right().mul(-0.22)), 0.5, [1.7, 0.36, 0.07], yaw, pal.get("bench_wood"));
-                for leg in [-0.7f32, 0.7] {
-                    scene.props.boxed(bp.add(dir.mul(leg)), 0.0, [0.1, 0.42, 0.48], yaw, pal.get("rail_iron"));
-                }
-            }
-        });
-    }
-
-    // Pushkin bronze statue in front of the Pushkin / Xinhua bookstore (ref05).
-    let yaw = main_dir.y.atan2(main_dir.x);
-    let bronze = pal.get("mother_bronze");
-    scene.props.boxed(pushkin, 0.0, [2.3, 0.35, 2.3], yaw, pal.get("granite_dark"));
-    scene.props.boxed(pushkin, 0.35, [1.8, 1.4, 1.8], yaw, pal.get("mother_plinth"));
-    scene.props.boxed(pushkin, 1.75, [1.95, 0.15, 1.95], yaw, pal.get("granite_dark"));
-    scene.props.boxed(pushkin, 1.9, [0.42, 0.95, 0.38], yaw, bronze);
-    scene.props.boxed(pushkin, 2.85, [0.68, 0.95, 0.46], yaw, bronze);
-    scene.props.beam(world(pushkin.sub(main_dir.mul(0.22)), 3.65), world(pushkin.sub(main_dir.mul(0.42)), 2.55), 0.24, bronze);
-    scene.props.boxed(pushkin, 3.8, [0.28, 0.34, 0.28], yaw, bronze);
-
-    // Red hollow-cut shopping-bag sculpture and bronze shopper figures (ref08).
-    let bag_red = pal.get("bag_red");
-    let iron = pal.get("rail_iron");
-    let across = main_dir.right();
-    scene.props.boxed(red_bag, 0.0, [2.2, 0.26, 0.58], yaw, bag_red);
-    scene.props.boxed(red_bag, 1.88, [2.2, 0.24, 0.58], yaw, bag_red);
-    for px in [-0.88f32, -0.28, 0.32, 0.88] {
-        scene.props.boxed(red_bag.add(main_dir.mul(px)), 0.26, [0.22, 1.62, 0.55], yaw, bag_red);
-    }
-    for h_side in [-0.18f32, 0.18] {
-        let off = across.mul(h_side);
-        let p0 = world(red_bag.add(off).sub(main_dir.mul(0.45)), 2.12);
-        let p1 = world(red_bag.add(off).sub(main_dir.mul(0.22)), 2.75);
-        let p2 = world(red_bag.add(off).add(main_dir.mul(0.22)), 2.75);
-        let p3 = world(red_bag.add(off).add(main_dir.mul(0.45)), 2.12);
-        scene.props.beam(p0, p1, 0.07, iron);
-        scene.props.beam(p1, p2, 0.07, iron);
-        scene.props.beam(p2, p3, 0.07, iron);
-    }
-    for (dx, dy, h) in [(1.9, 0.4, 1.72), (2.45, -0.2, 1.66)] {
-        let fp = red_bag.add(across.mul(dx)).add(main_dir.mul(dy));
-        scene.props.boxed(fp, 0.0, [0.34, 0.85, 0.30], yaw, bronze);
-        scene.props.boxed(fp, 0.85, [0.42, 0.62, 0.26], yaw, bronze);
-        scene.props.boxed(fp, h - 0.24, [0.22, 0.24, 0.22], yaw, bronze);
-    }
-
-    // Central Street decorative rainbow arch (ref08, ref09).
-    let span_dir = across;
-    for side in [-1.0f32, 1.0] {
-        scene.props.boxed(rainbow.add(span_dir.mul(side * 4.7)), 0.0, [0.45, 2.8, 0.45], yaw, pal.get("baroque_red"));
-    }
-    let arch_cols = [pal.get("baroque_red"), pal.get("road_line_yellow"), pal.get("dome_green"), pal.get("arch_teal")];
-    for seg in 0..8 {
-        let u0 = -1.0 + seg as f32 * 0.25;
-        let u1 = u0 + 0.25;
-        let p0 = world(rainbow.add(span_dir.mul(u0 * 4.7)), 2.8 + 3.4 * (1.0 - u0 * u0));
-        let p1 = world(rainbow.add(span_dir.mul(u1 * 4.7)), 2.8 + 3.4 * (1.0 - u1 * u1));
-        scene.props.beam(p0, p1, 0.48, arch_cols[seg % arch_cols.len()]);
-    }
-
-    // Tall brick heating chimney off Central Street (ref08, central-2).
-    let chimney = P2::new(-248.0, -286.0);
-    scene.props.boxed(chimney, 0.0, [3.4, 4.0, 3.4], 0.0, pal.get("chimney_brick"));
-    oct_prism(&mut scene.props, chimney, 4.0, 26.0, 1.65, 1.05, pal.get("chimney_brick"));
-    oct_prism(&mut scene.props, chimney, 26.0, 27.6, 1.05, 1.00, pal.get("central_cream"));
-    oct_prism(&mut scene.props, chimney, 27.6, 29.2, 1.00, 0.95, pal.get("chimney_brick"));
-    oct_prism(&mut scene.props, chimney, 29.2, 30.2, 0.95, 0.92, pal.get("central_cream"));
-    oct_prism(&mut scene.props, chimney, 30.2, 31.4, 0.92, 0.88, pal.get("chimney_brick"));
-    oct_prism(&mut scene.props, chimney, 31.4, 32.0, 0.95, 0.95, pal.get("car_black"));
-}
-
-fn teal_arch(city: &City, scene: &mut Scene, pal: &Palette, centre: P2, dir: P2, span: f32) {
-    let teal = pal.get("arch_teal");
-    let cream = pal.get("central_cream");
-    let iron = pal.get("rail_iron");
-    let globe_col = pal.get("tile_white").mix(pal.get("lamp_sodium"), 0.3);
-    let across = dir.right();
-    let yaw = dir.y.atan2(dir.x);
-    let left = centre.sub(across.mul(span * 0.5));
-    let right = centre.add(across.mul(span * 0.5));
-
-    for (idx, col_at) in [left, right].into_iter().enumerate() {
-        oct_prism(&mut scene.props, col_at, 0.0, 0.45, 0.85, 0.72, teal);
-        scene.props.boxed(col_at, 0.45, [1.1, 0.35, 1.1], yaw, teal);
-        // Three interwoven helical struts per column (ref10).
-        for s in 0..3 {
-            let phase = s as f32 * std::f32::consts::TAU / 3.0;
-            for step in 0..6 {
-                let t0 = step as f32 / 6.0;
-                let t1 = (step + 1) as f32 / 6.0;
-                let a0 = phase + t0 * std::f32::consts::TAU;
-                let a1 = phase + t1 * std::f32::consts::TAU;
-                let p0 = col_at.add(dir.mul(a0.cos() * 0.28)).add(across.mul(a0.sin() * 0.28));
-                let p1 = col_at.add(dir.mul(a1.cos() * 0.28)).add(across.mul(a1.sin() * 0.28));
-                scene.props.beam(world(p0, 0.8 + t0 * 6.0), world(p1, 0.8 + t1 * 6.0), 0.14, teal);
-            }
-        }
-        if idx == 1 {
-            // Needle spire crowning the right column, matching ref10.
-            scene.props.cone(col_at, 6.8, 0.24, 2.8, 6, teal);
-        } else {
-            scene.props.boxed(col_at, 6.8, [0.46, 0.35, 0.46], yaw, teal);
-        }
-        let inward = if idx == 0 { 1.0 } else { -1.0 };
-        let plaque = col_at.add(across.mul(inward * 0.85));
-        scene.props.boxed(plaque, 3.1, [0.16, 1.25, 1.55], yaw, teal);
-        scene.props.boxed(plaque, 3.25, [0.19, 0.95, 1.25], yaw, cream);
-        scene.props.beam(world(col_at, 6.3), world(col_at.add(across.mul(inward * 1.4)), 7.2), 0.11, teal);
-    }
-
-    // Double curved arch ribs + truss web peaking at 7.8 m.
-    let segs = 12usize;
-    for i in 0..segs {
-        let u0 = -1.0 + 2.0 * (i as f32 / segs as f32);
-        let u1 = -1.0 + 2.0 * ((i + 1) as f32 / segs as f32);
-        let p0 = centre.add(across.mul(u0 * span * 0.5));
-        let p1 = centre.add(across.mul(u1 * span * 0.5));
-        let lo0 = 4.9 + 2.1 * (1.0 - u0 * u0);
-        let lo1 = 4.9 + 2.1 * (1.0 - u1 * u1);
-        let hi0 = 5.7 + 2.1 * (1.0 - u0 * u0);
-        let hi1 = 5.7 + 2.1 * (1.0 - u1 * u1);
-        scene.props.beam(world(p0, lo0), world(p1, lo1), 0.22, teal);
-        scene.props.beam(world(p0, hi0), world(p1, hi1), 0.20, teal);
-        scene.props.beam(world(p0, lo0), world(p0, hi0), 0.11, teal);
-        scene.props.beam(world(p0, lo0), world(p1, hi1), 0.09, teal);
-    }
-
-    // Flanking black-post white-globe streetlamps (ref10).
-    for along_off in [-22.0f32, -10.0, 10.0, 22.0] {
-        for side in [-1.0f32, 1.0] {
-            let lp = centre.add(dir.mul(along_off)).add(across.mul(side * (span * 0.5 - 0.4)));
-            if building_near(city, lp, 0.8) {
-                continue;
-            }
-            scene.props.boxed(lp, 0.0, [0.14, 4.1, 0.14], yaw, iron);
-            scene.props.boxed(lp, 3.85, [0.10, 0.08, 0.62], yaw, iron);
-            scene.lamp_glow.boxed(lp, 4.1, [0.40, 0.40, 0.40], 0.0, globe_col);
-            scene.lamp_heads.push(world(lp, 4.1));
-            scene.lamp_posts.push((world(lp, 4.1), 1));
-        }
-    }
-}
-
-fn goods_arch(city: &City, pal: &Palette, scene: &mut Scene) {
-    // Twin teal helical-column Russian Goods Street arches across Wenhua St and Hailan St (ref10).
-    for (at, span) in [(P2::new(-159.3, -246.5), 11.0), (P2::new(-116.4, -156.4), 12.0)] {
-        let (dir, _) = nearest_road_dir(city, at);
-        teal_arch(city, scene, pal, at, dir, span);
-    }
-}
-
-fn mother_characters(props: &mut Soup, at: P2, colour: Rgb) {
-    // Engraved green relief strokes for 「母親」 on the south and north faces of the plinth (ref04).
-    for face in [-1.0f32, 1.0] {
-        let fy = at.y + face * 1.52;
-        let d = [0.12f32, 0.12, 0.06];
-        // Upper character「母」around up = 5.4..7.2
-        props.boxed(P2::new(at.x, fy), 7.02, [1.22, 0.13, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x, fy), 5.48, [1.22, 0.13, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x - 0.54, fy), 5.48, [0.13, 1.67, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x + 0.54, fy), 5.48, [0.13, 1.67, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x, fy), 6.26, [1.56, 0.12, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x, fy), 6.56, d, 0.0, colour);
-        props.boxed(P2::new(at.x, fy), 5.82, d, 0.0, colour);
-        // Lower character「親」around up = 3.0..4.8
-        props.boxed(P2::new(at.x - 0.36, fy), 4.52, [0.68, 0.11, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x - 0.36, fy), 4.02, [0.76, 0.11, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x - 0.36, fy), 3.62, [0.68, 0.11, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x - 0.36, fy), 3.06, [0.12, 1.66, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x + 0.36, fy), 3.06, [0.12, 1.68, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x + 0.62, fy), 3.22, [0.11, 1.48, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x + 0.42, fy), 4.62, [0.64, 0.11, 0.06], 0.0, colour);
-        props.boxed(P2::new(at.x + 0.42, fy), 3.74, [0.58, 0.11, 0.06], 0.0, colour);
-    }
-}
-
-fn mother(city: &City, pal: &Palette, scene: &mut Scene) {
-    let bronze = pal.get("mother_bronze");
-    let plinth = pal.get("mother_plinth");
-    let dark = pal.get("granite_dark");
-    let snow = pal.get("snow");
-    let iron = pal.get("rail_iron");
-    let globe_col = pal.get("tile_white").mix(pal.get("lamp_sodium"), 0.3);
-    let chars_col = pal.get("dome_green").mix(bronze, 0.35);
-
-    for l in city.landmarks.iter().filter(|l| l.kind == "sculpture") {
-        let at = l.at;
-        // Tall plinth of dark red polished granite with stepped stone foot and cap.
-        scene.props.boxed(at, 0.0, [4.8, 0.35, 4.8], 0.0, dark);
-        scene.props.boxed(at, 0.35, [3.9, 0.35, 3.9], 0.0, pal.get("granite_paving"));
-        scene.props.boxed(at, 0.7, [3.0, 8.3, 3.0], 0.0, plinth);
-        scene.props.boxed(at, 9.0, [3.3, 0.25, 3.3], 0.0, dark);
-        mother_characters(&mut scene.props, at, chars_col);
-        // The figure faces the river: a long skirt, a body, arms straight up, and the winged child held high.
-        scene.props.cone(at, 9.25, 1.25, 4.6, 10, bronze);
-        scene.props.boxed(at, 12.6, [0.95, 1.5, 0.6], 0.0, bronze);
-        scene.props.boxed(at, 14.1, [0.5, 0.55, 0.5], 0.0, bronze);
-        for side in [-1.0f32, 1.0] {
-            scene.props.boxed(at.add(P2::new(side * 0.36, 0.0)), 13.9, [0.2, 2.1, 0.2], 0.0, bronze);
-        }
-        scene.props.boxed(at, 16.0, [0.5, 0.75, 0.4], 0.0, bronze);
-        for side in [-1.0f32, 1.0] {
-            scene.props.boxed(at.add(P2::new(side * 0.85, 0.0)), 16.35, [1.2, 0.5, 0.12], side * 0.5, bronze);
-        }
-        scene.props.boxed(at, 9.25, [3.3, 0.04, 3.3], 0.0, snow);
-
-        // Granite square bollards and twin-globe plaza lamps framing Mother Square.
-        for dx in [-11.5f32, 11.5] {
-            for dy in [-11.5f32, 8.5] {
-                let b = at.add(P2::new(dx, dy));
-                if !building_near(city, b, 1.0) {
-                    scene.props.boxed(b, 0.0, [3.4, 0.48, 0.9], 0.0, dark);
-                    scene.props.boxed(b, 0.48, [3.2, 0.04, 0.75], 0.0, snow);
-                }
-            }
-        }
-        for dx in [-18.0f32, 18.0] {
-            for dy in [-18.0f32, 9.0] {
-                let lp = at.add(P2::new(dx, dy));
-                if building_near(city, lp, 1.5) {
-                    continue;
-                }
-                scene.props.boxed(lp, 0.0, [0.16, 4.6, 0.16], 0.0, iron);
-                scene.props.boxed(lp, 4.35, [1.3, 0.09, 0.10], 0.0, iron);
-                for s in [-1.0f32, 1.0] {
-                    let hp = lp.add(P2::new(s * 0.58, 0.0));
-                    scene.lamp_glow.boxed(hp, 4.55, [0.38, 0.38, 0.38], 0.0, globe_col);
-                    scene.lamp_heads.push(world(hp, 4.55));
-                }
-                scene.lamp_posts.push((world(lp, 4.55), 2));
-            }
-        }
-    }
-    let flag_red = pal.get("medallion_red");
-    for l in city.landmarks.iter().filter(|l| l.kind == "boundary_stone") {
-        scene.props.boxed(l.at, 0.0, [2.8, 0.25, 2.0], 0.0, dark);
-        scene.props.boxed(l.at, 0.25, [1.8, 0.25, 1.3], 0.0, plinth);
-        scene.props.boxed(l.at, 0.50, [0.78, 2.35, 0.36], 0.0, pal.get("embankment"));
-        scene.props.boxed(l.at, 2.85, [0.84, 0.14, 0.42], 0.0, snow);
-        scene.props.boxed(l.at, 2.15, [0.44, 0.44, 0.40], 0.0, flag_red);
-        scene.props.boxed(l.at, 1.15, [0.28, 0.85, 0.40], 0.0, flag_red);
-        // Twin flanking flagpoles by 192号界碑.
-        for s in [-1.0f32, 1.0] {
-            let fp = l.at.add(P2::new(s * 2.1, -0.4));
-            scene.props.boxed(fp, 0.0, [0.10, 6.2, 0.10], 0.0, pal.get("wheel_white"));
-            scene.props.boxed(fp.add(P2::new(0.55, 0.0)), 5.3, [1.1, 0.72, 0.04], 0.0, flag_red);
-        }
-    }
-}
-
 fn nearest_bank_dir(bank: &[P2], p: P2) -> P2 {
     let mut best = f32::MAX;
     let mut dir = P2::new(1.0, 0.0);
@@ -946,443 +749,12 @@ fn clear_park_spot(city: &City, approx: P2) -> P2 {
     approx
 }
 
-fn riverfront(city: &City, pal: &Palette, scene: &mut Scene) {
-    if city.bank.len() < 2 {
-        return;
-    }
-    let stone = pal.get("embankment");
-    let dark = pal.get("granite_dark");
-    let snow = pal.get("snow");
-    let iron = pal.get("rail_iron");
-    let red_med = pal.get("medallion_red");
-    let globe_col = pal.get("tile_white").mix(pal.get("lamp_sodium"), 0.3);
-    let river_out = smooth_river_out(&city.bank);
-
-    let near_ice_gate = |p: P2| -> bool {
-        let g0 = P2::new(-95.0, 42.0);
-        let g1 = P2::new(18.0, 6.0);
-        let g2 = P2::new(195.0, -68.0);
-        p.dist(g0) < 9.0 || p.dist(g1) < 8.5 || p.dist(g2) < 9.0
-    };
-
-    // 1. Solid stepped granite floodwall & balustrade along the Heilongjiang promenade + 3 ice-access stair gates.
-    let rail_line = offset(&city.bank, 0.9);
-    let mut bay = 0usize;
-    along(&rail_line, 3.2, |p, dir| {
-        bay += 1;
-        let yaw = dir.y.atan2(dir.x);
-        if near_ice_gate(p) {
-            // Wide stepped granite landing leading down to the frozen river ice.
-            for st in 0..3 {
-                let sp = p.sub(dir.right().mul(st as f32 * 0.65));
-                scene.props.boxed(sp, 0.0, [3.2, 0.36 - st as f32 * 0.10, 0.65], yaw, dark);
-            }
-            return;
-        }
-        scene.props.boxed(p, 0.0, [3.26, 0.38, 0.44], yaw, dark);
-        scene.props.boxed(p, 0.0, [0.24, 1.05, 0.24], yaw, stone);
-        scene.props.boxed(p, 1.05, [0.26, 0.04, 0.26], yaw, snow);
-        scene.props.boxed(p, 0.94, [3.22, 0.14, 0.26], yaw, stone);
-        scene.props.boxed(p, 1.08, [3.20, 0.03, 0.22], yaw, snow);
-        for off in [-0.9f32, 0.9] {
-            scene.props.boxed(p.add(dir.mul(off)), 0.38, [0.08, 0.56, 0.08], yaw, iron);
-        }
-        if bay % 4 == 0 {
-            scene.props.boxed(p, 0.46, [0.55, 0.34, 0.28], yaw, red_med);
-        }
-    });
-
-    // 2. Promenade twin-globe streetlamps facing the river.
-    along(&offset(&city.bank, 8.2), 26.0, |p, dir| {
-        if building_near(city, p, 1.5) {
-            return;
-        }
-        let yaw = dir.y.atan2(dir.x);
-        let across = dir.right();
-        scene.props.boxed(p, 0.0, [0.16, 4.6, 0.16], yaw, iron);
-        scene.props.boxed(p, 4.35, [0.10, 0.09, 1.3], yaw, iron);
-        for s in [-1.0f32, 1.0] {
-            let hp = p.add(across.mul(s * 0.58));
-            scene.lamp_glow.boxed(hp, 4.55, [0.38, 0.38, 0.38], 0.0, globe_col);
-            scene.lamp_heads.push(world(hp, 4.55));
-        }
-        scene.lamp_posts.push((world(p, 4.55), 2));
-    });
-
-    // 3. Clean pressure-ice blocks shoved gently up against the riverbank wall (gone
-    // once the river is open).
-    let ice = pal.get_or("shore_ice", pal.get("river_ice"));
-    let mut idx = 0i64;
-    along(&offset(&city.bank, -5.5), 14.0, |p, _| {
-        idx += 1;
-        let h = hash01(idx * 31, 3);
-        if h < 0.62 {
-            let yaw = hash01(idx, 9) * std::f32::consts::TAU;
-            let w = 1.1 + hash01(idx, 2) * 1.4;
-            let ht = 0.24 + hash01(idx, 4) * 0.36;
-            scene.props.boxed(p, -0.02, [w, ht, w * 0.55], yaw, ice.mix(snow, 0.35));
-        }
-    });
-
-    // 4. Heihe Riverside Ferris wheel at (105, -35) (ref13).
-    let wheel_at = P2::new(105.0, -35.0);
-    let wdir = nearest_bank_dir(&city.bank, wheel_at);
-    let wperp = wdir.right();
-    let wyaw = wdir.y.atan2(wdir.x);
-    let white = pal.get("wheel_white");
-    let hub_up = 29.0f32;
-    let r_outer = 21.0f32;
-    let r_inner = 17.5f32;
-    for sx in [-1.0f32, 1.0] {
-        for sy in [-1.0f32, 1.0] {
-            let foot = wheel_at.add(wdir.mul(sx * 11.0)).add(wperp.mul(sy * 4.5));
-            let top = wheel_at.add(wperp.mul(sy * 2.2));
-            scene.props.boxed(foot, 0.0, [1.6, 0.55, 1.6], wyaw, dark);
-            scene.props.beam(world(foot, 0.5), world(top, hub_up), 0.38, white);
-        }
-    }
-    scene.props.beam(world(wheel_at.sub(wperp.mul(2.5)), hub_up), world(wheel_at.add(wperp.mul(2.5)), hub_up), 0.52, white);
-    let ring_segs = 20usize;
-    let cabin_cols = [pal.get("trike_red"), white, pal.get("arch_teal"), pal.get("trike_yellow")];
-    for i in 0..ring_segs {
-        let a0 = i as f32 * std::f32::consts::TAU / ring_segs as f32;
-        let a1 = (i + 1) as f32 * std::f32::consts::TAU / ring_segs as f32;
-        let rim0 = wheel_at.add(wdir.mul(a0.cos() * r_outer));
-        let rim1 = wheel_at.add(wdir.mul(a1.cos() * r_outer));
-        let in0 = wheel_at.add(wdir.mul(a0.cos() * r_inner));
-        let in1 = wheel_at.add(wdir.mul(a1.cos() * r_inner));
-        let y0 = hub_up + a0.sin() * r_outer;
-        let y1 = hub_up + a1.sin() * r_outer;
-        let iy0 = hub_up + a0.sin() * r_inner;
-        let iy1 = hub_up + a1.sin() * r_inner;
-        for s in [-1.4f32, 1.4] {
-            let off = wperp.mul(s);
-            scene.props.beam(world(rim0.add(off), y0), world(rim1.add(off), y1), 0.24, white);
-            scene.props.beam(world(in0.add(off), iy0), world(in1.add(off), iy1), 0.18, white);
-            scene.props.beam(world(in0.add(off), iy0), world(rim0.add(off), y0), 0.12, white);
-            if i % 2 == 0 {
-                scene.props.beam(world(wheel_at.add(off), hub_up), world(rim0.add(off), y0), 0.14, white);
-            }
-        }
-        scene.props.beam(world(rim0.sub(wperp.mul(1.4)), y0), world(rim0.add(wperp.mul(1.4)), y0), 0.14, white);
-        scene.props.beam(world(rim0, y0), world(rim0, y0 - 0.8), 0.08, iron);
-        scene.props.boxed(rim0, y0 - 2.35, [1.5, 1.55, 1.25], wyaw, cabin_cols[i % cabin_cols.len()]);
-        scene.lamp_glow.boxed(rim0, y0, [0.28, 0.28, 0.28], 0.0, globe_col);
-    }
-
-    // 5. Steel lattice TV tower at (75, -20), 58 m tall with observation deck (ref13).
-    let tc = P2::new(75.0, -20.0);
-    let bred = pal.get("baroque_red");
-    scene.props.boxed(tc, 0.0, [8.4, 0.55, 8.4], 0.0, dark);
-    let tiers = [(0.55f32, 3.8f32), (10.0, 2.9), (20.0, 2.1), (30.0, 1.45), (38.0, 1.1)];
-    for w in tiers.windows(2) {
-        let ((z0, r0), (z1, r1)) = (w[0], w[1]);
-        let corners = [P2::new(-1.0, -1.0), P2::new(1.0, -1.0), P2::new(1.0, 1.0), P2::new(-1.0, 1.0)];
-        for k in 0..4 {
-            let c0 = corners[k];
-            let c1 = corners[(k + 1) % 4];
-            let a0 = tc.add(c0.mul(r0));
-            let a1 = tc.add(c0.mul(r1));
-            let b0 = tc.add(c1.mul(r0));
-            let b1 = tc.add(c1.mul(r1));
-            scene.props.beam(world(a0, z0), world(a1, z1), 0.24, white);
-            scene.props.beam(world(a1, z1), world(b1, z1), 0.16, white);
-            scene.props.beam(world(a0, z0), world(b1, z1), 0.12, white);
-            scene.props.beam(world(b0, z0), world(a1, z1), 0.12, white);
-        }
-    }
-    oct_prism(&mut scene.props, tc, 38.0, 39.2, 1.25, 2.7, white);
-    oct_prism(&mut scene.props, tc, 39.2, 40.6, 2.7, 2.7, pal.get("glass_day"));
-    oct_prism(&mut scene.props, tc, 40.6, 41.5, 2.7, 1.4, white);
-    oct_prism(&mut scene.props, tc, 41.5, 46.0, 1.05, 0.72, bred);
-    oct_prism(&mut scene.props, tc, 46.0, 50.5, 0.72, 0.45, white);
-    oct_prism(&mut scene.props, tc, 50.5, 54.5, 0.42, 0.22, bred);
-    oct_prism(&mut scene.props, tc, 54.5, 58.0, 0.20, 0.06, white);
-    scene.lamp_glow.boxed(tc, 58.0, [0.35, 0.35, 0.35], 0.0, bred);
-
-    // 6. Red-spired tourist boat pavilion moored off the riverfront at (-48, 58) (ref13).
-    let bc = P2::new(-48.0, 58.0);
-    let bdir = nearest_bank_dir(&city.bank, bc);
-    let byaw = bdir.y.atan2(bdir.x);
-    let hull_white = pal.get("tile_white");
-    let roof_red = pal.get("spire_red");
-    scene.props.boxed(bc, 0.0, [26.0, 0.9, 8.2], byaw, dark);
-    scene.props.boxed(bc, 0.9, [25.0, 0.7, 8.4], byaw, hull_white);
-    scene.props.boxed(bc, 1.6, [19.5, 2.9, 6.8], byaw, hull_white);
-    scene.props.boxed(bc, 2.3, [16.5, 1.35, 6.9], byaw, pal.get("glass_day"));
-    scene.lit.boxed(bc, 2.45, [15.5, 0.95, 6.94], byaw, pal.get("glass_lit"));
-    scene.props.boxed(bc, 4.5, [20.6, 0.35, 7.6], byaw, roof_red);
-    scene.props.boxed(bc, 4.85, [12.5, 2.5, 5.4], byaw, hull_white);
-    scene.props.boxed(bc, 5.4, [10.0, 1.15, 5.5], byaw, pal.get("glass_day"));
-    scene.props.boxed(bc, 7.35, [13.4, 0.45, 6.1], byaw, roof_red);
-    scene.props.boxed(bc, 7.80, [13.0, 0.05, 5.8], byaw, snow);
-    oct_prism(&mut scene.props, bc, 7.8, 10.2, 2.4, 2.1, hull_white);
-    scene.props.cone(bc, 10.2, 2.75, 4.4, 8, roof_red);
-    let gangway = bc.add(bdir.right().mul(5.8));
-    scene.props.boxed(gangway, 0.45, [2.4, 0.35, 7.6], byaw, hull_white);
-
-    // 7. Heilongjiang Riverside Park (`黑龙江公园`): white-bark birches, snowy spruces, benches & 2 traditional pavilions.
-    let bench_col = pal.get("bench_wood");
-    let mother = city
-        .landmarks
-        .iter()
-        .find(|l| l.kind == "sculpture")
-        .map(|l| l.at)
-        .unwrap_or(P2::new(0.0, 0.0));
-
-    let walk = park_walk(city);
-    for (band_i, (park_off, spacing)) in [(15.0f32, 16.0f32), (30.0, 18.0), (44.0, 22.0)].into_iter().enumerate() {
-        let mut t_i = 0i64;
-        along(&offset(&city.bank, park_off), spacing, |p, dir| {
-            t_i += 1;
-            if p.dist(mother) < 28.5 || building_near(city, p, 3.2) {
-                return;
-            }
-            let on_road = city.roads.iter().any(|r| dist_to_poly_local(p, &r.line) < r.width * 0.5 + 1.8);
-            if on_road || dist_to_poly_local(p, &walk) < PARK_WALK_W * 0.5 + 1.3 {
-                return;
-            }
-            let seed = t_i * 73 + band_i as i64 * 131;
-            scene.trees.push(trees::in_park(p, seed));
-            if band_i == 0 && t_i % 3 == 0 {
-                let yaw = dir.y.atan2(dir.x);
-                scene.props.boxed(p.add(dir.mul(2.5)), 0.0, [1.8, 0.48, 0.65], yaw, bench_col);
-            }
-        });
-    }
-
-    // 2 Traditional Chinese Octagonal Riverside Pavilions (`江畔观景亭`).
-    for approx in [P2::new(-118.0, 26.0), P2::new(160.0, -92.0)] {
-        let pv = clear_park_spot(city, approx);
-        oct_prism(&mut scene.props, pv, 0.0, 0.42, 4.4, 4.4, dark);
-        for k in 0..8 {
-            let a = k as f32 * std::f32::consts::TAU / 8.0;
-            let col_p = pv.add(P2::new(a.cos(), a.sin()).mul(3.4));
-            scene.props.boxed(col_p, 0.42, [0.24, 3.1, 0.24], 0.0, bred);
-        }
-        scene.props.cone(pv, 3.52, 4.8, 1.9, 8, roof_red);
-        scene.props.cone(pv, 5.15, 3.1, 2.2, 8, roof_red);
-        scene.props.cone(pv, 5.25, 2.95, 2.15, 8, snow.mix(roof_red, 0.2));
-        scene.props.boxed(pv, 7.35, [0.22, 0.85, 0.22], 0.0, pal.get("road_line_yellow"));
-    }
-
-    // 8. Chinese Border Defense (`中国边防`): Stepped Riverside Monument, Barbed-Wire Y-Fence & Watchtowers.
-    let bs = P2::new(-22.0, 18.0);
-    scene.props.boxed(bs, 0.0, [3.6, 0.30, 2.6], 0.0, dark);
-    scene.props.boxed(bs, 0.30, [2.4, 0.30, 1.7], 0.0, stone);
-    scene.props.boxed(bs, 0.60, [0.85, 2.75, 0.42], 0.0, white);
-    scene.props.boxed(bs, 2.45, [0.46, 0.46, 0.46], 0.0, red_med);
-    scene.props.boxed(bs, 1.35, [0.30, 0.90, 0.46], 0.0, red_med);
-    for s in [-1.0f32, 1.0] {
-        let fp = bs.add(P2::new(s * 2.5, -0.5));
-        scene.props.boxed(fp, 0.0, [0.10, 7.0, 0.10], 0.0, white);
-        scene.props.boxed(fp.add(P2::new(0.65, 0.0)), 6.0, [1.3, 0.82, 0.04], 0.0, red_med);
-    }
-
-    let wire_steel = Rgb { r: 0.34, g: 0.38, b: 0.35 };
-    let warn_yellow = pal.get("road_line_yellow");
-    let mut f_idx = 0usize;
-    along(&offset(&city.bank, -1.6), 4.0, |p, dir| {
-        f_idx += 1;
-        if near_ice_gate(p) {
-            return;
-        }
-        let yaw = dir.y.atan2(dir.x);
-        let out_n = P2::new(-dir.y, dir.x);
-        // Upright olive steel border fence post & angled barbed-wire Y-arm.
-        scene.props.boxed(p, 0.0, [0.10, 2.25, 0.10], yaw, wire_steel);
-        scene.props.boxed(p, 0.90, [4.04, 0.06, 0.04], yaw, wire_steel);
-        scene.props.boxed(p, 1.65, [4.04, 0.06, 0.04], yaw, wire_steel);
-        scene.props.beam(world(p, 2.15), world(p.add(out_n.mul(0.45)), 2.58), 0.045, iron);
-        scene.props.beam(world(p, 2.15), world(p.sub(out_n.mul(0.45)), 2.58), 0.045, iron);
-        scene.props.boxed(p.add(out_n.mul(0.32)), 2.48, [4.02, 0.04, 0.04], yaw, iron);
-        if f_idx % 9 == 0 {
-            // Border warning board (`中俄边境·严禁越界`).
-            scene.props.boxed(p.sub(out_n.mul(0.08)), 1.35, [0.95, 0.55, 0.06], yaw, warn_yellow);
-            scene.props.boxed(p.sub(out_n.mul(0.09)), 1.50, [0.85, 0.16, 0.07], yaw, red_med);
-        }
-    });
-
-    // 2 Chinese Border Guard Watchtowers (`边防瞭望哨`).
-    let olive_cab = Rgb { r: 0.24, g: 0.30, b: 0.22 };
-    for approx in [P2::new(-145.0, 58.0), P2::new(215.0, -82.0)] {
-        let wt = clear_park_spot(city, approx);
-        let dir = nearest_bank_dir(&city.bank, wt);
-        let yaw = dir.y.atan2(dir.x);
-        let perp = dir.right();
-        scene.props.boxed(wt, 0.0, [3.6, 0.35, 3.6], yaw, dark);
-        for sx in [-1.3f32, 1.3] {
-            for sz in [-1.3f32, 1.3] {
-                let leg = wt.add(dir.mul(sx)).add(perp.mul(sz));
-                scene.props.beam(world(leg, 0.3), world(wt.add(dir.mul(sx * 0.85)).add(perp.mul(sz * 0.85)), 5.4), 0.18, wire_steel);
-            }
-        }
-        scene.props.boxed(wt, 5.4, [2.9, 0.25, 2.9], yaw, dark);
-        scene.props.boxed(wt, 5.65, [2.5, 2.2, 2.5], yaw, olive_cab);
-        scene.props.boxed(wt, 6.45, [2.58, 0.85, 2.58], yaw, pal.get("glass_day"));
-        scene.lit.boxed(wt, 6.55, [2.42, 0.55, 2.62], yaw, pal.get("glass_lit"));
-        scene.props.boxed(wt, 7.85, [2.9, 0.28, 2.9], yaw, white);
-        scene.props.boxed(wt, 8.13, [2.8, 0.06, 2.8], yaw, snow);
-        scene.props.boxed(wt.add(dir.mul(0.8)), 8.2, [0.08, 3.2, 0.08], yaw, iron);
-    }
-
-    // 9. 2 Moored Winter Hovercraft (`黑河气垫船`) parked on the Heilongjiang ice by the slipway.
-    let rubber_skirt = Rgb { r: 0.13, g: 0.14, b: 0.16 };
-    let navy_trim = Rgb { r: 0.14, g: 0.30, b: 0.56 };
-    for (hi, hc) in [P2::new(-95.0, 86.0), P2::new(-115.0, 96.0)].into_iter().enumerate() {
-        let hyaw = 0.55 + hi as f32 * 0.18;
-        let f = P2::new(hyaw.cos(), hyaw.sin());
-        scene.props.boxed(hc, 0.0, [11.2, 0.72, 4.6], hyaw, rubber_skirt);
-        scene.props.boxed(hc, 0.72, [9.8, 0.55, 4.1], hyaw, white);
-        scene.props.boxed(hc, 1.05, [9.4, 0.26, 4.14], hyaw, navy_trim);
-        scene.props.boxed(hc.add(f.mul(0.6)), 1.27, [6.8, 1.45, 3.4], hyaw, white);
-        scene.props.boxed(hc.add(f.mul(0.9)), 1.65, [5.8, 0.68, 3.46], hyaw, pal.get("glass_day"));
-        scene.props.boxed(hc.add(f.mul(0.6)), 2.72, [6.6, 0.06, 3.3], hyaw, snow);
-        // Twin stern ducted propeller shrouds & red rudders.
-        for s in [-1.05f32, 1.05] {
-            let perp = P2::new(-f.y, f.x);
-            let rear = hc.sub(f.mul(4.1)).add(perp.mul(s));
-            scene.props.boxed(rear, 1.25, [0.95, 1.65, 1.55], hyaw, navy_trim);
-            scene.props.boxed(rear.sub(f.mul(0.5)), 1.35, [0.42, 1.45, 0.14], hyaw, bred);
-        }
-    }
-
-    // 10. Heihe–Blagoveshchensk Cross-River Cable Car (`中俄跨江索道`) with suspended gondolas!
-    let c_south = P2::new(165.0, -48.0);
-    let c_north = c_south.add(river_out.mul(295.0));
-    let c_dir = c_north.sub(c_south).norm();
-    let c_across = P2::new(-c_dir.y, c_dir.x);
-    let c_yaw = c_dir.y.atan2(c_dir.x);
-    for (base, top_h) in [(c_south, 38.0f32), (c_north, 42.0f32)] {
-        scene.props.boxed(base, 0.0, [9.0, 0.8, 9.0], c_yaw, dark);
-        for sx in [-3.4f32, 3.4] {
-            for sz in [-2.6f32, 2.6] {
-                let foot = base.add(c_across.mul(sx)).add(c_dir.mul(sz));
-                let head = base.add(c_across.mul(sx * 0.45));
-                scene.props.beam(world(foot, 0.6), world(head, top_h), 0.38, white);
-            }
-        }
-        scene.props.boxed(base, top_h - 1.2, [10.4, 1.1, 2.4], c_yaw, steel_arm_col(pal));
-        scene.lamp_glow.boxed(base, top_h + 0.5, [0.4, 0.4, 0.4], 0.0, bred);
-    }
-    for s in [-3.6f32, 3.6] {
-        let a = c_south.add(c_across.mul(s));
-        let b = c_north.add(c_across.mul(s));
-        for seg in 0..8 {
-            let t0 = seg as f32 / 8.0;
-            let t1 = (seg + 1) as f32 / 8.0;
-            let h0 = 37.5 * (1.0 - t0) + 41.5 * t0 - 11.0 * 4.0 * t0 * (1.0 - t0);
-            let h1 = 37.5 * (1.0 - t1) + 41.5 * t1 - 11.0 * 4.0 * t1 * (1.0 - t1);
-            scene.props.beam(world(a.lerp(b, t0), h0), world(a.lerp(b, t1), h1), 0.09, iron);
-        }
-    }
-    for (gt, gs) in [(0.34f32, -3.6f32), (0.72, 3.6)] {
-        let gp = c_south.lerp(c_north, gt).add(c_across.mul(gs));
-        let cable_y = 37.5 * (1.0 - gt) + 41.5 * gt - 11.0 * 4.0 * gt * (1.0 - gt);
-        scene.props.beam(world(gp, cable_y), world(gp, cable_y - 2.6), 0.09, iron);
-        scene.props.boxed(gp, cable_y - 5.2, [3.8, 2.6, 2.6], c_yaw, bred);
-        scene.props.boxed(gp, cable_y - 4.5, [3.2, 1.3, 2.66], c_yaw, pal.get("glass_day"));
-    }
-
-    // 11. Blagoveshchensk Far-Bank Waterfront Landmarks (`布拉戈维申斯克天际线`).
-    let gold = Rgb { r: 0.88, g: 0.72, b: 0.22 };
-    let ru_blue = Rgb { r: 0.16, g: 0.30, b: 0.62 };
-    let cream_wall = pal.get("far_bank_white");
-    let terra_brick = pal.get("far_bank_brick");
-
-    // 11a. Russian Embankment White Rotunda Colonnade & Tricolor Flag.
-    let rot = P2::new(25.0, 0.0).add(river_out.mul(725.0));
-    oct_prism(&mut scene.props, rot, 0.0, 1.2, 7.2, 7.2, dark);
-    for k in 0..8 {
-        let a = k as f32 * std::f32::consts::TAU / 8.0;
-        let cp = rot.add(P2::new(a.cos(), a.sin()).mul(5.4));
-        scene.props.boxed(cp, 1.2, [0.45, 5.2, 0.45], 0.0, cream_wall);
-    }
-    scene.props.cone(rot, 6.4, 6.5, 3.2, 8, pal.get("dome_green"));
-    let rfp = rot.add(P2::new(14.0, 0.0));
-    scene.props.boxed(rfp, 0.0, [0.16, 14.0, 0.16], 0.0, white);
-    scene.props.boxed(rfp.add(P2::new(1.5, 0.0)), 12.8, [3.0, 0.55, 0.06], 0.0, white);
-    scene.props.boxed(rfp.add(P2::new(1.5, 0.0)), 12.25, [3.0, 0.55, 0.06], 0.0, ru_blue);
-    scene.props.boxed(rfp.add(P2::new(1.5, 0.0)), 11.7, [3.0, 0.55, 0.06], 0.0, red_med);
-
-    // 11b. Blagoveshchensk Orthodox Cathedral (`Благовещенский собор`: 5 golden/blue onion domes).
-    let cath = P2::new(0.0, 0.0).add(river_out.mul(775.0));
-    scene.props.boxed(cath, 0.0, [26.0, 18.0, 16.0], 0.0, cream_wall);
-    scene.props.boxed(cath, 0.0, [16.0, 20.0, 24.0], 0.0, cream_wall);
-    let mut emit_onion_dome = |at: P2, base_y: f32, r: f32, drum_h: f32, col: Rgb| {
-        oct_prism(&mut scene.props, at, base_y, base_y + drum_h, r * 0.9, r * 0.9, cream_wall);
-        oct_prism(&mut scene.props, at, base_y + drum_h, base_y + drum_h + r * 0.75, r * 0.95, r * 1.18, col);
-        scene.props.cone(at, base_y + drum_h + r * 0.75, r * 1.18, r * 1.55, 8, col);
-        scene.props.boxed(at, base_y + drum_h + r * 2.3, [0.22, 2.4, 0.22], 0.0, gold);
-        scene.props.boxed(at, base_y + drum_h + r * 2.3 + 1.5, [1.1, 0.20, 0.20], 0.0, gold);
-    };
-    emit_onion_dome(cath, 20.0, 3.6, 8.5, gold);
-    for (dx, dy) in [(-8.0f32, -6.5f32), (8.0, -6.5), (-8.0, 6.5), (8.0, 6.5)] {
-        emit_onion_dome(cath.add(P2::new(dx, dy)), 18.0, 2.3, 5.5, ru_blue);
-    }
-
-    // 11c. Blagoveshchensk Triumphal Arch (`Триумфальная арка`).
-    let arch = P2::new(-85.0, 45.0).add(river_out.mul(745.0));
-    for sx in [-5.8f32, 5.8] {
-        scene.props.boxed(arch.add(P2::new(sx, 0.0)), 0.0, [4.6, 13.5, 4.6], 0.0, terra_brick);
-        scene.props.boxed(arch.add(P2::new(sx, 0.0)), 13.5, [5.0, 0.5, 5.0], 0.0, cream_wall);
-    }
-    scene.props.boxed(arch, 9.5, [16.5, 4.5, 4.8], 0.0, terra_brick);
-    scene.props.cone(arch, 14.0, 6.2, 6.8, 4, pal.get("dome_green"));
-    scene.props.boxed(arch, 20.8, [0.3, 2.5, 0.3], 0.0, gold);
-
-    // 11d. Blagoveshchensk 160m Red-and-White TV Tower on the far bank skyline.
-    let rtv = P2::new(120.0, -40.0).add(river_out.mul(860.0));
-    scene.props.boxed(rtv, 0.0, [14.0, 1.0, 14.0], 0.0, dark);
-    for seg in 0..8 {
-        let z0 = seg as f32 * 20.0;
-        let z1 = z0 + 20.0;
-        let r0 = (7.2 - seg as f32 * 0.78).max(1.2);
-        let r1 = (7.2 - (seg + 1) as f32 * 0.78).max(0.6);
-        let col = if seg % 2 == 0 { bred } else { white };
-        let corners = [P2::new(-1.0, -1.0), P2::new(1.0, -1.0), P2::new(1.0, 1.0), P2::new(-1.0, 1.0)];
-        for k in 0..4 {
-            let c0 = corners[k];
-            let c1 = corners[(k + 1) % 4];
-            scene.props.beam(world(rtv.add(c0.mul(r0)), z0), world(rtv.add(c1.mul(r1)), z1), 0.35, col);
-            scene.props.beam(world(rtv.add(c0.mul(r1)), z1), world(rtv.add(c1.mul(r1)), z1), 0.25, col);
-        }
-    }
-    scene.lamp_glow.boxed(rtv, 160.0, [0.9, 0.9, 0.9], 0.0, red_med);
-}
-
-fn steel_arm_col(pal: &Palette) -> Rgb {
-    pal.get("lamp_post")
-}
-
 fn dist_to_poly_local(p: P2, line: &[P2]) -> f32 {
     let mut best = f32::MAX;
     for w in line.windows(2) {
         best = best.min(p.dist(nearest_on_segment(p, w[0], w[1])));
     }
     best
-}
-
-fn snow_piles(city: &City, pal: &Palette, heaps: &mut Soup) {
-    // Shovelled snow stays where it was thrown, along the kerb, getting dirtier.
-    for (r, road) in city.roads.iter().enumerate() {
-        if road.pedestrian() || road.width < 6.0 {
-            continue;
-        }
-        for side in [-1.0f32, 1.0] {
-            let edge = offset(&road.line, side * (road.width * 0.5 + 0.5));
-            let mut k = 0;
-            along(&edge, 13.0, |p, _| {
-                k += 1;
-                let id = (r * 1000 + k) as i64;
-                if !city.in_traffic(p, 0.0) && hash01(id, if side > 0.0 { 8 } else { 7 }) < 0.55 {
-                    let size = 0.7 + hash01(id, 2);
-                    let snow = pal.get("snow_dirty").mix(pal.get_or("snow_tint", pal.get("snow_ground")), 0.25 + 0.75 * hash01(id, 5));
-                    frost::mound(heaps, p, -0.04, 0.22 + 0.26 * size, size * 1.15, id, snow, pal.get("snow_dirty").mix(pal.get("snow_ground"), 0.45));
-                }
-            });
-        }
-    }
 }
 
 fn boards(city: &City, pal: &Palette, props: &mut Soup) -> Vec<Board> {
@@ -1488,7 +860,7 @@ mod season_tests {
 
     fn all_colours(scene: &Scene) -> Vec<[f32; 4]> {
         let mut v = Vec::new();
-        for s in [&scene.ground, &scene.buildings, &scene.props, &scene.glass, &scene.lit, &scene.lamp_glow] {
+        for s in [&scene.ground, &scene.buildings, &scene.props, &scene.lamp_glow] {
             v.extend_from_slice(&s.col);
         }
         for b in &scene.blocks {
@@ -1558,6 +930,9 @@ mod season_tests {
         let cols = all_colours(&summer);
         assert!(cols.iter().all(|c| c.iter().all(|v| v.is_finite())), "nothing drawn in no colour");
         assert!(!cols.iter().any(|c| near(c, snow)), "no snow lies anywhere in July");
+        // What Palette::get gives for a name that is not in the table.
+        let missing = pal.get("no such colour");
+        assert!(!cols.iter().chain(&all_colours(&winter)).any(|c| near(c, missing)), "something is drawn in a colour the table does not have");
         for (name, what) in [
             ("grass_summer", "the ground is grass"),
             ("river_water_clear", "the river is water"),
@@ -1576,5 +951,75 @@ mod season_tests {
         assert!(cols.iter().any(|c| near(c, pal.get("river_floes"))), "floes on the river");
         assert!(cols.iter().any(|c| near(c, pal.get("verge_dormant_spring"))), "dead verges");
         assert!(!cols.iter().any(|c| near(c, pal.get("foliage_summer"))), "no leaves");
+    }
+    /// Two things lying at the same height fight for the pixels: which of them is seen
+    /// changes from one to the next, and shimmers as the picture moves.
+    #[test]
+    fn no_two_things_on_the_ground_lie_at_the_same_height() {
+        /// The places looked at are this far apart.
+        const STEP: f32 = 0.6;
+        /// Closer than this the depth of the picture cannot tell them apart out here.
+        const GAP: f32 = 0.00025;
+        let (city, pal) = crate::load_heihe().unwrap();
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for p in city.buildings.iter().filter(|b| b.bank == Bank::China).flat_map(|b| &b.footprint) {
+            lo = [lo[0].min(p.x - 10.0), lo[1].min(-p.y - 10.0)];
+            hi = [hi[0].max(p.x + 10.0), hi[1].max(-p.y + 10.0)];
+        }
+        let size = [0, 1].map(|k| ((hi[k] - lo[k]) / STEP) as usize);
+        for hour in [13.0, 24.0 * 180.0] {
+            let scene = build(&city, &pal.seasonal(&Season::at(hour)));
+            let soups = [&scene.ground, &scene.heaps, &scene.props];
+            // The two highest at every place: how high, whose, and which triangle.
+            let mut top = vec![[(f32::MIN, 0u32, 0u32); 2]; size[0] * size[1]];
+            for (whose, soup) in soups.iter().enumerate() {
+                for t in soup.idx.chunks_exact(3) {
+                    let q = [0, 1, 2].map(|k| soup.pos[t[k] as usize]);
+                    let (x, z) = (q.map(|p| (p[0] - lo[0]) / STEP), q.map(|p| (p[2] - lo[1]) / STEP));
+                    let area = (x[1] - x[0]) * (z[2] - z[0]) - (x[2] - x[0]) * (z[1] - z[0]);
+                    if area.abs() < 1.0e-5 || soup.nor[t[0] as usize][1] < 0.5 || q.iter().all(|p| p[1] > 0.5) {
+                        continue;
+                    }
+                    let span = |v: [f32; 3], n: usize| {
+                        let (a, b) = (v.iter().copied().fold(f32::MAX, f32::min), v.iter().copied().fold(f32::MIN, f32::max));
+                        a.max(0.0).ceil() as usize..((b + 1.0).max(0.0).floor() as usize).min(n)
+                    };
+                    for j in span(z, size[1]) {
+                        for i in span(x, size[0]) {
+                            let (px, pz) = (i as f32 - x[0], j as f32 - z[0]);
+                            let u = (px * (z[2] - z[0]) - (x[2] - x[0]) * pz) / area;
+                            let v = ((x[1] - x[0]) * pz - px * (z[1] - z[0])) / area;
+                            if u < 0.0 || v < 0.0 || u + v > 1.0 {
+                                continue;
+                            }
+                            let up = q[0][1] + u * (q[1][1] - q[0][1]) + v * (q[2][1] - q[0][1]);
+                            let best = &mut top[j * size[0] + i];
+                            if up > best[0].0 {
+                                best[1] = best[0];
+                                best[0] = (up, whose as u32, t[0]);
+                            } else if up > best[1].0 {
+                                best[1] = (up, whose as u32, t[0]);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut fights: Vec<(P2, String)> = Vec::new();
+            for (k, [a, b]) in top.iter().enumerate().filter(|(_, [a, b])| b.0 > f32::MIN && a.0 - b.0 < GAP) {
+                let look = |s: &(f32, u32, u32)| (soups[s.1 as usize].col[s.2 as usize], soups[s.1 as usize].uv[s.2 as usize]);
+                let ((c, m), (d, n)) = (look(a), look(b));
+                // It does not matter which of two pieces of the same thing is seen.
+                let same = (0..3).all(|i| (c[i] - d[i]).abs() < 0.012) && (0..2).all(|i| (m[i] - n[i]).abs() < 0.06);
+                if !same {
+                    let at = P2::new((k % size[0]) as f32 * STEP + lo[0], -((k / size[0]) as f32 * STEP + lo[1]));
+                    fights.push((at, format!("{a:?} {c:?} {m:?} and {b:?} {d:?} {n:?}")));
+                }
+            }
+            println!("{} of {} places where two fight", fights.len(), top.len());
+            let step = (fights.len() / 12).max(1);
+            // Left are the insides of sharp bends, where a strip folds over itself, and the
+            // edges where a slope runs into something flat.
+            assert!(fights.len() < 300, "hour {hour}: {} places, such as {:#?}", fights.len(), fights.iter().step_by(step).collect::<Vec<_>>());
+        }
     }
 }
