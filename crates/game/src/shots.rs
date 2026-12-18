@@ -38,6 +38,23 @@ pub(crate) struct View {
     pub(crate) at: P2,
     pub(crate) zoom: f32,
     pub(crate) hour: f32,
+    pub(crate) weather: Weather,
+}
+
+impl View {
+    /// Sets the hour and the weather, with the air as thick as the rules have it in that
+    /// weather (sim::survival::weather_at).
+    pub(crate) fn wind(&self, clock: &mut Clock) {
+        clock.hour = self.hour;
+        let rain = self.weather == Weather::Rain || std::env::var_os("NORTHEAST_SHOT_RAIN").is_some();
+        clock.overcast = f32::from(u8::from(rain));
+        clock.fog = match self.weather {
+            Weather::Clear => 0.0,
+            Weather::Flurries => 0.3,
+            Weather::Rain => 0.12,
+            Weather::RiverFog => 0.92,
+        };
+    }
 }
 
 #[derive(Resource)]
@@ -67,19 +84,31 @@ fn warming(frames: &mut u32, time: &Time) -> bool {
 }
 
 /// NORTHEAST_SHOT_AT=x,y,zoom,hour;x,y,zoom,hour;... : pictures (or timings) of these
-/// places instead. (NORTHEAST_SHOT_RAIN=1: all of them under rain cloud.)
+/// places instead. A word after the hour, snow, rain or mist, sets the weather there.
+/// (NORTHEAST_SHOT_RAIN=1: all of them under rain cloud.)
 pub(crate) fn asked() -> Option<Vec<View>> {
-    let list = std::env::var("NORTHEAST_SHOT_AT").ok()?;
+    Some(places(&std::env::var("NORTHEAST_SHOT_AT").ok()?)).filter(|v| !v.is_empty())
+}
+
+fn places(list: &str) -> Vec<View> {
     let mut views = Vec::new();
     for (k, one) in list.split(';').filter(|s| !s.trim().is_empty()).enumerate() {
-        let n: Vec<f32> = one.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-        let &[x, y, zoom, hour] = n.as_slice() else {
-            warn!("NORTHEAST_SHOT_AT: {one} is not x,y,zoom,hour");
+        let words: Vec<&str> = one.split(',').map(str::trim).collect();
+        let n: Vec<f32> = words.iter().take(4).filter_map(|v| v.parse().ok()).collect();
+        let weather = match words.get(4) {
+            None => Some(Weather::Clear),
+            Some(&"snow") => Some(Weather::Flurries),
+            Some(&"rain") => Some(Weather::Rain),
+            Some(&"mist") => Some(Weather::RiverFog),
+            Some(_) => None,
+        };
+        let (&[x, y, zoom, hour], Some(weather)) = (n.as_slice(), weather) else {
+            warn!("NORTHEAST_SHOT_AT: {one} is not x,y,zoom,hour with or without snow, rain or mist after it");
             continue;
         };
-        views.push(View { name: format!("at_{:02}", k + 1).leak(), at: P2::new(x, y), zoom, hour });
+        views.push(View { name: format!("at_{:02}", k + 1).leak(), at: P2::new(x, y), zoom, hour, weather });
     }
-    Some(views).filter(|v| !v.is_empty())
+    views
 }
 
 pub fn install(app: &mut App, dir: String) {
@@ -91,17 +120,19 @@ pub fn install(app: &mut App, dir: String) {
 /// The places, zooms and hours pictures are taken at (and --bench times).
 pub(crate) fn views() -> Vec<View> {
     vec![
-        View { name: "01_central_street_noon", at: P2::new(-262.0, -322.0), zoom: 1.0, hour: 12.5 },
-        View { name: "02_central_street_wide", at: P2::new(-300.0, -300.0), zoom: 0.42, hour: 12.5 },
-        View { name: "03_housing_noon", at: P2::new(-140.0, -250.0), zoom: 0.8, hour: 13.5 },
-        View { name: "04_mother_square", at: P2::new(0.0, -8.0), zoom: 0.9, hour: 12.0 },
-        View { name: "05_river_and_far_bank", at: P2::new(0.0, 120.0), zoom: 0.16, hour: 12.0 },
-        View { name: "06_whole_town", at: P2::new(-180.0, -200.0), zoom: 0.14, hour: 13.0 },
-        View { name: "07_central_street_dusk", at: P2::new(-262.0, -322.0), zoom: 1.0, hour: 16.2 },
-        View { name: "08_housing_night", at: P2::new(-140.0, -250.0), zoom: 0.8, hour: 18.8 },
-        View { name: "09_central_street_night", at: P2::new(-262.0, -322.0), zoom: 0.6, hour: 18.8 },
-        View { name: "10_shop_boards_close", at: P2::new(-139.0, -221.0), zoom: 2.2, hour: 13.0 },
-        View { name: "11_shop_boards_night", at: P2::new(-139.0, -221.0), zoom: 2.2, hour: 18.8 },
+        View { name: "01_central_street_noon", at: P2::new(-262.0, -322.0), zoom: 1.0, hour: 12.5, weather: Weather::Clear },
+        View { name: "02_central_street_wide", at: P2::new(-300.0, -300.0), zoom: 0.42, hour: 12.5, weather: Weather::Clear },
+        View { name: "03_housing_noon", at: P2::new(-140.0, -250.0), zoom: 0.8, hour: 13.5, weather: Weather::Clear },
+        View { name: "04_mother_square", at: P2::new(0.0, -8.0), zoom: 0.9, hour: 12.0, weather: Weather::Clear },
+        View { name: "05_river_and_far_bank", at: P2::new(0.0, 120.0), zoom: 0.16, hour: 12.0, weather: Weather::Clear },
+        View { name: "06_whole_town", at: P2::new(-180.0, -200.0), zoom: 0.14, hour: 13.0, weather: Weather::Clear },
+        View { name: "07_central_street_dusk", at: P2::new(-262.0, -322.0), zoom: 1.0, hour: 16.2, weather: Weather::Clear },
+        View { name: "08_housing_night", at: P2::new(-140.0, -250.0), zoom: 0.8, hour: 18.8, weather: Weather::Clear },
+        View { name: "09_central_street_night", at: P2::new(-262.0, -322.0), zoom: 0.6, hour: 18.8, weather: Weather::Clear },
+        View { name: "10_shop_boards_close", at: P2::new(-139.0, -221.0), zoom: 2.2, hour: 13.0, weather: Weather::Clear },
+        View { name: "11_shop_boards_night", at: P2::new(-139.0, -221.0), zoom: 2.2, hour: 18.8, weather: Weather::Clear },
+        View { name: "12_central_street_mist", at: P2::new(-262.0, -322.0), zoom: 1.0, hour: 9.0, weather: Weather::RiverFog },
+        View { name: "13_central_street_snow", at: P2::new(-262.0, -322.0), zoom: 1.0, hour: 11.0, weather: Weather::Flurries },
     ]
 }
 
@@ -156,9 +187,9 @@ fn run(
         plan.frames += 1;
         return;
     }
-    let (name, at, zoom, hour) = {
+    let (name, at, zoom) = {
         let v = &plan.views[plan.index];
-        (v.name, v.at, v.zoom, v.hour)
+        (v.name, v.at, v.zoom)
     };
     if plan.frames == 0 {
         let (who, transform) = &mut *player;
@@ -166,8 +197,7 @@ fn run(
         let at = heihe.ground.step(at, at, 0.35);
         who.at = at;
         transform.translation = Vec3::new(at.x, 0.0, -at.y);
-        clock.hour = hour;
-        clock.overcast = f32::from(u8::from(std::env::var_os("NORTHEAST_SHOT_RAIN").is_some()));
+        plan.views[plan.index].wind(&mut clock);
         let (eye, projection) = &mut *eye;
         eye.zoom = zoom;
         set_zoom(projection, zoom);
@@ -2062,5 +2092,25 @@ fn run_interior(
     if plan.frames > SETTLE + AFTER {
         plan.frames = 0;
         plan.index = next_interior(plan.index + 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_asked_for_can_have_its_weather() {
+        let views = places("1,-2,0.5,9;3,4,1,11.5, snow ;5,6,1,12,rain;7,8,1,9,mist;9,9,1,9,hail;9,9,1;");
+        let seen: Vec<_> = views.iter().map(|v| (v.name, v.at.x, v.at.y, v.zoom, v.hour, v.weather)).collect();
+        assert_eq!(
+            seen,
+            [
+                ("at_01", 1.0, -2.0, 0.5, 9.0, Weather::Clear),
+                ("at_02", 3.0, 4.0, 1.0, 11.5, Weather::Flurries),
+                ("at_03", 5.0, 6.0, 1.0, 12.0, Weather::Rain),
+                ("at_04", 7.0, 8.0, 1.0, 9.0, Weather::RiverFog),
+            ]
+        );
     }
 }

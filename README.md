@@ -61,7 +61,7 @@ The town (G2). Walls with windows set into them, shops, roofs, streets, yards, t
 python -I tools/surfaces/make.py brick asphalt
 ```
 
-Commit `assets/surfaces/` too, for the same reason. `NORTHEAST_SURFACES=one` looks each picture up once, as the phone does, and `off` leaves them out. `NORTHEAST_SHOT_AT=x,y,zoom,hour;…` makes `--shots` take pictures of any place at any hour of the year (hours since the midnight before the first day) and `--bench` time them, and `NORTHEAST_SHOT_RAIN=1` takes them under rain cloud. What is new, what it costs and what is not done: `docs/rust-g2-receipt.md`.
+Commit `assets/surfaces/` too, for the same reason. `NORTHEAST_SURFACES=one` looks each picture up once, as the phone does, and `off` leaves them out. `NORTHEAST_SHOT_AT=x,y,zoom,hour;…` makes `--shots` take pictures of any place at any hour of the year (hours since the midnight before the first day) and `--bench` time them. `snow`, `rain` or `mist` after the hour sets the weather at that place (`-262,-322,1,9,mist`), and `NORTHEAST_SHOT_RAIN=1` puts all of them under rain cloud. What is new, what it costs and what is not done: `docs/rust-g2-receipt.md`.
 
 ### Controls
 

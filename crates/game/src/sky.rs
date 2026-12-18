@@ -45,6 +45,82 @@ pub fn night(hour: f32) -> f32 {
     ((2.0 - elevation) / 9.0).clamp(0.0, 1.0)
 }
 
+/// The air as it is drawn: one colour laid over things by their distance from the camera.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Air {
+    /// As bright as the screen is to show it: the engine lays this over a picture that has
+    /// been exposed already, and does not expose it.
+    colour: Vec3,
+    /// How much of a thing is lost in it where it is thickest, 0 to 1.
+    most: f32,
+    /// Where it begins and where it is thickest, in metres from the camera. You stand 525
+    /// from it; at zoom 1 the street is 494 at the foot of the picture and 559 at the top.
+    from: f32,
+    to: f32,
+}
+
+/// Air full of mist or snow by day, against a white wall in the shade. It is the bright haze
+/// over Heihe in a photograph, #C6CFD9 (bus-2021 in docs/research/seasons-look.md), worked
+/// back through the tone mapper; river mist over snow shows as #C6CED9 where it is thickest.
+const DAY_AIR: Vec3 = Vec3::new(1.09, 1.27, 1.52);
+/// At night, lit by the moon and the lamps there are.
+const NIGHT_AIR: Vec3 = Vec3::new(0.312, 0.3952, 0.572);
+
+/// How far river mist by day takes the sun's light and gives it back from every side, so
+/// that hardly anything throws a shadow. Falling snow is too thin for that, and at night
+/// nothing changes.
+fn milky(fog: f32, dark: f32) -> f32 {
+    ((fog - 0.45) / 0.45).clamp(0.0, 1.0) * (1.0 - dark)
+}
+
+/// The air at this thickness (`WorldSim::fog_density`). `white` is what a white wall in the
+/// shade shows as on the screen; `room` is 1 in a room and 0 in the street.
+fn air_at(dens: f32, dark: f32, white: f32, torch: bool, room: f32) -> Air {
+    let day = 1.0 - dark;
+    let torch = if torch { dens } else { 0.0 };
+    let mut from = 485.0 + (1.0 - dens) * 60.0 + 16.0 * torch;
+    let mut to = 578.0 + (1.0 - dens) * 80.0 + 26.0 * torch;
+    // By day your room is clear of it: it begins behind the house.
+    let inside = room * day;
+    from += (from.max(536.0) - from) * inside;
+    to += (to.max(580.0) - to) * inside;
+    Air { colour: DAY_AIR * white * day + NIGHT_AIR * dark, most: dens * (0.85 * day + 0.58 * dark), from, to }
+}
+
+/// How fast the air clears when you come in, and closes when you go out: in a third of a second.
+const ROOM_RATE: f32 = 3.0;
+
+/// Lays the air over the picture.
+pub fn air(
+    time: Res<Time>,
+    clock: Res<Clock>,
+    ambient: Res<GlobalAmbientLight>,
+    play: Option<Res<crate::play::PlayState>>,
+    eye: Single<(&bevy::camera::Exposure, &mut bevy::pbr::DistanceFog), With<crate::Eye>>,
+    mut room: Local<Option<f32>>,
+    mut shown: Local<Option<Air>>,
+) {
+    let inside = if play.is_some_and(|p| p.sim.active_interior.is_some()) { 1.0 } else { 0.0 };
+    let step = ROOM_RATE * time.delta_secs();
+    let now = room.map_or(inside, |r| r + (inside - r).clamp(-step, step));
+    *room = Some(now);
+    let dens = clock.fog.clamp(0.0, 1.0);
+    let (exposure, mut fog) = eye.into_inner();
+    // Nothing to lay: the shaders leave the sum out as well (`apply`).
+    let air = (dens >= 0.01)
+        .then(|| air_at(dens, night(clock.hour), ambient.brightness * exposure.exposure(), clock.flashlight_on, now));
+    if *shown == air && !fog.is_added() {
+        return;
+    }
+    *shown = air;
+    let (colour, start, end) = match air {
+        Some(a) => (Color::linear_rgba(a.colour.x, a.colour.y, a.colour.z, a.most), a.from, a.to),
+        None => (Color::NONE, 900.0, 1200.0),
+    };
+    fog.color = colour;
+    fog.falloff = bevy::pbr::FogFalloff::Linear { start, end };
+}
+
 pub fn setup(mut commands: Commands) {
     commands.spawn((
         DirectionalLight { shadow_maps_enabled: true, illuminance: 20_000.0, ..default() },
@@ -95,10 +171,7 @@ pub fn apply(
     mut clear: ResMut<ClearColor>,
     mut lamps: Query<&mut Visibility, With<StreetLamp>>,
     boards: Query<&MeshMaterial3d<StandardMaterial>, With<crate::boards::BoardMark>>,
-    (mut exposure, mut fog_q): (
-        Single<&mut bevy::camera::Exposure>,
-        Single<&mut bevy::pbr::DistanceFog, With<crate::Eye>>,
-    ),
+    mut exposure: Single<&mut bevy::camera::Exposure>,
     glow: Option<Res<GlowMaterials>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     (cutaway, gfx, town, mut walls): (
@@ -170,6 +243,16 @@ pub fn apply(
         ambient.color = ambient.color.mix(&Color::srgb(0.72, 0.74, 0.78), cloud);
         exposure.ev100 -= 0.7 * cloud * (1.0 - dark);
         clear.0 = clear.0.mix(&Color::srgb(0.60, 0.62, 0.66).mix(&Color::srgb(0.015, 0.02, 0.05), dark), cloud);
+    }
+    let milk = milky(clock.fog, dark);
+    if milk > 0.0 {
+        light.illuminance *= 1.0 - 0.8 * milk;
+        ambient.color = ambient.color.mix(&Color::srgb(0.78, 0.82, 0.88), milk);
+        ambient.brightness *= 1.0 + 0.2 * milk;
+        clear.0 = clear.0.mix(&Color::srgb(0.78, 0.81, 0.85), milk);
+    }
+    if clock.flashlight_on && clock.fog >= 0.01 {
+        exposure.ev100 -= 0.25 * clock.fog.min(1.0) * dark;
     }
 
     // The lamps are hidden by day rather than dimmed to nothing: a light of zero
@@ -254,24 +337,109 @@ pub fn apply(
             }
         }
     }
-    if clock.fog < 0.01 {
-        fog_q.color = Color::NONE;
-        fog_q.falloff = bevy::pbr::FogFalloff::Linear { start: 900.0, end: 1200.0 };
-    } else {
-        let dens = clock.fog.clamp(0.0, 1.0);
-        let fl = if clock.flashlight_on { 1.0f32 } else { 0.0 };
-        if fl > 0.0 {
-            exposure.ev100 -= 0.25 * dens * dark;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::pbr::{DistanceFog, FogFalloff};
+
+    /// The sky as the game has it, with a camera under it and nothing to light.
+    fn sky() -> (App, Entity) {
+        let mut app = App::new();
+        app.insert_resource(Clock { hour: 1.0, speed: 1.0, running: false, blackout: false, fog: 0.0, overcast: 0.0, flashlight_on: false })
+            .insert_resource(crate::graphics::Graphics::from_env())
+            .init_resource::<Time>()
+            .init_resource::<GlobalAmbientLight>()
+            .init_resource::<ClearColor>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<crate::surface::TownMaterial>>()
+            .add_systems(Startup, setup)
+            .add_systems(Update, (apply, air).chain());
+        let eye = app.world_mut().spawn((crate::Eye { zoom: 1.0, cam_pan: default() }, bevy::camera::Exposure::default(), DistanceFog::default())).id();
+        (app, eye)
+    }
+
+    /// The air and the light at this hour: its colour, how much is lost in it at the far
+    /// end, from where to where, and what a white wall in the shade shows as.
+    fn at(app: &mut App, eye: Entity, hour: f32, fog: f32, overcast: f32, torch: bool) -> (Vec3, f32, f32, f32, f32) {
+        let mut clock = app.world_mut().resource_mut::<Clock>();
+        (clock.hour, clock.fog, clock.overcast, clock.flashlight_on) = (hour, fog, overcast, torch);
+        app.update();
+        let seen = app.world().entity(eye);
+        let air = seen.get::<DistanceFog>().unwrap();
+        let FogFalloff::Linear { start, end } = air.falloff else { panic!("not linear") };
+        let colour = air.color.to_linear();
+        let wall = app.world().resource::<GlobalAmbientLight>().brightness * seen.get::<bevy::camera::Exposure>().unwrap().exposure();
+        (Vec3::new(colour.red, colour.green, colour.blue), colour.alpha, start, end, wall)
+    }
+
+    /// Flurries at both ends of what the rules have, rain, river mist, and the most there can be.
+    const AIRS: [(f32, f32); 5] = [(0.25, 0.0), (0.35, 0.0), (0.12, 1.0), (0.92, 0.0), (1.0, 0.0)];
+
+    #[test]
+    fn the_air_is_lit_like_the_street_it_is_in() {
+        // It used to be given in candelas, 900 times what the screen shows as white, and
+        // any of it by day was a white sheet.
+        let (mut app, eye) = sky();
+        let mut days = 0;
+        for day in (0..365).step_by(13) {
+            for quarter in 0..96 {
+                let hour = day as f32 * 24.0 + quarter as f32 * 0.25 + 0.01;
+                for (fog, overcast) in AIRS {
+                    for torch in [false, true] {
+                        let (colour, most, from, to, wall) = at(&mut app, eye, hour, fog, overcast, torch);
+                        assert!(colour.max_element() < 3.0, "{colour} at {hour}");
+                        assert!((0.0..=0.85).contains(&most) && to > from + 40.0, "{most} from {from} to {to} at {hour}");
+                        if night(hour) <= 0.0 {
+                            days += 1;
+                            assert!(colour.min_element() > wall && colour.max_element() < 1.6 * wall, "{colour} against {wall} at {hour}");
+                        }
+                    }
+                }
+            }
         }
-        // Scale fog luminance with ambient.brightness so day and blackout-night fog match sky exposure.
-        let lum = ambient.brightness * 0.65;
-        let r = 0.58 * (1.0 - dark) + 0.30 * dark;
-        let g = 0.68 * (1.0 - dark) + 0.38 * dark;
-        let b = 0.80 * (1.0 - dark) + 0.55 * dark;
-        fog_q.color = Color::linear_rgba(r * lum, g * lum, b * lum, dens * 0.58);
-        fog_q.falloff = bevy::pbr::FogFalloff::Linear {
-            start: 485.0 + (1.0 - dens) * 60.0 + 16.0 * dens * fl,
-            end: 578.0 + (1.0 - dens) * 80.0 + 26.0 * dens * fl,
-        };
+        assert!(days > 5_000, "{days}");
+    }
+
+    #[test]
+    fn the_night_keeps_the_air_it_had() {
+        let (mut app, eye) = sky();
+        for hour in [0.5, 3.0, 18.0, 21.0, 23.9, 24.0 * 180.0 + 0.5] {
+            assert_eq!(night(hour), 1.0, "{hour}");
+            for (fog, overcast) in AIRS {
+                for torch in [false, true] {
+                    let (colour, most, from, to, wall) = at(&mut app, eye, hour, fog, overcast, torch);
+                    let lit = if torch { fog } else { 0.0 };
+                    assert!(colour.abs_diff_eq(Vec3::new(0.30, 0.38, 0.55) * 1.6 * 0.65, 1e-4), "{colour}");
+                    assert!((most - fog * 0.58).abs() < 1e-5);
+                    assert!((from - (485.0 + (1.0 - fog) * 60.0 + 16.0 * lit)).abs() < 1e-3);
+                    assert!((to - (578.0 + (1.0 - fog) * 80.0 + 26.0 * lit)).abs() < 1e-3);
+                    let ev = 10.7f32 - 6.3 - 0.25 * lit;
+                    assert!((wall - 1.6 * 2f32.powf(-ev) / 1.2).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn your_room_is_clear_by_day_and_the_night_the_same_indoors_and_out() {
+        let you = Vec3::from_array(sim::cutaway::EYE_OFFSET).length();
+        for (fog, _) in AIRS {
+            for torch in [false, true] {
+                let day = air_at(fog, 0.0, 1.05, torch, 1.0);
+                assert!(day.from >= you + 10.0 && day.to >= day.from + 40.0, "{day:?}");
+                assert_eq!(air_at(fog, 1.0, 0.06, torch, 1.0), air_at(fog, 1.0, 0.06, torch, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn only_river_mist_by_day_softens_the_sun() {
+        for (fog, _) in &AIRS[..3] {
+            assert_eq!(milky(*fog, 0.0), 0.0);
+        }
+        assert_eq!(milky(0.92, 0.0), 1.0);
+        assert_eq!(milky(0.92, 1.0), 0.0);
     }
 }

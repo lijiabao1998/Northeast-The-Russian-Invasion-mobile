@@ -15,8 +15,8 @@
 //! pass. Results go to bench.txt (a table) and bench.csv (every frame).
 //!
 //! NORTHEAST_BENCH_VIEWS picks views by their number ("01,07"), NORTHEAST_SHOT_AT any
-//! other places instead (shots::asked), NORTHEAST_BENCH_VARIANTS the variants (by
-//! Variant::key), and NORTHEAST_BENCH_ROUNDS the number of counted rounds (3).
+//! other places and weathers instead (shots::asked), NORTHEAST_BENCH_VARIANTS the
+//! variants (by Variant::key), and NORTHEAST_BENCH_ROUNDS the number of counted rounds (3).
 
 use crate::{graphics::Graphics, set_zoom, shots, Clock, Cut, Cutaway, Eye, Heihe, Player, Speck, TownMaterials};
 use bevy::{
@@ -386,7 +386,7 @@ fn run(
             let at = heihe.ground.step(v.at, v.at, 0.35);
             who.at = at;
             transform.translation = Vec3::new(at.x, 0.0, -at.y);
-            clock.hour = v.hour;
+            v.wind(&mut clock);
             let (_, e, projection, _) = &mut *eye;
             e.zoom = v.zoom;
             set_zoom(projection, v.zoom);

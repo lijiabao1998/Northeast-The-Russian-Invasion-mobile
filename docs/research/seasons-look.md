@@ -28,6 +28,7 @@ All files are on Wikimedia Commons. The id is the name used in `from`. The folde
 | id | folder | file (Commons page) | author | licence | date | what it shows |
 |---|---|---|---|---|---|---|
 | verge-2021 | bus-2021-b | [Heihe Beiya Bus Line 3,Shuchi YTK6721GH,黑N81330.jpg](https://commons.wikimedia.org/wiki/File:Heihe_Beiya_Bus_Line_3,Shuchi_YTK6721GH,%E9%BB%91N81330.jpg) | Rayista Wang | CC BY-SA 4.0 | 2021-07-13 11:12, bright haze | Bus under the red Heilongjiang bridge approach: mown verge, meadow behind a fence, dry road, stone pitching. |
+| bus-2021 | bus-2021 | [Heihe Weimin Bus Line 2,Huace HM6735CFD5J,黑NK1000.jpg](https://commons.wikimedia.org/wiki/File:Heihe_Weimin_Bus_Line_2,Huace_HM6735CFD5J,%E9%BB%91NK1000.jpg) | Rayista Wang | CC BY-SA 4.0 | 2021-07-13 10:03, bright haze | A city bus in front of a six-storey housing block: the TV tower behind it stands in the haze. Used only for the colour of the air. |
 | riverbank-2017-1 | riverside-island-1 | [黑龙江畔眺望大岛-1-2017.jpg](https://commons.wikimedia.org/wiki/File:%E9%BB%91%E9%BE%99%E6%B1%9F%E7%95%94%E7%9C%BA%E6%9C%9B%E5%A4%A7%E5%B2%9B-1-2017.jpg) | Amarespeco | CC BY-SA 4.0 | 2017-08-13 09:28, clear | The Amur at low water from the Heihe bank: gravel bars and boulders, open water, the Blagoveshchensk TV mast and brick tower blocks. |
 | riverbank-2017-2 | riverside-island-2 | [黑龙江畔眺望大岛-2-2017.jpg](https://commons.wikimedia.org/wiki/File:%E9%BB%91%E9%BE%99%E6%B1%9F%E7%95%94%E7%9C%BA%E6%9C%9B%E5%A4%A7%E5%B2%9B-2-2017.jpg) | Amarespeco | CC BY-SA 4.0 | 2017-08-13 09:24, clear | New Heihe riverside works: concrete wall and apron, gravel strip, dumped earth, a lawn and path in front, the Blagoveshchensk embankment and trees behind. |
 | wangsu-2017 | wangsu-monument | [王肃公园——烈士纪念碑 2017.jpg](https://commons.wikimedia.org/wiki/File:%E7%8E%8B%E8%82%83%E5%85%AC%E5%9B%AD%E2%80%94%E2%80%94%E7%83%88%E5%A3%AB%E7%BA%AA%E5%BF%B5%E7%A2%91_2017.jpg) | Amarespeco | CC BY-SA 4.0 | 2017-08-13 09:19, sun | Wang Su Park: Scots pine, spruce and broadleaf trees, whitewashed trunks, grey brick paving. |
@@ -157,6 +158,15 @@ Summer bark is not much different from the winter `tree_bark` (`#6E5A48`, a nigh
 | roof_port_brown | `#7E493B` | may-port-2020 | 0.452,0.533,0.472,0.543: brown pitched roof at the port | Only 244 pixels. |
 | far_roof_red | `#7F3A3F` | boat-blag-2017 | 0.775,0.595,0.81,0.603: red metal pitched roof, Blagoveshchensk | 250 pixels. |
 | far_roof_grey_metal | `#5A6266` | boat-blag-2017 | 0.945,0.535,0.995,0.545: grey metal roof, Blagoveshchensk | 416 pixels. |
+
+### The air
+
+Added 18 December 2026, when the mist and the falling snow by day were given a colour the screen can show: [before and after](../shots/daylight-fog/before-after.jpg).
+
+| name | hex | photo | region | note |
+|---|---|---|---|---|
+| haze_bright | `#C6CFD9` | bus-2021 | 0.785,0.02,0.826,0.248: the sky beside the TV tower | July, bright haze. The colour of the air by day in `crates/game/src/sky.rs`, where it is thickest. |
+| haze_bright_low | `#C1CBD5` | bus-2021 | 0.792,0.252,0.815,0.30: the same sky just over the roofs | |
 
 ### The far bank in summer
 
