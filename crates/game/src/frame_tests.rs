@@ -188,3 +188,9 @@ fn the_old_town_stands_until_the_next_season_is_drawn() {
     println!("{frames} frames went by; {spring} pieces in April, {summer} in July");
     assert!(summer > 1000 && summer < 2 * spring, "{summer} pieces");
 }
+
+#[test]
+fn the_hud_shows_the_year_it_is() {
+    assert_eq!(clock_line(16.0, 1.0, "中央街"), "2031年1月17日  第1天  黑河\n16:00  中央街    北 ↗");
+    assert_eq!(clock_line(24.0 * 349.0 + 8.5, 4.0, "中央街"), "2032年1月1日  第350天  黑河\n08:30  [4x加速]  中央街    北 ↗");
+}

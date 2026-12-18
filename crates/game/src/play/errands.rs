@@ -297,7 +297,7 @@ pub(super) fn draw(
             -p.y,
         );
         lamp.intensity = if warm {
-            10000. + 710. * (s.sim_time * 5.36).sin()
+            10000. + 710. * (super::motion::sway(s.sim_time) * 5.36).sin()
         } else {
             19700.
         };

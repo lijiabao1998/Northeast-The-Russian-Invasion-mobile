@@ -1397,6 +1397,9 @@ pub struct SimInput {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct WorldSim {
     pub hour: f32,
+    /// What `hour` had no room for (advance_clock).
+    #[serde(default)]
+    hour_carry: f32,
     pub hours_alive: f32,
     pub alert_stage: u8,
     pub blackout: bool,
@@ -1534,7 +1537,9 @@ pub struct WorldSim {
     pub radio_feed: Option<RadioCallout>,
     pub militia_cmd_marker: Option<(P2, f32)>,
 
-    pub sim_time: f32,
+    /// Seconds of play, for what moves and sways with the world. Double precision:
+    /// a year of them is two million, and a frame's share must not be lost in it.
+    pub sim_time: f64,
     next_id: u32,
     /// The run's seed, and the state of its random generator (rand01). Rolls used to
     /// come from the entity counter, so making one more entity changed every later roll.
@@ -1675,6 +1680,7 @@ impl WorldSim {
 
         let mut sim = Self {
             hour: START_HOUR,
+            hour_carry: 0.0,
             hours_alive: 0.0,
             alert_stage: 0,
             blackout: false,
@@ -2895,7 +2901,7 @@ impl WorldSim {
             let dt = h * 3600.0 / TIME_SCALE;
             self.hour += h;
             self.hours_alive += h;
-            self.sim_time += dt;
+            self.advance_timer(dt);
             stood += h;
             let (w, fog) = weather_at(self.seed, self.hour);
             if self.weather_override.is_none() {
@@ -3503,6 +3509,25 @@ impl WorldSim {
         None
     }
 
+    /// A frame's share of an hour on the clock. `hour` is single precision, and late
+    /// in a run the last digit it keeps is bigger than that share: added straight on,
+    /// at 60 frames a second, the clock ran 1.8 times too fast from the 43rd day and
+    /// stood still from the 86th. What does not fit waits for the next frame.
+    fn advance_clock(&mut self, hours: f32) {
+        let due = hours + self.hour_carry;
+        let next = self.hour + due;
+        let moved = next - self.hour;
+        self.hour_carry = due - moved;
+        self.hour = next;
+        self.hours_alive += moved;
+    }
+
+    /// `dt` more seconds of play, kept to the microsecond: no more than six decimals
+    /// read back from a save exactly.
+    pub(crate) fn advance_timer(&mut self, dt: f32) {
+        self.sim_time = ((self.sim_time + dt as f64) * 1e6).round() / 1e6;
+    }
+
     fn tick_world(&mut self, city: &City, ground: &Ground, forces: &Forces, input: &SimInput, dt: f32) -> TickOutput {
         let mut out = TickOutput::default();
         self.seat_hit = [false; 4];
@@ -3511,7 +3536,7 @@ impl WorldSim {
             return out;
         }
         let dt = dt.clamp(0.0, 0.25);
-        self.sim_time += dt;
+        self.advance_timer(dt);
         self.player_shoot_cd = (self.player_shoot_cd - dt).max(0.0);
         self.player_vault_t = (self.player_vault_t - dt).max(0.0);
         self.radio_cd = (self.radio_cd - dt).max(0.0);
@@ -3557,9 +3582,7 @@ impl WorldSim {
 
         // 1. Clock, weather & timeline milestones.
         if input.clock_running {
-            let step = dt * TIME_SCALE / 3600.0;
-            self.hour += step;
-            self.hours_alive += step;
+            self.advance_clock(dt * TIME_SCALE / 3600.0);
         }
         let (target_w, target_fog) = match self.weather_override {
             Some(Weather::Clear) => (Weather::Clear, 0.0),
@@ -3701,6 +3724,11 @@ impl WorldSim {
                 let next_step = (self.player_phase / std::f32::consts::PI).floor() as i32;
                 if next_step != prev_step {
                     out.footstep = true;
+                }
+                // Days of walking add up until a frame's share is lost in them. Whole
+                // turns show nowhere.
+                if self.player_phase > 1.0e5 {
+                    self.player_phase %= std::f32::consts::TAU;
                 }
             } else {
                 self.player_speed = 0.0;
@@ -5543,7 +5571,7 @@ impl WorldSim {
             let mut wish = target.sub(ped.at).norm();
             let delay=ped.hesitation();
             let wait=if panicked {ped.fled_for<delay} else {
-                let phase=self.sim_time+18.*hash01(ped.id as i64,881);
+                let phase=self.sim_time+18.*hash01(ped.id as i64,881) as f64;
                 phase.rem_euclid(19.0)<0.88
             };
             let mut separation=P2::default();
@@ -10441,6 +10469,55 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_keeps_time_however_old_the_run_is() {
+        let (city, _) = crate::load_heihe().unwrap();
+        let mut sim = WorldSim::new(&city);
+        for day in [1.0, 45.0, 90.0, 180.0, 400.0, 1400.0] {
+            for fps in [30.0f32, 60.0, 144.0] {
+                sim.hour = day * 24.0 + 12.0;
+                sim.hours_alive = sim.hour - START_HOUR;
+                let (h0, a0) = (sim.hour, sim.hours_alive);
+                // Ten minutes of play are two and a half hours on the clock.
+                for _ in 0..(600.0 * fps) as u32 {
+                    sim.advance_clock(1.0 / fps * TIME_SCALE / 3600.0);
+                }
+                assert!((sim.hour - h0 - 2.5).abs() < 0.005, "day {day} at {fps} fps: {} h", sim.hour - h0);
+                assert!((sim.hours_alive - a0 - (sim.hour - h0)).abs() < 0.005, "day {day} at {fps} fps: {} h alive", sim.hours_alive - a0);
+            }
+        }
+
+        // The timer in a save reads back to the last digit: seventeen digits would not.
+        for (start, fps) in [(0.0, 60.0f32), (2_102_400.0, 144.0), (126_144_000.0, 60.0)] {
+            sim.sim_time = start;
+            for _ in 0..500 {
+                sim.advance_timer(1.0 / fps);
+                let text = serde_json::to_string(&sim.sim_time).unwrap();
+                assert_eq!(serde_json::from_str::<f64>(&text).unwrap(), sim.sim_time, "{text}");
+            }
+            assert!((sim.sim_time - start - 500.0 / fps as f64).abs() < 0.001, "{}", sim.sim_time - start);
+        }
+
+        // The whole world, a year on: five seconds of it.
+        let forces = load_forces();
+        let ground = Ground::new_with_interiors(&city, &sim.interiors);
+        let mut sim = WorldSim::new(&city);
+        sim.hour = 24.0 * 365.0 + 12.0;
+        sim.sim_time = sim.hour as f64 * 240.0;
+        let (h0, t0) = (sim.hour, sim.sim_time);
+        for _ in 0..300 {
+            sim.tick(&city, &ground, &forces, &SimInput { clock_running: true, ..Default::default() }, 1.0 / 60.0);
+        }
+        assert!((sim.hour - h0 - 5.0 * TIME_SCALE / 3600.0).abs() < 0.001, "{} h", sim.hour - h0);
+        assert!((sim.sim_time - t0 - 5.0).abs() < 1e-4, "{} s", sim.sim_time - t0);
+        assert_eq!(clock::ymd(sim.hour).0, 2032);
+
+        // Saved with what it carried.
+        let back = crate::save::from_bytes(&crate::save::to_bytes(&sim).unwrap()).unwrap();
+        assert!(sim.hour_carry != 0.0);
+        assert_eq!((back.hour, back.hour_carry, back.sim_time), (sim.hour, sim.hour_carry, sim.sim_time));
+    }
+
+    #[test]
     fn light_and_weather_follow_the_days() {
         let (city, _) = crate::load_heihe().unwrap();
         let away = P2::new(-9999.0, -9999.0);
@@ -11847,6 +11924,7 @@ mod tests {
         assert!(opened && froze, "the river opened and froze again");
         assert!(july_room > 15.0, "summer warms the flat without a fire: {july_room}");
         assert!(sim.dead || sim.hour >= end - 24.0);
+        assert!(sim.dead || clock::dated(sim.hour).starts_with("2032年1月"), "{}", clock::dated(sim.hour));
         assert!(t0.elapsed().as_secs() < 120, "a year at a glance takes {:?}", t0.elapsed());
     }
 

@@ -45,6 +45,7 @@ The research behind this section is `docs/research/occupation.md`: about two hun
 ### Time
 
 - The clock does not stop at 07:00. Hours run on from 16:00 on 17 January (hour 16) through the days; `hour % 24` is the time of day and `hour / 24` the day. Light, weather and cold follow the time of day and the season: January's −24 °C nights, the thaw, and the river ice breaking up in late April, which ends crossing on foot.
+- The date is the real calendar's: 31 December 2031 is the 349th day, and 2032 has its 29 February. The clock keeps time however old the run is. `hour` is single precision, so what a frame adds and it has no room for is carried to the next (`advance_clock`); without that, at 60 frames a second, it ran fast from the 43rd day and stood still from the 86th. `sim_time`, the seconds of play that everything moving goes by, is double precision for the same reason.
 - Awake, the clock runs 15 times faster than play, as now. Sleeping in a place you have made safe runs it much faster, and anything that comes to the door wakes you.
 - A run lasts from a month to four years. At 15 times, a day awake is 96 minutes of play, a month about 48 hours, four years about 2,300. So days are lived two ways:
   - The hours that matter (going out, a search at the door, a checkpoint, a night of shelling) are played in real time.

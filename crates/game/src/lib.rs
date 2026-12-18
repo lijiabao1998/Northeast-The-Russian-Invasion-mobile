@@ -735,6 +735,15 @@ fn tick(
     }
 }
 
+/// The date, the day of the run, the time and the street, as the HUD writes them.
+fn clock_line(hour: f32, speed: f32, place: &str) -> String {
+    let speed = if speed > 1.05 { format!("  [{}x加速]", speed as u32) } else { String::new() };
+    let dated = sim::clock::dated(hour);
+    let (date, time) = dated.split_once(' ').unwrap_or((&dated, ""));
+    let day_n = sim::clock::day_index(hour) + 1;
+    format!("{date}  第{day_n}天  黑河\n{time}{speed}  {place}    北 ↗")
+}
+
 fn hud(clock: Res<Clock>, player: Single<&Player>, heihe: Res<Heihe>, mut text: Single<&mut Text, With<ClockText>>, mut address: Local<Option<(f32, f32, String)>>) {
     // The nearest named street, so you know where in Heihe you are.
     if heihe.is_changed() || address.as_ref().is_none_or(|(x, y, _)| (*x, *y) != (player.at.x, player.at.y)) {
@@ -750,15 +759,7 @@ fn hud(clock: Res<Clock>, player: Single<&Player>, heihe: Res<Heihe>, mut text: 
         let ice = if heihe.ground.on_ice(player.at) { "黑龙江冰面" } else { street };
         *address = Some((player.at.x, player.at.y, ice.to_owned()));
     }
-    let ice = &address.as_ref().unwrap().2;
-    let spd = if clock.speed > 1.05 { format!("  [{}x加速]", clock.speed as u32) } else { String::new() };
-    let (date, time) = {
-        let full = sim::clock::label(clock.hour);
-        let mut parts = full.splitn(2, ' ');
-        (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string())
-    };
-    let day_n = sim::clock::day_index(clock.hour) + 1;
-    let line = format!("2031年{date}  第{day_n}天  黑河\n{time}{spd}  {ice}    北 ↗");
+    let line = clock_line(clock.hour, clock.speed, &address.as_ref().unwrap().2);
     // Only when it changes: setting the text lays it out again.
     if text.0 != line {
         text.0 = line;

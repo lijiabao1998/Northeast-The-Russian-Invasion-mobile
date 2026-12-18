@@ -152,7 +152,7 @@ fn join(addr: std::net::SocketAddr, name: &str, secs: u64) -> bool {
         // emulator draws a frame a second and its world runs at a tenth of the
         // speed, so turning by the wall clock walks on the spot.
         let t = sim.sim_time - t0;
-        let a = (t / 4.0).floor() * 1.3;
+        let a = (t / 4.0).floor() as f32 * 1.3;
         guest.send(&SimInput { wish_move: P2::new(a.cos(), a.sin()), clock_running: true, ..Default::default() }, None);
         let p = guest.poll(&mut sim);
         if let Some((_, en)) = p.ended {

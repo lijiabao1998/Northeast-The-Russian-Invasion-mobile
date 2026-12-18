@@ -17,6 +17,7 @@ pub const LON_DEG: f64 = 127.5;
 pub const UTC_OFFSET_H: f64 = 8.0;
 /// Day of the year (1-based) of hour 0: 17 January.
 pub const FIRST_DAY_OF_YEAR: u32 = 17;
+/// The year of hour 0.
 pub const YEAR: u32 = 2031;
 
 const MONTH_DAYS: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
@@ -31,17 +32,31 @@ pub fn time_of_day(hour: f32) -> f32 {
     hour.rem_euclid(24.0)
 }
 
-/// Month (1 to 12) and day of month of `hour`. 2031 is not a leap year; a run
-/// that outlasts it rolls into 2032 as if it were 2031 again.
-pub fn date_of(hour: f32) -> (u32, u32) {
-    let mut doy = (FIRST_DAY_OF_YEAR - 1 + day_index(hour)) % 365;
-    for (i, &len) in MONTH_DAYS.iter().enumerate() {
-        if doy < len {
-            return (i as u32 + 1, doy + 1);
+fn leap(year: u32) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+/// Year, month (1 to 12) and day of the month of `hour`. A run that outlasts 2031
+/// goes on into 2032, which has a 29 February.
+pub fn ymd(hour: f32) -> (u32, u32, u32) {
+    let mut day = FIRST_DAY_OF_YEAR - 1 + day_index(hour);
+    let mut year = YEAR;
+    loop {
+        for (i, &len) in MONTH_DAYS.iter().enumerate() {
+            let len = len + u32::from(i == 1 && leap(year));
+            if day < len {
+                return (year, i as u32 + 1, day + 1);
+            }
+            day -= len;
         }
-        doy -= len;
+        year += 1;
     }
-    (12, 31)
+}
+
+/// Month (1 to 12) and day of the month of `hour`.
+pub fn date_of(hour: f32) -> (u32, u32) {
+    let (_, m, d) = ymd(hour);
+    (m, d)
 }
 
 /// "1月18日 06:40", the way the HUD shows the time.
@@ -51,6 +66,11 @@ pub fn label(hour: f32) -> String {
     // A hair over, so 06:40 built from hours does not print as 06:39.
     let mins = (tod * 60.0 + 1.0e-3).floor() as u32;
     format!("{m}月{d}日 {:02}:{:02}", mins / 60, mins % 60)
+}
+
+/// "2031年1月18日 06:40": the same with its year.
+pub fn dated(hour: f32) -> String {
+    format!("{}年{}", ymd(hour).0, label(hour))
 }
 
 /// Elevation and azimuth of the sun in degrees at `hour`. Azimuth is clockwise
@@ -122,5 +142,22 @@ mod tests {
         assert_eq!(day_index(31.0), 1);
         assert_eq!(label(hm(30, 40)), "1月18日 06:40");
         assert!((time_of_day(31.5) - 7.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_years_go_on() {
+        let day = |n: u32| ymd(24.0 * n as f32 + 12.0);
+        assert_eq!(day(0), (2031, 1, 17));
+        assert_eq!(day(348), (2031, 12, 31));
+        assert_eq!(day(349), (2032, 1, 1));
+        assert_eq!(day(349 + 31 + 27), (2032, 2, 28));
+        assert_eq!(day(349 + 31 + 28), (2032, 2, 29), "2032 is a leap year");
+        assert_eq!(day(349 + 31 + 29), (2032, 3, 1));
+        assert_eq!(day(349 + 366), (2033, 1, 1));
+        assert_eq!(day(349 + 366 + 31 + 28), (2033, 3, 1), "and 2033 is not");
+        assert_eq!(day(4 * 365 + 1), (2035, 1, 17), "four years on");
+        assert_eq!(dated(hm(16, 0)), "2031年1月17日 16:00");
+        assert_eq!(dated(24.0 * 349.0 - 0.5), "2031年12月31日 23:30");
+        assert_eq!(dated(24.0 * 349.0), "2032年1月1日 00:00");
     }
 }

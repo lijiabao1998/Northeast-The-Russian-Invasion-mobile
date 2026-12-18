@@ -1363,7 +1363,7 @@ fn drive_menus(
         }
     }
     if *screen == MenuScreen::Paused {
-        let clk = format!("2031年{}  ·  黑河", sim::clock::label(clock.hour));
+        let clk = format!("{}  ·  黑河", sim::clock::dated(clock.hour));
         for mut t in &mut labels.2 {
             if t.0 != clk {
                 t.0 = clk.clone();

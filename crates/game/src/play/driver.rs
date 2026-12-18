@@ -11,7 +11,7 @@ pub(crate) struct Input<'a> {
     pub id: u8,
     pub at: P2,
     pub facing: f32,
-    pub time: f32,
+    pub time: f64,
     pub floor: u8,
     pub actor: Actor,
     pub body: &'a Body,
@@ -23,7 +23,7 @@ pub(crate) struct Input<'a> {
 #[derive(Default)]
 pub(crate) struct Driver {
     props: Props,
-    last: Option<(u8, f32, P2, f32, u8, f32)>,
+    last: Option<(u8, f64, P2, f32, u8, f32)>,
     appearance: Option<(AnimState, bool, bool, bool, f32, f32, f32)>,
     phase: f32,
     pace: f32,
@@ -33,7 +33,7 @@ pub(crate) struct Driver {
     pivot: f32,
     wound: f32,
     landing: f32,
-    fall: Option<(Pose, f32)>,
+    fall: Option<(Pose, f64)>,
     previous_pose: Option<Pose>,
     anchors: [Option<P2>; 2],
     variant: u8,
@@ -45,7 +45,7 @@ pub(crate) struct Driver {
     scarf: [Spring; 2],
     stop: f32,
     // Start time, initial foot targets, index of the first boot to recover.
-    plant: Option<(f32, [[f32; 3]; 2], usize)>,
+    plant: Option<(f64, [[f32; 3]; 2], usize)>,
     sink: Spring,
     turn_phase: f32,
 }
@@ -117,7 +117,7 @@ impl Driver {
         let mut delta = P2::default();
         let mut turn = 0.0;
         if let Some((who, t, p, _yaw, level, hp)) = self.last {
-            let gap = time - t;
+            let gap = (time - t) as f32;
             if id != who || !(0.0..=0.5).contains(&gap) || p.dist(at) > gap * 12.0 + 0.12 {
                 *self = Self::default();
             } else if gap == 0.0 {
@@ -224,7 +224,8 @@ impl Driver {
             self.change = 1.0;
         }
         self.variant = variant;
-        let mut p = pose(clip, self.pace, self.phase + 0.5 * PI, time);
+        let beat = motion::sway(time);
+        let mut p = pose(clip, self.pace, self.phase + 0.5 * PI, beat);
         if matches!(clip, Vault | Loot) {
             let t = if clip == Vault {
                 1.0 - actor.vault / 0.45
@@ -259,7 +260,7 @@ impl Driver {
             }
             if let Some(previous) = self.previous_pose {
                 let (start, then) = *self.fall.get_or_insert((previous, time));
-                let t = ((time - then) / 0.68).clamp(0.0, 1.0);
+                let t = ((time - then) / 0.68).clamp(0.0, 1.0) as f32;
                 let buckle = (t * PI).sin();
                 blend(&start, &mut p, smooth(t));
                 p.hip_y -= 0.17 * buckle;
@@ -278,7 +279,7 @@ impl Driver {
                 .max(wind * if body.coat_bonus > 0.0 { 0.24 } else { 0.60 });
             let effort = (body.fatigue / 100.0).clamp(0.0, 1.0);
             let hurt = smooth((60.0 - body.hp) / 48.0).max(if body.bleeding { 0.45 } else { 0.0 });
-            let shiver = cold * (time * 22.0 + id as f32).sin() * (0.5 + 0.5 * (time * 2.7).sin());
+            let shiver = cold * (beat * 22.0 + id as f32).sin() * (0.5 + 0.5 * (beat * 2.7).sin());
             let lean = local(self.impulse);
             let landing = (PI * self.landing).sin();
             let loading =
@@ -290,13 +291,13 @@ impl Driver {
             let lag = self.scarf[0].follow(
                 (0.13 * weight + 0.72 * sprint - lean.y * 3.2
                     + 0.14 * away
-                    + 0.13 * wind * (time * 4.7).sin())
+                    + 0.13 * wind * (beat * 4.7).sin())
                 .clamp(-0.09, 1.14),
                 dt,
                 9.,
             );
             let billow = self.scarf[1].follow(
-                0.10 * away + 0.94 * self.pivot - 0.28 * side + 0.09 * wind * (time * 3.4).cos(),
+                0.10 * away + 0.94 * self.pivot - 0.28 * side + 0.09 * wind * (beat * 3.4).cos(),
                 dt,
                 7.,
             );
@@ -319,7 +320,7 @@ impl Driver {
             p.ch_y -= self.pivot * 0.27;
             p.body_z += 0.053 * shiver - 0.10 * side + 0.15 * self.wound;
             p.sp_x += 0.14 * cold + 0.14 * effort + 0.13 * landing - 0.23 * self.wound;
-            p.ch_x += 0.046 * shiver + 0.05 * effort * (time * 4.7).sin();
+            p.ch_x += 0.046 * shiver + 0.05 * effort * (beat * 4.7).sin();
             p.hd_x += 0.13 * cold + 0.09 * effort - 0.21 * self.wound;
             p.ua_l -= 0.28 * cold;
             p.la_l -= 0.61 * cold;
@@ -329,7 +330,7 @@ impl Driver {
             p.hem = 0.22 * lag
                 + 0.18 * self.stop
                 + 0.13 * (self.phase - 0.7).sin() * smooth(self.pace / 3.0)
-                + 0.09 * wind * (time * 3.1).sin();
+                + 0.09 * wind * (beat * 3.1).sin();
             p.raise *= 1.0 - self.change;
             p.drift = [
                 (lean.x + 0.043 * away).clamp(-0.10, 0.10),
@@ -384,7 +385,7 @@ impl Driver {
                         goal = neutral;
                         if let Some((start, feet, lead)) = self.plant {
                             let [x, y, z] = feet[i];
-                            let u = ((time - start) / 0.175 - if i == lead { 0. } else { 1. })
+                            let u = ((time - start) as f32 / 0.175 - if i == lead { 0. } else { 1. })
                                 .clamp(0., 1.);
                             let from = P2::new(x, z);
                             goal = from.lerp(neutral, smooth(u));
@@ -449,7 +450,7 @@ mod tests {
             id: 1,
             at: v.mul(t),
             facing: 0.0,
-            time: t,
+            time: t as f64,
             floor: 0,
             actor: Actor {
                 state: AnimState::Walk,
@@ -475,13 +476,14 @@ mod tests {
             P2::new(5.4, 0.0),
         ] {
             let mut counts = Vec::new();
-            for hz in [30, 60, 120] {
+            for (hz, start) in [(30, 0.0), (60, 0.0), (120, 0.0), (60, motion::FOUR_YEARS)] {
                 let mut d = Driver::default();
                 let mut last = [None; 2];
                 let mut steps = 0;
                 for n in 0..hz * 4 {
                     let t = n as f32 / hz as f32;
-                    let input = seat(&b, &inv, t, v);
+                    let mut input = seat(&b, &inv, t, v);
+                    input.time = start + n as f64 / hz as f64;
                     let (_, p) = d.sample(input);
                     let bones = rig::joints(&FigureOpts::default(), &p);
                     let mut contact = false;
@@ -508,8 +510,7 @@ mod tests {
                 assert!(steps > 6);
                 counts.push(steps);
             }
-            assert_eq!(counts[0], counts[1]);
-            assert_eq!(counts[0], counts[2]);
+            assert!(counts.iter().all(|&n| n == counts[0]), "{v:?}: {counts:?}");
         }
     }
     #[test]

@@ -84,6 +84,8 @@ pub struct PlayState {
     pub preview_barricade: bool,
     pub click_cooldown: f32,
     pub flashlight_yaw: f32,
+    /// What the last frame left over of the days passing (`sim::routine::whole_steps`).
+    days_due: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -725,6 +727,7 @@ pub fn setup_play(
         preview_barricade: false,
         click_cooldown: 0.0,
         flashlight_yaw: init_yaw,
+        days_due: 0.0,
     });
 }
 
@@ -1403,6 +1406,7 @@ pub fn step_play(
             play.sim.subtitle_ttl = 3.0;
         } else if !play.sim.sleeping && play.sim.body.fatigue < sim::survival::SLEEP_MIN_FATIGUE && play.sim.can_rest().is_ok() {
             play.sim.passing = true;
+            play.days_due = 0.0;
         } else {
             input.toggle_sleep = true;
         }
@@ -1410,13 +1414,8 @@ pub fn step_play(
     if play.sim.passing {
         // Days at a glance: a day every two seconds, until something needs you.
         let state = &mut *play;
-        let passed = state.sim.pass_time(
-            &heihe.city,
-            &heihe.ground,
-            &state.forces,
-            &sim::routine::Routine::default(),
-            frame_dt * PASS_HOURS_PER_SECOND,
-        );
+        let hours = sim::routine::whole_steps(&mut state.days_due, frame_dt * PASS_HOURS_PER_SECOND);
+        let passed = state.sim.pass_time(&heihe.city, &heihe.ground, &state.forces, &sim::routine::Routine::default(), hours);
         if passed.stop != sim::routine::Stop::Done {
             state.sim.passing = false;
             if passed.stop != sim::routine::Stop::Dead {
@@ -1778,7 +1777,7 @@ pub fn sync_actors(
         else if ped.speed>1.85 {AnimState::Run} else {AnimState::Walk};
         let variant = 10 + (pa.idx % 5) as u8;
         let actor = motion::Actor { state: anim, speed: ped.speed, phase: ped.phase, low: false, vault: 0.0 };
-        let (_, frame) = actor.frame(play.sim.sim_time+ped.id as f32*0.71, 0.0, f32::INFINITY);
+        let (_, frame) = actor.frame(play.sim.sim_time+ped.id as f64*0.71, 0.0, f32::INFINITY);
         if let Some(h) = atlas.meshes.get(&AtlasKey { role: Role::Civilian, variant, anim, frame }) {
             if mesh.0 != h.mesh {
                 mesh.0 = h.mesh.clone();
@@ -2043,7 +2042,7 @@ pub fn sync_actors(
                             if member==0 && play.sim.district.away(n.id){continue}
                             let id=sim::people::NPC_BASE+n.id+u32::from(member)*10_000;
                             let seed=(n.id*11+u32::from(member)) as f32;
-                            let t=play.sim.sim_time;
+                            let t=motion::sway(play.sim.sim_time);
                             let shift=if cold || !(6.0..21.0).contains(&hour) {0.0}else{0.21*(t*0.44+seed).sin()};
                             let at=if member==0 {anchor}else{
                                 let side=if member==1 {-1.}else{1.};
@@ -2056,7 +2055,7 @@ pub fn sync_actors(
                             let variant=10+(id.wrapping_add(u32::from(member))%5) as u8;
                             let anim=AnimState::Idle;
                             let pace=if n.household.old() || cold{1.16}else{2.07};
-                            let frame=((t*pace+seed) as u32 % motion::frames(anim) as u32) as u8;
+                            let frame=((play.sim.sim_time*pace+seed as f64) as u64 % motion::frames(anim) as u64) as u8;
                             if let Some(h)=atlas.meshes.get(&AtlasKey{role:Role::Civilian,variant,anim,frame}) {
                                 let focus=if at.dist(play.sim.player_at)<2.5 {play.sim.player_at}
                                     else if member!=0 {anchor}else{intr.stairwell_world()};
@@ -2082,7 +2081,7 @@ pub fn sync_actors(
         let id=sim::people::NPC_BASE+c.id;
         let variant=10+(id%5) as u8;
         let (anim,phase)=if c.pace>0.05 {(AnimState::Walk,c.phase)}
-            else {(AnimState::Idle,(play.sim.sim_time*1.35).rem_euclid(std::f32::consts::TAU))};
+            else {(AnimState::Idle,(motion::sway(play.sim.sim_time)*1.35).rem_euclid(std::f32::consts::TAU))};
         let frame=(phase/std::f32::consts::TAU*motion::frames(anim) as f32) as u8 % motion::frames(anim);
         if let Some(h)=atlas.meshes.get(&AtlasKey{role:Role::Civilian,variant,anim,frame}) {
             let p=c.now.at;
@@ -2358,7 +2357,7 @@ pub fn sync_actors(
         } else {
             // Detailed prints temporarily replace the coarse simulation marker.
                 // On reload the original history is still available, including remote tracks.
-                if tr.by_player && walkers.iter().any(|v| v.trail.covers(tr.at, play.sim.sim_time - tr.age)) {
+                if tr.by_player && walkers.iter().any(|v| v.trail.covers(tr.at, play.sim.sim_time - tr.age as f64)) {
                     continue;
                 }
                 let side = if tr.id % 2 == 0 { 0.14 } else { -0.14 };
@@ -3193,8 +3192,8 @@ pub fn sync_hud(
                 if active && s.passing && !s.dead {
                     let room = s.active_interior.map(|i| &s.interiors[i]);
                     text.0 = format!(
-                        "日子一天天过去……\n2031年{}  ·  第{}天{}\n\n吃的 {} 份 · 水 {} 瓶 · 药 {}\n煤 {} · 柴 {} · 屋里还有家具 {} 件 · 屋里 {:+.0}°C\n饱 {:.0} · 水 {:.0} · 病 {:.0}\n现金 ¥{:.0} · 卡里 ¥{:.0}\n\n有事会停下   按 J 停",
-                        sim::clock::label(s.hour),
+                        "日子一天天过去……\n{}  ·  第{}天{}\n\n吃的 {} 份 · 水 {} 瓶 · 药 {}\n煤 {} · 柴 {} · 屋里还有家具 {} 件 · 屋里 {:+.0}°C\n饱 {:.0} · 水 {:.0} · 病 {:.0}\n现金 ¥{:.0} · 卡里 ¥{:.0}\n\n有事会停下   按 J 停",
+                        sim::clock::dated(s.hour),
                         sim::clock::day_index(s.hour) + 1,
                         if s.sleeping { "  ·  夜里睡着" } else { "" },
                         s.inv.food,
@@ -3213,8 +3212,8 @@ pub fn sync_hud(
                     *vis = Visibility::Inherited;
                 } else if active && s.sleeping && !s.dead {
                     text.0 = format!(
-                        "睡着了\n2031年{}  ·  已睡 {:.1} 小时\n\n有动静会醒   按 J 起来",
-                        sim::clock::label(s.hour),
+                        "睡着了\n{}  ·  已睡 {:.1} 小时\n\n有动静会醒   按 J 起来",
+                        sim::clock::dated(s.hour),
                         s.slept_hours
                     );
                     *vis = Visibility::Inherited;
@@ -3231,10 +3230,10 @@ pub fn sync_hud(
                         String::new()
                     };
                     text.0 = format!(
-                        "{}\n{}\n\n2031年{}  ·  撑了 {lasted}{taken}\n\n按 Enter 重新开始   或按 Esc 返回主菜单",
+                        "{}\n{}\n\n{}  ·  撑了 {lasted}{taken}\n\n按 Enter 重新开始   或按 Esc 返回主菜单",
                         s.death_zh,
                         s.death_en,
-                        sim::clock::label(s.hour)
+                        sim::clock::dated(s.hour)
                     );
                     *vis = Visibility::Inherited;
                 } else {
