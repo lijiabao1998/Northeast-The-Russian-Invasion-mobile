@@ -205,20 +205,18 @@ impl VehicleKind {
         }
     }
 
+    /// How high over the street its turret turns, metres (`mount` in tools/models).
     pub const fn turret_mount_y(self) -> f32 {
         match self {
-            Self::T72B3
-            | Self::T80Bvm
-            | Self::T90M
-            | Self::T62M
-            | Self::Tos1A
-            | Self::Bmpt
-            | Self::Ztz99A
-            | Self::Ztz96B
-            | Self::Ztq15 => 1.06,
-            Self::Bmp3 | Self::Bmd4M | Self::Zbd04A | Self::Pgz09 => 1.12,
-            Self::Btr82A | Self::Zbl08 => 1.44,
-            Self::TigrM | Self::Csk181 => 1.68,
+            Self::T72B3 | Self::T80Bvm | Self::T90M | Self::T62M | Self::Tos1A | Self::Bmpt | Self::Ztz99A | Self::Ztz96B => 1.36,
+            Self::Ztq15 => 1.33,
+            Self::Bmp3 => 1.50,
+            Self::Bmd4M => 1.42,
+            Self::Zbd04A | Self::Pgz09 => 1.55,
+            Self::Btr82A => 1.90,
+            Self::Zbl08 => 1.98,
+            Self::TigrM => 2.00,
+            Self::Csk181 => 2.02,
         }
     }
 

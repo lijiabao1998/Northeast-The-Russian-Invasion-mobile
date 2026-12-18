@@ -31,6 +31,7 @@ use sim::{
 };
 
 mod guns;
+mod looks;
 
 pub(crate) struct View {
     pub(crate) name: &'static str,
@@ -154,11 +155,7 @@ fn run(
         plan.times.push(ms);
     }
     if plan.frames == SETTLE {
-        let mut t = std::mem::take(&mut plan.times);
-        t.sort_by(|a, b| a.total_cmp(b));
-        let mean = t.iter().sum::<f32>() / t.len().max(1) as f32;
-        let p95 = t.get((t.len() as f32 * 0.95) as usize).copied().unwrap_or(0.0);
-        let line = format!("{:<28} mean {:6.1} ms  p95 {:6.1} ms  over {} frames", name, mean, p95, t.len());
+        let line = timed(name, std::mem::take(&mut plan.times));
         plan.report.push(line);
         let path = format!("{}/{}.png", plan.dir, name);
         let shot = if to_window() { Screenshot::primary_window() } else { Screenshot::image(plan.target.clone()) };
@@ -169,6 +166,14 @@ fn run(
         plan.frames = 0;
         plan.index += 1;
     }
+}
+
+/// One view's line in frame_times.txt.
+fn timed(name: &str, mut t: Vec<f32>) -> String {
+    t.sort_by(|a, b| a.total_cmp(b));
+    let mean = t.iter().sum::<f32>() / t.len().max(1) as f32;
+    let p95 = t.get((t.len() as f32 * 0.95) as usize).copied().unwrap_or(0.0);
+    format!("{name:<28} mean {mean:6.1} ms  p95 {p95:6.1} ms  over {} frames", t.len())
 }
 
 /// Pictures are taken of the hidden window. Drawing to an image target instead
@@ -669,7 +674,7 @@ fn run_combat(
     mut commands: Commands,
     plan: Option<ResMut<CombatPlan>>,
     mut clock: ResMut<Clock>,
-    mut player: Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
+    mut player: Single<(&mut Player, &mut Transform)>,
     mut eye: Single<(&mut Eye, &mut Projection)>,
     mut exit: MessageWriter<AppExit>,
     mut warm: Local<u32>,
@@ -679,7 +684,7 @@ fn run_combat(
     heihe: Res<crate::Heihe>,
     mut play: Option<ResMut<PlayState>>,
     mut map: Option<ResMut<TacticalMap>>,
-    atlas: Option<Res<FigureAtlas>>,
+    (atlas, surface): (Option<Res<FigureAtlas>>, Res<crate::play::snow::Surface>),
     mut images: ResMut<Assets<Image>>,
 ) {
     let Some(mut plan) = plan else { return };
@@ -723,25 +728,17 @@ fn run_combat(
         *pending_tracers = tracers;
         *pending_bursts = bursts;
 
-        let (who, tf, pmesh) = &mut *player;
+        let (who, tf) = &mut *player;
         who.at = at;
         tf.translation = Vec3::new(at.x, 0.0, -at.y);
         tf.rotation = Quat::from_rotation_y(play.sim.player_facing + std::f32::consts::FRAC_PI_2);
-        if let Some(h) = atlas.meshes.get(&crate::play::AtlasKey {
-            role: sim::figure::Role::Civilian,
-            variant: u8::from(play.sim.body.coat_bonus > 0.0) | (u8::from(play.sim.inv.has_rifle) << 1),
-            anim: play.sim.player_anim,
-            frame: 0,
-        }) {
-            pmesh.0 = h.clone();
-        }
         let (eye_c, proj) = &mut *eye;
         eye_c.zoom = zoom;
         set_zoom(proj, zoom);
     }
 
     if plan.frames == SETTLE - 2 && (!pending_tracers.is_empty() || !pending_bursts.is_empty()) {
-        spawn_fx(&mut commands, atlas, &[], &pending_bursts);
+        spawn_fx(&mut commands, atlas, &surface, &[], &pending_bursts, 0.0);
         crate::gunnery::spawn_rounds(&mut commands, atlas, &pending_tracers, 0.3);
         pending_tracers.clear();
         pending_bursts.clear();
@@ -887,9 +884,11 @@ struct InteriorPlan {
     dir: String,
     index: usize,
     frames: u32,
+    times: Vec<f32>,
+    report: Vec<String>,
 }
 
-const INTERIOR_NAMES: [&str; 29] = [
+const INTERIOR_NAMES: [&str; 38] = [
     "01_shop_interior_lit",
     "02_blackout_ambush_indoor",
     "03_player_home_stove",
@@ -919,6 +918,15 @@ const INTERIOR_NAMES: [&str; 29] = [
     "27_wall_in_the_way",
     "28_rocket_on_a_tank",
     "29_how_they_end",
+    "30_russian_vehicles",
+    "31_pla_vehicles",
+    "32_two_close",
+    "33_works",
+    "34_after_the_fight",
+    "35_soldiers_militia",
+    "36_townspeople",
+    "37_shell_burst",
+    "38_parked_cars",
 ];
 
 fn retarget_interior(mut commands: Commands, seed: Option<Res<InteriorPlanSeed>>) {
@@ -929,6 +937,8 @@ fn retarget_interior(mut commands: Commands, seed: Option<Res<InteriorPlanSeed>>
         dir: seed.dir.clone(),
         index: from.clamp(1, INTERIOR_NAMES.len()) - 1,
         frames: 0,
+        times: Vec::new(),
+        report: Vec::new(),
     });
     commands.remove_resource::<InteriorPlanSeed>();
 }
@@ -941,6 +951,7 @@ fn configure_interior_scene(
     clock: &mut Clock,
     breaks: &mut Vec<sim::walls::BreakFx>,
     aim: &mut Option<crate::gunnery::Pointed>,
+    bursts: &mut Vec<ExplosionFx>,
 ) -> (P2, f32, Vec<TracerFx>) {
     use sim::interior::InteriorKind;
     *sim = WorldSim::new(&heihe.city);
@@ -952,6 +963,7 @@ fn configure_interior_scene(
     sim.body.coat_bonus = 0.35;
 
     match idx {
+        29..=37 => looks::scene(idx - 29, heihe, forces, sim, clock, bursts),
         25..=28 => guns::scene(idx - 25, heihe, forces, sim, clock, aim),
         22..=24 => {
             // D2. Use the real clock for every stage of the same fire.
@@ -1861,16 +1873,16 @@ fn run_interior(
     mut commands: Commands,
     plan: Option<ResMut<InteriorPlan>>,
     mut clock: ResMut<Clock>,
-    mut player: Single<(&mut Player, &mut Transform, &mut Mesh3d)>,
+    mut player: Single<(&mut Player, &mut Transform)>,
     mut eye: Single<(&mut Eye, &mut Projection)>,
     mut exit: MessageWriter<AppExit>,
     mut warm: Local<u32>,
-    mut pending_tracers: Local<Vec<TracerFx>>,
+    (mut pending_tracers, mut pending_bursts, mut hold): (Local<Vec<TracerFx>>, Local<Vec<ExplosionFx>>, Local<f32>),
     time: Res<Time>,
     capturing: Query<(), With<Capturing>>,
     heihe: Res<crate::Heihe>,
     mut play: Option<ResMut<PlayState>>,
-    atlas: Option<Res<FigureAtlas>>,
+    (atlas, surface): (Option<Res<FigureAtlas>>, Res<crate::play::snow::Surface>),
     mut screen: Option<ResMut<MenuScreen>>,
     mut panel: Option<ResMut<crate::home_ui::HomePanel>>,
     (mut debris, mut clear_debris, floating): (Option<ResMut<crate::debris::Breaks>>, Option<ResMut<crate::debris::ClearDebris>>, Query<Entity, With<crate::play::TransientFx>>),
@@ -1893,6 +1905,7 @@ fn run_interior(
     }
     if plan.index >= INTERIOR_NAMES.len() {
         if plan.frames > AFTER {
+            let _ = std::fs::write(format!("{}/frame_times.txt", plan.dir), plan.report.join("\n") + "\n");
             exit.write(AppExit::Success);
         }
         plan.frames += 1;
@@ -1906,7 +1919,8 @@ fn run_interior(
         }
         let mut thrown = Vec::new();
         let mut aim = None;
-        let (pat, zoom, tracers) = configure_interior_scene(plan.index, &heihe, &play.forces, &mut play.sim, &mut clock, &mut thrown, &mut aim);
+        pending_bursts.clear();
+        let (pat, zoom, tracers) = configure_interior_scene(plan.index, &heihe, &play.forces, &mut play.sim, &mut clock, &mut thrown, &mut aim, &mut pending_bursts);
         play.cursor_world = aim.map(|a| a.at);
         play.aim_h = aim.and_then(|a| a.h);
         play.aim_vehicle = aim.and_then(|a| a.vehicle);
@@ -1927,7 +1941,7 @@ fn run_interior(
         }
         *pending_tracers = tracers;
 
-        let (who, tf, pmesh) = &mut *player;
+        let (who, tf) = &mut *player;
         who.at = pat;
         let fy = if play.sim.active_interior.is_some() {
             play.sim.player_floor as f32 * sim::interior::FLOOR_H + 0.07
@@ -1936,14 +1950,6 @@ fn run_interior(
         };
         tf.translation = Vec3::new(pat.x, fy, -pat.y);
         tf.rotation = Quat::from_rotation_y(play.sim.player_facing + std::f32::consts::FRAC_PI_2);
-        if let Some(h) = atlas.meshes.get(&crate::play::AtlasKey {
-            role: sim::figure::Role::Civilian,
-            variant: u8::from(play.sim.body.coat_bonus > 0.0) | (u8::from(play.sim.inv.has_rifle) << 1),
-            anim: play.sim.player_anim,
-            frame: 0,
-        }) {
-            pmesh.0 = h.clone();
-        }
         let (eye_c, proj) = &mut *eye;
         eye_c.zoom = zoom;
         set_zoom(proj, zoom);
@@ -1954,7 +1960,24 @@ fn run_interior(
         pending_tracers.clear();
     }
 
+    // A burst is taken a second and a bit after it goes off; the second and the
+    // third go off after the first, the last of them only just now.
+    if plan.frames == SETTLE - 2 && !pending_bursts.is_empty() {
+        for (burst, wait) in pending_bursts.drain(..).zip([0.0, 0.62, 1.04]) {
+            spawn_fx(&mut commands, atlas, &surface, &[], &[burst], wait);
+        }
+        *hold = time.elapsed_secs() + 1.15;
+    }
+    if time.elapsed_secs() < *hold {
+        return;
+    }
+
+    if plan.frames > SETTLE / 2 && plan.frames < SETTLE {
+        plan.times.push(time.delta_secs() * 1000.0);
+    }
     if plan.frames == SETTLE {
+        let line = timed(INTERIOR_NAMES[plan.index], std::mem::take(&mut plan.times));
+        plan.report.push(line);
         let path = format!("{}/{}.png", plan.dir, INTERIOR_NAMES[plan.index]);
         commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
     }

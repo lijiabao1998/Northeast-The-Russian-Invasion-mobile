@@ -5,7 +5,7 @@
 //! renderer with a right-handed, y-up world must put north at minus z, or the
 //! whole city comes out as its mirror image, signs included.
 
-use crate::geom::{clean_ring, hash01, P2};
+use crate::geom::{clean_ring, dist_to_polyline, hash01, point_in_ring, P2};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -278,6 +278,30 @@ impl City {
 
     pub fn road(&self, name: &str) -> Option<&Road> {
         self.roads.iter().find(|r| r.name == name)
+    }
+
+    /// On a roadway for cars, or within `margin` metres of one.
+    pub fn in_traffic(&self, p: P2, margin: f32) -> bool {
+        self.roads.iter().any(|r| !r.pedestrian() && dist_to_polyline(p, &r.line) < r.width * 0.5 + margin)
+    }
+
+    /// Trees and lamps were set out one road at a time, so some came to stand where
+    /// another road runs through. Such a tree goes; such a lamp stands at the corner.
+    pub fn clear_crossings(&mut self) {
+        let (mut trees, lamps) = (std::mem::take(&mut self.trees), std::mem::take(&mut self.lamps));
+        trees.retain(|&(at, _)| !self.in_traffic(at, 0.2));
+        let (out, mut kept): (Vec<P2>, Vec<P2>) = lamps.into_iter().partition(|&at| self.in_traffic(at, 0.2));
+        for from in out {
+            let round = (1..=32).flat_map(|r| (0..24).map(move |k| (r as f32 * 0.5, k as f32 * std::f32::consts::TAU / 24.0)));
+            let corner = round.map(|(r, a)| from.add(P2::new(a.cos(), a.sin()).mul(r))).find(|&p| {
+                !self.in_traffic(p, 0.6)
+                    && kept.iter().all(|l| l.dist(p) > 7.0)
+                    && trees.iter().all(|(t, _)| t.dist(p) > 1.2)
+                    && !self.buildings.iter().any(|b| point_in_ring(p, &b.footprint))
+            });
+            kept.extend(corner);
+        }
+        (self.trees, self.lamps) = (trees, kept);
     }
 
     /// True near a mapped shop entrance or doorway heat source.

@@ -15,6 +15,8 @@ pub(super) struct Sample {
     pub root: Transform,
     pub joints: [Frame; rig::BONES],
     pub outfit: u8,
+    /// What is in the hand.
+    pub held: Option<Frame>,
 }
 
 #[derive(Resource, Default)]
@@ -208,6 +210,7 @@ mod tests {
                 pos: [time; 3],
                 rot: Mat3::IDENTITY.to_cols_array_2d(),
             }; rig::BONES],
+            held: None,
         }
     }
     #[test]

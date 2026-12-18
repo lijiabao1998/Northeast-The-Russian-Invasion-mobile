@@ -47,6 +47,14 @@ A fire next door (D2). At 19:45 on the first evening, look for an orange ring by
 
 Where a round goes (D3). Bullets and rockets fly, at their own speed, and stray from where you point. The ring on the ground is as wide as that: it closes when you stand still and gets smallest when the gun rests on a window sill or on cover, and opens when you walk or hold the trigger. From a room, shots leave only by a window, a door or a hole. Where a wall, the sill or the floor is in the way the ring turns grey, a cross marks the spot and a line of text says what stops it. A soldier outside sees and hits you through the same gaps and no others. A vehicle is armoured by place. Point at the part you want: the label above it gives its name, its distance, what is broken, and whether the rocket in your hands would go through there. A T-72B3 takes about seven RPG-7 rockets in the front, four in the side, two in the running gear and two from above. A hit can stop it, jam its turret, knock out its gun, start a fire or kill some of the crew. A crew that cannot move or shoot often leaves. A wreck shows how it ended: the turret thrown off when the ammunition went, burnt black, or standing whole when the crew ran. A rocket needs clear space behind you as well: in a small room the back blast hurts you. Numbers and sources: `data/ballistics.json`, `data/armour.json`, `docs/research/armour-ballistics.md`; the receipt is `docs/rust-d3-receipt.md`.
 
+The models (G1). The vehicles, the people, what they carry, the cars at the kerb and everything you can put in the street are models, each made by a function in `tools/models/` that Blender 5.2 runs in the background. Nothing is shaped by hand, bought or downloaded. A model comes out as a shape (`.nem`), a picture of its colours and a mask that says where snow would lie and what is worn; the game mixes them into the snowed-on vehicle, the summer one and the burnt-out one. To change a model, edit its function and build it again:
+
+```bash
+blender -b --factory-startup --python tools/models/build.py -- --only t72b3 --look out/look
+```
+
+`--look` also draws it from the game's height; `--draft` is quick and small. The files in `assets/models/` are what the game reads and what goes into the APK, so commit them. `tools/models/puffs.py` makes the smoke, the fire and the bursts (Python with numpy and Pillow). Sizes against the published ones and what it costs: `docs/rust-g1-receipt.md`.
+
 ### Controls
 
 | Action | Keys |

@@ -15,6 +15,7 @@ pub mod home;
 pub mod interior;
 pub mod living;
 pub mod look;
+pub mod model;
 pub mod money;
 pub mod occupation;
 pub mod people;
@@ -70,6 +71,7 @@ pub fn load_heihe() -> Result<(city::City, look::Palette), String> {
     let mut city = load_osm_heihe()?;
     let cmab = load_cmab_heihe()?;
     cmab.fill(&mut city);
+    city.clear_crossings();
     let look_text = std::fs::read_to_string(data_dir().join("heihe/look.json")).map_err(|e| format!("look.json: {e}"))?;
     Ok((city, look::Palette::from_json(&look_text)?))
 }
@@ -93,7 +95,10 @@ mod tests {
         assert!(city.roads.iter().any(|r| r.name == "中央街"));
         assert!(city.roads.iter().any(|r| r.name == "王肃街"));
         assert!(city.signs.len() >= 60);
-        assert!(city.lamps.len() >= 200);
+        assert!(city.lamps.len() >= 300, "{} lamps", city.lamps.len());
+        assert!(city.trees.len() >= 600, "{} trees", city.trees.len());
+        let in_the_way = city.lamps.iter().chain(city.trees.iter().map(|t| &t.0)).filter(|&&at| city.in_traffic(at, 0.0));
+        assert_eq!(in_the_way.count(), 0, "nothing stands in the middle of a crossing");
         assert!(city.landmarks.iter().any(|l| l.name_zh == "母亲"));
         assert!(city.attribution.contains("OpenStreetMap"));
         for b in &city.buildings {
