@@ -320,7 +320,7 @@ pub fn run() {
     .insert_resource(Clock { hour, speed: 1.0, running: interactive && arg("--hour").is_none(), blackout: false, fog: 0.0, overcast: 0.0, flashlight_on: false })
     .insert_resource(ClearColor(Color::srgb(0.62, 0.70, 0.80)))
     .add_systems(Startup, (setup, sky::setup))
-    .add_systems(Update, (zoom, follow, tick, sky::apply, sky::follow_zoom.after(zoom), hud, cut_away, season_town));
+    .add_systems(Update, (zoom, follow, tick, sky::apply, sky::air.after(sky::apply), sky::follow_zoom.after(zoom), hud, cut_away, season_town));
     if unattended {
         app.add_systems(Update, walk);
         // A hidden window may count as unfocused, which would hold it to 60 updates a second.
