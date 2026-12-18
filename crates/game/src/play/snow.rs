@@ -82,13 +82,13 @@ impl Surface {
 /// How high a walker's feet are. A kerb or the edge of a bank of snow is taken in a
 /// stride, not at a jump.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Stride(Option<(P2, f32, f32)>);
+pub(crate) struct Stride(Option<(P2, f32, f64)>);
 impl Stride {
     /// Over ground this high at `p`, at `t` on the town's clock.
-    pub fn on(&mut self, p: P2, ground: f32, t: f32) -> f32 {
+    pub fn on(&mut self, p: P2, ground: f32, t: f64) -> f32 {
         let y = match self.0 {
             Some((q, y, was)) if q.dist(p) < 1.5 && (0.0..0.4).contains(&(t - was)) => {
-                let y = ground + (y - ground) * (-12.0 * (t - was)).exp();
+                let y = ground + (y - ground) * (-12.0 * (t - was) as f32).exp();
                 if (y - ground).abs() < 0.0008 { ground } else { y }
             }
             // Just come, or put down somewhere else.
@@ -215,21 +215,21 @@ struct Step {
     at: P2,
     y: f32,
     dir: P2,
-    time: f32,
+    time: f64,
     power: f32,
 }
 #[derive(Default)]
 pub(super) struct Trail {
-    last: Option<(u8, P2, f32)>,
+    last: Option<(u8, P2, f64)>,
     steps: VecDeque<Step>,
-    breath: Option<(f32, Vec3, Vec3)>,
+    breath: Option<(f64, Vec3, Vec3)>,
     cycle: f32,
 }
 
 pub(super) struct Sample {
     pub id: u8,
     pub at: P2,
-    pub t: f32,
+    pub t: f64,
     pub dir: P2,
     pub speed: f32,
     pub mouth: Vec3,
@@ -268,7 +268,7 @@ pub(super) fn spot(g: &mut Soup, centre: Vec3, x: Vec3, z: Vec3, color: [f32; 4]
 
 const LIFE: f32 = 18.;
 impl Trail {
-    pub fn covers(&self, p: P2, t: f32) -> bool {
+    pub fn covers(&self, p: P2, t: f64) -> bool {
         self.steps
             .iter()
             .any(|s| (s.time - t).abs() < 0.66 && p.dist(s.at) < 1.08)
@@ -277,7 +277,7 @@ impl Trail {
         let (at, t) = (s.at, s.t);
         let mut dt = 0.;
         if let Some((id, p, then)) = self.last {
-            let gap = t - then;
+            let gap = (t - then) as f32;
             if id != s.id || !(0.0..=0.5).contains(&gap) || p.dist(at) > gap * 12. + 0.12 {
                 *self = Self::default();
             } else {
@@ -323,7 +323,7 @@ impl Trail {
         }
         let right = Vec3::new(0.707, 0., -0.707);
         if let Some((start, origin, d)) = self.breath {
-            let a = (t - start) / 0.94;
+            let a = (t - start) as f32 / 0.94;
             if (0.0..1.).contains(&a) {
                 for k in 0..3 {
                     let u = a - k as f32 * 0.066;
@@ -345,11 +345,11 @@ impl Trail {
                 }
             }
         }
-        while self.steps.front().is_some_and(|p| t - p.time > LIFE) {
+        while self.steps.front().is_some_and(|p| (t - p.time) as f32 > LIFE) {
             self.steps.pop_front();
         }
         for mark in &self.steps {
-            let age = t - mark.time;
+            let age = (t - mark.time) as f32;
             let x = w(mark.dir.right(), 0.);
             let z = w(mark.dir, 0.);
             let p = w(mark.at, mark.y);
@@ -461,10 +461,21 @@ mod tests {
         assert_eq!(s.at(P2::new(16., 20.)), -0.06);
     }
     #[test]
+    fn feet_come_down_to_the_street_on_any_day() {
+        for start in [0.0, super::super::motion::FOUR_YEARS] {
+            let mut feet = Stride::default();
+            assert_eq!(feet.on(P2::default(), 0.3, start), 0.3);
+            let step = |i: u32| (P2::new(i as f32 * 0.05, 0.), start + i as f64 / 60.);
+            let heights: Vec<f32> = (1..=60).map(|i| feet.on(step(i).0, 0., step(i).1)).collect();
+            assert!(heights[0] > 0.2 && heights[8] < 0.1, "off the bank in a stride: {heights:?}");
+            assert_eq!(heights[59], 0.0);
+        }
+    }
+    #[test]
     fn bounded_and_reset_on_new_seat_indoors_pause_warp_or_thaw() {
         let s = Surface::default();
         let mut v = Trail::default();
-        let sample = |t: f32| Sample {
+        let sample = |t: f64| Sample {
             id: 0,
             at: P2::default(),
             dir: P2::new(1., 0.),
@@ -479,7 +490,7 @@ mod tests {
         };
         let draw = |v: &mut Trail, sample| v.draw(&mut Soup::default(), &s, sample);
         for i in 0..90 {
-            draw(&mut v, sample(i as f32 * 0.1));
+            draw(&mut v, sample(i as f64 * 0.1));
         }
         assert_eq!(v.steps.len(), 40);
         draw(

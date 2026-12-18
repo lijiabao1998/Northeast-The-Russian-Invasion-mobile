@@ -47,13 +47,14 @@ pub(super) fn civilian(p: &mut Pose, kind: u8, state: AnimState, frame: u8) {
     }
 }
 
-fn gust(t: f32) -> f32 {
+fn gust(time: f64) -> f32 {
+    let t = super::motion::sway(time);
     (0.50 + 0.29 * (t * 0.83).sin() + 0.21 * (t * 2.03).sin()).clamp(0., 1.)
 }
 
 #[derive(Default)]
 pub(super) struct Gesture {
-    last: Option<(u8, f32, P2)>,
+    last: Option<(u8, f64, P2)>,
     palms: [f32; 2],
     targets: [[f32; 3]; 2],
 }
@@ -77,7 +78,7 @@ impl Gesture {
             Some((who, prev, pos))
                 if who == id && (0.0..=0.45).contains(&(t - prev)) && pos.dist(at) < 3. =>
             {
-                t - prev
+                (t - prev) as f32
             }
             _ => {
                 self.palms = [0.; 2];
@@ -123,6 +124,7 @@ impl Gesture {
         } else {
             0.
         };
+        let t = super::motion::sway(t);
         let beat = (t * 1.9 + id as f32 * 2.32).sin();
         if matches!(state, AnimState::Walk | AnimState::Idle | AnimState::Run) {
             // A short look over one shoulder, followed by the chest, plus
@@ -181,7 +183,7 @@ impl Gesture {
 
 #[derive(Default)]
 pub(super) struct Ride {
-    last: Option<(P2, f32, f32)>,
+    last: Option<(P2, f32, f64)>,
     velocity: f32,
     pitch: Spring,
     roll: Spring,
@@ -191,10 +193,10 @@ pub(super) struct Ride {
 }
 
 impl Ride {
-    pub fn update(&mut self, p: P2, yaw: f32, t: f32, surface: &Surface) -> Transform {
+    pub fn update(&mut self, p: P2, yaw: f32, t: f64, surface: &Surface) -> Transform {
         let base = Quat::from_rotation_y(yaw + std::f32::consts::FRAC_PI_2);
         let (old, angle, then) = self.last.unwrap_or((p, yaw, t));
-        let dt = t - then;
+        let dt = (t - then) as f32;
         let step = p.dist(old);
         if self.last.is_none() || !(0.0..=0.5).contains(&dt) || step > dt * 26. + 0.18 {
             *self = Self {
@@ -575,7 +577,7 @@ impl Streets {
                 continue;
             }
             for j in 0..5 {
-                let age = (t * 0.42 + j as f32 * 0.2 + p.x).rem_euclid(1.);
+                let age = ((t * 0.42).fract() as f32 + j as f32 * 0.2 + p.x).rem_euclid(1.);
                 let c = Vec3::from_array(world(p, y + 0.84 + age * 1.5))
                     + Vec3::new(age * age * (0.56 + wind), 0., age * 0.29);
                 let size = 0.16 + age * 0.47;
@@ -594,7 +596,7 @@ impl Streets {
         for x in cx - 2..=cx + 2 {
             for y in cy - 2..=cy + 2 {
                 let key = x as i64 * 113 + y as i64;
-                let age = (t * 0.32 + hash01(key, 7)).fract();
+                let age = ((t * 0.32).fract() as f32 + hash01(key, 7)).fract();
                 let p = P2::new(
                     x as f32 * 8. + hash01(key, 1) * 5. + age * 5.3,
                     y as f32 * 8. + hash01(key, 4) * 8. - age,
@@ -651,29 +653,32 @@ mod tests {
     use super::*;
     #[test]
     fn a_stop_settles_and_a_teleport_has_no_bounce() {
-        let mut r = Ride::default();
-        let floor = Surface::default();
-        let p = P2::new(0., 0.);
-        let base = r.update(p, 0., 0., &floor).rotation;
-        let mut rise = 0.0f32;
-        for i in 1..11 {
-            let tf = r.update(P2::new(i as f32 * 0.21, 0.), 0., i as f32 * 0.05, &floor);
-            rise = rise.max((tf.rotation * Vec3::Z).y);
+        for start in [0.0, super::super::motion::FOUR_YEARS] {
+            let at = |i: u32| start + i as f64 * 0.05;
+            let mut r = Ride::default();
+            let floor = Surface::default();
+            let p = P2::new(0., 0.);
+            let base = r.update(p, 0., at(0), &floor).rotation;
+            let mut rise = 0.0f32;
+            for i in 1..11 {
+                let tf = r.update(P2::new(i as f32 * 0.21, 0.), 0., at(i), &floor);
+                rise = rise.max((tf.rotation * Vec3::Z).y);
+            }
+            assert!(rise > 0.01, "acceleration should raise the nose");
+            let stop = P2::new(2.1, 0.);
+            let first = r.update(stop, 0., at(11), &floor);
+            assert_eq!(first, r.update(stop, 0., at(11), &floor));
+            // A spring can cross level on the very first braking frame.
+            // Check the signed excursion over the stop, then its final rest.
+            let mut dip = 0.0f32;
+            for i in 12..70 {
+                let tf = r.update(stop, 0., at(i), &floor);
+                dip = dip.min((tf.rotation * Vec3::Z).y);
+            }
+            assert!(dip < -0.02, "braking should dip the nose before it settles");
+            assert!(r.update(stop, 0., at(70), &floor).rotation.dot(base) > 0.99998);
+            assert_eq!(r.update(p, 0., at(0), &floor).rotation, base);
         }
-        assert!(rise > 0.01, "acceleration should raise the nose");
-        let stop = P2::new(2.1, 0.);
-        let first = r.update(stop, 0., 0.55, &floor);
-        assert_eq!(first, r.update(stop, 0., 0.55, &floor));
-        // A spring can cross level on the very first braking frame.
-        // Check the signed excursion over the stop, then its final rest.
-        let mut dip = 0.0f32;
-        for i in 12..70 {
-            let tf = r.update(stop, 0., i as f32 * 0.05, &floor);
-            dip = dip.min((tf.rotation * Vec3::Z).y);
-        }
-        assert!(dip < -0.02, "braking should dip the nose before it settles");
-        assert!(r.update(stop, 0., 3.5, &floor).rotation.dot(base) > 0.99998);
-        assert_eq!(r.update(p, 0., 0., &floor).rotation, base);
     }
     #[test]
     fn a_shops_history_changes_its_real_mesh_without_random_draws() {

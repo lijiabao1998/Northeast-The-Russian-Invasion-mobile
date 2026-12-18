@@ -61,7 +61,7 @@ fn make(kind: Cue, pan: f32) -> PcmSound {
 #[derive(Default)]
 pub(super) struct Ear {
     counts: Option<[u32; 4]>,
-    clock: f32,
+    clock: f64,
     stove: f32,
     chain: [f32; 4],
     bank: std::collections::HashMap<(u8, i8), Handle<PcmSound>>,
@@ -79,7 +79,7 @@ pub(super) fn listen(
     let previous = ear
         .counts
         .replace(std::array::from_fn(|i| s.district.players[i].completed));
-    let dt = s.sim_time - ear.clock;
+    let dt = (s.sim_time - ear.clock) as f32;
     ear.clock = s.sim_time;
     if dt <= 0.
         || dt > 1.

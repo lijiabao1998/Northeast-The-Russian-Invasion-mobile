@@ -11,7 +11,7 @@ const LIMIT: usize = 250;
 
 #[derive(Clone, Copy)]
 pub(super) struct Sample {
-    pub time: f32,
+    pub time: f64,
     pub root: Transform,
     pub joints: [Frame; rig::BONES],
     pub outfit: u8,
@@ -22,7 +22,7 @@ pub(super) struct Sample {
 #[derive(Resource, Default)]
 pub struct Tape {
     frames: VecDeque<Sample>,
-    cursor: Option<f32>,
+    cursor: Option<f64>,
     stopped: bool,
     prior: bool,
     pan: P2,
@@ -58,7 +58,7 @@ impl Tape {
             return;
         }
         if let Some(last) = self.frames.back() {
-            let dt = s.time - last.time;
+            let dt = (s.time - last.time) as f32;
             let jump = s.root.translation.distance(last.root.translation);
             if !(0.0..=0.5).contains(&dt) || jump > 0.35 + dt * 12. {
                 self.frames.clear();
@@ -70,7 +70,7 @@ impl Tape {
             || self
                 .frames
                 .front()
-                .is_some_and(|f| s.time - f.time > SECONDS)
+                .is_some_and(|f| (s.time - f.time) as f32 > SECONDS)
         {
             self.frames.pop_front();
         }
@@ -97,7 +97,7 @@ impl Tape {
     }
     fn advance(&mut self, delta: f32) -> bool {
         if let Some(t) = self.cursor.as_mut() {
-            *t = (*t + delta).max(self.frames.front().unwrap().time);
+            *t = (*t + delta as f64).max(self.frames.front().unwrap().time);
             *t <= self.frames.back().unwrap().time
         } else {
             false
@@ -148,7 +148,7 @@ impl Tape {
                         .find(|q| s.time - q.time >= 0.13)
                         .map(|q| {
                             at.sub(P2::new(q.root.translation.x, -q.root.translation.z))
-                                .mul(1. / (s.time - q.time))
+                                .mul(1. / (s.time - q.time) as f32)
                         })
                 })
                 .unwrap_or_default();
@@ -203,7 +203,7 @@ mod tests {
         let mut root = Transform::from_xyz(x, 0., 0.);
         root.rotation = Quat::from_rotation_y(time);
         Sample {
-            time,
+            time: time as f64,
             root,
             outfit: 1,
             joints: [Frame {

@@ -3,12 +3,23 @@
 use sim::figure::{pose, AnimState, Pose};
 use std::f32::consts::TAU;
 
+/// The world's seconds (WorldSim::sim_time) for the sines that sway and breathe,
+/// few enough for single precision. Their rates are whole hundredths, so starting
+/// over every 200π seconds shows in none of them.
+pub(super) fn sway(time: f64) -> f32 {
+    (time % (200.0 * std::f64::consts::PI)) as f32
+}
+
+/// The seconds of play in four years, the longest a run is meant to last.
+#[cfg(test)]
+pub(super) const FOUR_YEARS: f64 = 4.0 * 365.0 * 24.0 * 240.0;
+
 /// Two short, one-handed prop clips use dedicated coat variants. They are
 /// triggered by accepted inventory changes, never by a raw button press.
 #[derive(Default)]
 pub(crate) struct Props {
-    previous: Option<(u32, u32, f32)>,
-    active: Option<(u8, f32)>,
+    previous: Option<(u32, u32, f64)>,
+    active: Option<(u8, f64)>,
 }
 
 impl Props {
@@ -17,7 +28,7 @@ impl Props {
         actor: &Actor,
         inv: &sim::survival::Inventory,
         coat: u8,
-        time: f32,
+        time: f64,
         clip: (AnimState, u8),
     ) -> (u8, AnimState, u8) {
         use AnimState::*;
@@ -43,7 +54,7 @@ impl Props {
             } else if actor.speed > 0.2 {
                 return (variant + coat, Walk, cyclic(actor.phase / TAU, STRIDE));
             } else {
-                return (variant + coat, Idle, once((time - start) / length, REST));
+                return (variant + coat, Idle, once(((time - start) / length) as f32, REST));
             }
         }
         base
@@ -184,14 +195,15 @@ pub(super) fn sample(state: AnimState, speed: f32, f: u8) -> Pose {
     p
 }
 
-fn clip(state: AnimState, phase: f32, time: f32, vault: f32, search: f32) -> u8 {
+fn clip(state: AnimState, phase: f32, time: f64, vault: f32, search: f32) -> u8 {
     use AnimState::*;
+    let rest = (time / 3.7).fract() as f32;
     match state {
         Walk | Run => cyclic(phase / TAU, STRIDE),
-        Idle | Crouch | HandsUp | Prone => cyclic(time / 3.7, frames(state)),
+        Idle | Crouch | HandsUp | Prone => cyclic(rest, frames(state)),
         Loot => once(search / sim::survival::SEARCH_SECONDS, frames(Loot)),
         Vault => once(1.0 - vault / 0.45, frames(Vault)),
-        Aim => cyclic(time / 3.7, REST),
+        Aim => cyclic(rest, REST),
         Dead | Shoot => 0,
     }
 }
@@ -205,7 +217,7 @@ pub(crate) struct Actor {
 }
 
 impl Actor {
-    pub fn frame(&self, time: f32, search: f32, impact_age: f32) -> (AnimState, u8) {
+    pub fn frame(&self, time: f64, search: f32, impact_age: f32) -> (AnimState, u8) {
         use AnimState::*;
         let state = self.state;
         if !matches!(state, Dead | Prone | Vault | HandsUp | Loot) {
@@ -245,16 +257,16 @@ pub(crate) fn impact_age(cd: f32, inv: &sim::survival::Inventory) -> f32 {
 #[derive(Default)]
 pub(super) struct Reaction {
     previous: Option<f32>,
-    health: Option<(f32, f32)>,
-    recoil: Option<f32>,
-    hit: Option<f32>,
-    fall: Option<f32>,
+    health: Option<(f32, f64)>,
+    recoil: Option<f64>,
+    hit: Option<f64>,
+    fall: Option<f64>,
 }
 
 impl Reaction {
     /// Presentation-only impact. A pooled id's first sample, a save load
     /// or a clock rewind must never invent an injury.
-    pub fn stagger(&mut self, hp: f32, time: f32) -> f32 {
+    pub fn stagger(&mut self, hp: f32, time: f64) -> f32 {
         if let Some((last, then)) = self.health.replace((hp, time)) {
             if time < then || time - then > 0.6 {
                 self.recoil = None;
@@ -270,24 +282,24 @@ impl Reaction {
         }
         let t = self
             .recoil
-            .map_or(1.0, |start| ((time - start) / 0.34).clamp(0.0, 1.0));
+            .map_or(1.0, |start| ((time - start) / 0.34).clamp(0.0, 1.0) as f32);
         (std::f32::consts::PI * t).sin().max(0.0) * (1.0 - t)
     }
 
-    pub fn frame(&mut self, actor: Actor, time: f32, cd: f32) -> (AnimState, u8) {
+    pub fn frame(&mut self, actor: Actor, time: f64, cd: f32) -> (AnimState, u8) {
         if self.previous.replace(cd).is_some_and(|old| cd > old) {
             self.hit = Some(time);
         }
         if actor.state == AnimState::Dead {
             let started = *self.fall.get_or_insert(time);
-            let f = once((time - started) / 0.46, frames(AnimState::Dead));
+            let f = once(((time - started) / 0.46) as f32, frames(AnimState::Dead));
             return (AnimState::Dead, (f + 1) % frames(AnimState::Dead));
         }
         self.fall = None;
         actor.frame(
             time,
             0.0,
-            self.hit.map_or(f32::INFINITY, |start| time - start),
+            self.hit.map_or(f32::INFINITY, |start| (time - start) as f32),
         )
     }
 }
@@ -346,7 +358,7 @@ mod tests {
                             vault: phase,
                             ..actor(state)
                         };
-                        let (anim, f) = a.frame(phase, phase, age);
+                        let (anim, f) = a.frame(phase as f64, phase, age);
                         assert!(f < frames(anim));
                         if matches!(state, Dead | Prone | Vault | HandsUp | Loot) {
                             assert_eq!(anim, state);
@@ -355,6 +367,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clips_run_as_smoothly_after_four_years() {
+        for start in [0.0, FOUR_YEARS] {
+            let at = |i: u32| start + i as f64 / 60.0;
+            let mut r = Reaction::default();
+            let mut fall = Vec::new();
+            for i in 0..60 {
+                let f = r.frame(actor(Dead), at(i), 0.0).1;
+                if fall.last() != Some(&f) {
+                    fall.push(f);
+                }
+            }
+            assert_eq!(fall.len(), frames(Dead) as usize, "a fall from {start} s shows every frame once: {fall:?}");
+            let idle: std::collections::BTreeSet<u8> = (0..240).map(|i| actor(Idle).frame(at(i), 0.0, f32::INFINITY).1).collect();
+            assert_eq!(idle.len(), REST as usize);
+        }
+    }
+
+    #[test]
+    fn the_sway_starts_over_without_a_jump() {
+        let seam = 200.0 * std::f64::consts::PI;
+        // Every rate a sine of `sway` is taken at.
+        for rate in [0.29, 0.37, 0.44, 0.51, 0.83, 1.35, 1.7, 1.9, 2.03, 2.7, 3.1, 3.4, 4.7, 5.36, 6.2, 22.0f32] {
+            let (a, b) = ((sway(seam - 0.001) * rate).sin(), (sway(seam + 0.001) * rate).sin());
+            assert!((a - b).abs() < 0.05, "{rate}: {a} {b}");
+        }
+        assert!(sway(FOUR_YEARS) < 629.0);
     }
 
     #[test]

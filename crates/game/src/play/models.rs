@@ -221,7 +221,7 @@ pub struct Parked {
     wear: Wear,
     snow: Option<Entity>,
     /// When it burnt.
-    burnt: Option<f32>,
+    burnt: Option<f64>,
 }
 
 /// Put out everything that stands at the kerb and the landmarks, their snow on them.
@@ -270,7 +270,7 @@ pub fn scorch(
     mut models: ResMut<Models>,
     play: Option<Res<super::PlayState>>,
     mut parked: ParamSet<(Query<(), Added<Parked>>, Query<(&mut Parked, &mut MeshMaterial3d<StandardMaterial>, &mut Transform)>)>,
-    mut seen: Local<(Option<u32>, f32)>,
+    mut seen: Local<(Option<u32>, f64)>,
 ) {
     let Some(play) = play else { return };
     let (craters, now) = (&play.sim.craters, play.sim.sim_time);

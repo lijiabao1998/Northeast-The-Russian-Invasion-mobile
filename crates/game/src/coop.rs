@@ -995,7 +995,8 @@ fn draw_mates(
 }
 
 /// For trying co-op without clicking: `NORTHEAST_COOP=host` opens a room at once,
-/// `NORTHEAST_COOP=join:<ip>` joins one, `lobby` and `keypad` only open the page; `NORTHEAST_SNAP=<file.png>@<seconds>,...`
+/// `NORTHEAST_COOP=join:<ip>` joins one, `lobby` and `keypad` only open the page, `continue`
+/// goes on alone with the last save; `NORTHEAST_SNAP=<file.png>@<seconds>,...`
 /// saves the window at those seconds after the start.
 fn by_env(
     mut commands: Commands,
@@ -1031,6 +1032,7 @@ fn by_env(
     *done = true;
     match std::env::var("NORTHEAST_COOP").ok().as_deref() {
         Some("lobby") => queue.0.push(MenuAction::OpenLobby),
+        Some("continue") => queue.0.push(MenuAction::Continue),
         Some("keypad") => {
             queue.0.push(MenuAction::OpenLobby);
             queue.0.push(MenuAction::Coop(CoopAction::Keypad));

@@ -117,6 +117,16 @@ pub struct Passed {
 /// Game hours in one step of days that pass.
 pub const STEP_H: f32 = 0.25;
 
+/// The whole steps in `hours` more and what the last frames left over (`due`). A frame's
+/// share is less than a step: on a screen of 96 frames a second or more it was rounded
+/// down to none and the days stood still, at 60 up to a whole one and they ran a quarter fast.
+pub fn whole_steps(due: &mut f32, hours: f32) -> f32 {
+    *due += hours;
+    let whole = (*due / STEP_H).floor() * STEP_H;
+    *due -= whole;
+    whole
+}
+
 impl WorldSim {
     /// Sleep at night by the routine, or when worn out; wake rested in the morning.
     pub fn routine_sleep(&mut self, r: &Routine) {
@@ -194,7 +204,7 @@ impl WorldSim {
 
             self.hour += STEP_H;
             self.hours_alive += STEP_H;
-            self.sim_time += dt;
+            self.advance_timer(dt);
             passed += STEP_H;
             let (w, fog) = crate::survival::weather_at(self.seed, self.hour);
             if self.weather_override.is_none() {
@@ -355,6 +365,28 @@ mod tests {
         assert!(stops.contains(&Stop::SweepComing), "the sweep reaches the basement: {stops:?}");
         assert!(total > 24.0 * 5.0 || sim.dead, "{stops:?} {total}");
         assert!(t0.elapsed().as_secs_f32() < 30.0, "a month at a glance is quick: {:?}", t0.elapsed());
+    }
+
+    /// The game lets twelve hours go by in a second, whatever the screen's refresh.
+    #[test]
+    fn days_pass_as_fast_on_any_screen() {
+        let (city, ground, forces) = world();
+        let mut first = sheltered(&city, &ground, &forces, 3);
+        first.order_posted = true;
+        first.assault_over = true;
+        for i in 0..first.interiors.len() {
+            first.mark_swept(i);
+        }
+        for fps in [24.0f32, 60.0, 90.0, 120.0, 144.0, 240.0] {
+            let mut sim = first.clone();
+            let (start, mut due) = (sim.hour, 0.0);
+            for _ in 0..(fps * 0.5) as u32 {
+                let hours = whole_steps(&mut due, 12.0 / fps);
+                let p = sim.pass_time(&city, &ground, &forces, &Routine::default(), hours);
+                assert_eq!((p.hours, p.stop), (hours, Stop::Done), "at {fps} fps");
+            }
+            assert!((sim.hour - start - 6.0).abs() <= STEP_H, "{fps} fps: {} h in half a second", sim.hour - start);
+        }
     }
 
     #[test]
