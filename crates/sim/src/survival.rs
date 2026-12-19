@@ -2257,6 +2257,7 @@ impl WorldSim {
                 );
             }
         }
+        self.step_objective();
         self.step_waves(out);
         if self.dead {
             return;

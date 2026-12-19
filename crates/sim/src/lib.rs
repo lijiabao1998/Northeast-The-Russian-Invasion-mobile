@@ -17,6 +17,7 @@ pub mod living;
 pub mod look;
 pub mod model;
 pub mod money;
+mod objective;
 pub mod occupation;
 pub mod people;
 pub mod route;
